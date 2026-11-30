@@ -186,6 +186,7 @@ pub fn forget(id: &str) {
     if let Some(s) = storage() {
         let _ = s.remove_item(&open_key(id));
         let _ = s.remove_item(&selected_key(id));
+        let _ = s.remove_item(&open_once_key(id));
     }
 }
 

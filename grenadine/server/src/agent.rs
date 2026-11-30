@@ -605,6 +605,9 @@ struct Queued {
     /// Only make the worktree and open a terminal in it, for a
     /// terminal-only session; there's no prompt and no agent runs.
     prepare: bool,
+    /// Whether the user wrote the prompt, rather than the server, as for
+    /// a wrap-up's or a review's.
+    from_user: bool,
 }
 
 impl Live {
@@ -1401,6 +1404,7 @@ pub async fn create_session(
                 mode: req.permission_mode,
                 model: req.model,
                 prepare: true,
+                from_user: false,
             });
             !std::mem::replace(&mut l.running, true)
         });
@@ -1594,7 +1598,19 @@ pub fn send(
     mode: PermissionMode,
     model: Option<String>,
 ) {
-    send_with_files(state, id, prompt, Vec::new(), Vec::new(), mode, model);
+    enqueue(
+        state,
+        id,
+        Queued {
+            prompt,
+            images: Vec::new(),
+            attachments: Vec::new(),
+            mode,
+            model,
+            prepare: false,
+            from_user: false,
+        },
+    );
 }
 
 /// Sends `prompt` like `send`, but only to a session with no turn running
@@ -1617,6 +1633,7 @@ pub fn send_if_idle(
             mode,
             model,
             prepare: false,
+            from_user: false,
         });
         l.running = true;
         true
@@ -1638,9 +1655,9 @@ pub fn is_busy(state: &State, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Queues a prompt with the images `save_images` saved for it and the
-/// files `attachments::claim` claimed for it. While a handoff is being
-/// written, it waits for the handoff.
+/// Queues a prompt the user wrote, with the images `save_images` saved
+/// for it and the files `attachments::claim` claimed for it. While a
+/// handoff is being written, it waits for the handoff.
 pub fn send_with_files(
     state: &Arc<State>,
     id: &str,
@@ -1650,15 +1667,26 @@ pub fn send_with_files(
     mode: PermissionMode,
     model: Option<String>,
 ) {
-    let start = state.agents.with_live(id, |l| {
-        l.queue.push_back(Queued {
+    enqueue(
+        state,
+        id,
+        Queued {
             prompt,
             images,
             attachments,
             mode,
             model,
             prepare: false,
-        });
+            from_user: true,
+        },
+    );
+}
+
+/// Queues `queued` and starts the session's turns if none run. While a
+/// handoff is being written, it waits for the handoff.
+fn enqueue(state: &Arc<State>, id: &str, queued: Queued) {
+    let start = state.agents.with_live(id, |l| {
+        l.queue.push_back(queued);
         if l.running || l.writing_handoff {
             return false;
         }
@@ -1862,6 +1890,7 @@ pub fn queue_next(state: &State, id: &str, prompt: String, mode: Option<Permissi
             mode: mode.clone().unwrap_or(turn_mode),
             model,
             prepare: false,
+            from_user: false,
         });
     });
 }
@@ -4407,34 +4436,43 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
         mode,
         model,
         prepare,
+        from_user,
     } = queued;
     let mut session = state
         .db
         .agent(id)?
         .ok_or_else(|| anyhow!("the session is gone"))?;
     if prepare {
-        if let Some(status) = ready_worktree(state, id, &mut session).await? {
-            return Ok(status);
+        let interrupted = ready_worktree(state, id, &mut session).await?;
+        // An interrupt doesn't stop a build that's under way, so the
+        // worktree may be there anyway, and it gets its terminal.
+        if session.repo == GENERAL || !session.base_sha.is_empty() {
+            crate::terminal::open(state, &session)?;
         }
-        crate::terminal::open(state, &session)?;
-        return Ok(AgentStatus::Idle);
+        return Ok(interrupted.unwrap_or(AgentStatus::Idle));
     }
-    // The first prompt of a session that started terminal-only is the
-    // one it's titled and summarized after, and gets the repository's
-    // session skill, as the New form gives a first prompt. The prompt
-    // check goes first: it finds an ordinary session's first prompt
-    // right away.
+    // The first turn of a session that started terminal-only starts its
+    // agent. The prompt check goes first: it finds an ordinary session's
+    // first prompt right away.
     let joining = session.kind == SessionKind::Interactive
         && !state.db.agent_has_prompt(id)?
         && state.db.agent_started_terminal_only(id)?;
-    let prompt = if joining {
+    // Its first prompt from the user, rather than a wrap-up's, is the one
+    // it's titled and summarized after, and gets the repository's session
+    // skill, as the New form gives a first prompt. Until then it keeps
+    // its terminal-only title.
+    let naming = from_user
+        && session.kind == SessionKind::Interactive
+        && session.title == TERMINAL_TITLE
+        && state.db.agent_started_terminal_only(id)?;
+    let prompt = if naming {
         let settings = state.db.repo_settings(&session.repo)?;
         with_skill(&prompt, settings.session_skill.as_deref())
     } else {
         prompt
     };
     emit(state, id, AgentEventKind::Prompt(prompt.clone()))?;
-    if joining {
+    if naming {
         state.db.set_agent_title(id, &title(&prompt))?;
         state.send(ServerEvent::AgentsChanged);
         let pr = session.pr.map(|number| PrKey {
@@ -5531,8 +5569,6 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(state.agents.terminals.list(id).len(), 1);
         assert!(!log.exists());
 
-        // The first prompt gets the repository's session skill, as the
-        // New form gives one.
         state
             .db
             .set_repo_settings(
@@ -5543,53 +5579,81 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
                 },
             )
             .unwrap();
+        // A prompt the server writes, as a wrap-up's, starts the agent but
+        // doesn't name the session or get the skill.
         send(
             &state,
             id,
-            "Fix the build\nIt's red.".into(),
+            "Wrap up".into(),
             PermissionMode::from("auto"),
             None,
         );
         let transcript = wait_for_turns(&state, id, 1).await;
+        assert_eq!(transcript[1], AgentEventKind::Prompt("Wrap up".into()));
         assert_eq!(
-            transcript[..2],
-            [
-                AgentEventKind::TerminalOnly,
-                AgentEventKind::Prompt("/foo Fix the build\nIt's red.".into())
-            ]
+            state.db.agent(id).unwrap().unwrap().title,
+            "Terminal session"
+        );
+
+        // The user's first prompt gets the repository's session skill, as
+        // the New form gives one, and names the session.
+        let user = |prompt: &str| {
+            send_with_files(
+                &state,
+                id,
+                prompt.into(),
+                Vec::new(),
+                Vec::new(),
+                PermissionMode::from("auto"),
+                None,
+            )
+        };
+        user("Fix the build\nIt's red.");
+        let transcript = wait_for_turns(&state, id, 2).await;
+        assert!(
+            transcript.contains(&AgentEventKind::Prompt(
+                "/foo Fix the build\nIt's red.".into()
+            )),
+            "{transcript:?}"
         );
         assert_eq!(
             state.db.agent(id).unwrap().unwrap().title,
             "/foo Fix the build"
         );
-        send(
-            &state,
-            id,
-            "again".into(),
-            PermissionMode::from("auto"),
-            None,
+        user("again");
+        let transcript = wait_for_turns(&state, id, 3).await;
+        assert!(
+            transcript.contains(&AgentEventKind::Prompt("again".into())),
+            "{transcript:?}"
         );
-        wait_for_turns(&state, id, 2).await;
         assert_eq!(
             state.db.agent(id).unwrap().unwrap().title,
             "/foo Fix the build"
         );
 
+        // Only the agent's first turn is told how the session started.
         let log = std::fs::read_to_string(&log).unwrap();
         let first = log
             .split("\n-p ")
             .find(|c| c.contains(&format!("--session-id {id} ")))
             .unwrap_or_else(|| panic!("{log}"));
+        assert!(first.trim_end().ends_with(" | Wrap up"), "{log}");
         assert!(
             first.contains("This session started without an agent"),
             "{log}"
         );
-        let second = log
+        let resumed: Vec<_> = log
             .split("\n-p ")
-            .find(|c| c.contains(&format!("--resume {id} ")))
-            .unwrap_or_else(|| panic!("{log}"));
-        assert!(second.trim_end().ends_with(" | again"), "{log}");
-        assert!(!second.contains("started without an agent"), "{log}");
+            .filter(|c| c.contains(&format!("--resume {id} ")))
+            .collect();
+        assert_eq!(resumed.len(), 2, "{log}");
+        assert!(resumed[1].trim_end().ends_with(" | again"), "{log}");
+        assert!(
+            resumed
+                .iter()
+                .all(|c| !c.contains("started without an agent")),
+            "{log}"
+        );
         state.agents.terminals.close_all(id).await;
     }
 
@@ -5634,6 +5698,50 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         );
         wait_for_turns(&state, id, 2).await;
         assert!(state.agents.terminals.list(id).is_empty());
+    }
+
+    /// An interrupt doesn't stop a terminal-only session's worktree
+    /// build that's under way, so the session still gets its terminal.
+    #[tokio::test]
+    async fn a_terminal_only_session_interrupted_while_building_opens_its_terminal() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
+        Arc::get_mut(&mut state).unwrap().agents.terminals =
+            crate::terminal::Terminals::new("/bin/sh".into());
+        let cloned = state.repos["owner/name"].clone();
+        let held = cloned.git_lock.lock().await;
+        let session = create(
+            &state,
+            NewAgent {
+                prompt: String::new(),
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap();
+        let id = &session.id;
+        for _ in 0..500 {
+            // The build waits for the held lock once its turn runs.
+            if state.agents.with_live(id, |l| l.turn.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        interrupt(&state, id);
+        drop(held);
+        for _ in 0..500 {
+            if !is_busy(&state, id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let done = state.db.agent(id).unwrap().unwrap();
+        assert_eq!(done.status, AgentStatus::Interrupted);
+        assert!(!done.base_sha.is_empty());
+        assert_eq!(state.agents.terminals.list(id).len(), 1);
+        state.agents.terminals.close_all(id).await;
     }
 
     /// A terminal-only start can't carry a prompt, which nothing would
@@ -10638,6 +10746,7 @@ esac
                 mode: PermissionMode::from("auto"),
                 model: None,
                 prepare: false,
+                from_user: false,
             })
         });
         with("c", |l| l.landing = true);
