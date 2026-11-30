@@ -66,6 +66,17 @@ pub struct RepoSettings {
     pub session_modes: BTreeMap<AgentBackend, PermissionMode>,
 }
 
+/// The prompt a session's first turn gets: `skill` applied to `prompt`,
+/// unless the prompt starts with a `/` and so names its own skill, or
+/// there is none.
+pub fn with_skill(prompt: &str, skill: Option<&str>) -> String {
+    let trimmed = prompt.trim_start();
+    match (skill, trimmed.starts_with('/')) {
+        (Some(skill), false) => format!("/{skill} {trimmed}"),
+        _ => prompt.to_owned(),
+    }
+}
+
 /// The settings that apply to every repository and are kept on the
 /// server. Every field has a default, so settings saved before a field
 /// existed still load.
@@ -2445,6 +2456,16 @@ pub struct AgentEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prompt_with_skill() {
+        use super::with_skill;
+        assert_eq!(with_skill("bar", Some("foo")), "/foo bar");
+        assert_eq!(with_skill("/baz bar", Some("foo")), "/baz bar");
+        assert_eq!(with_skill("  /baz bar", Some("foo")), "  /baz bar");
+        assert_eq!(with_skill("bar", None), "bar");
+        assert_eq!(with_skill("bar\nbaz", Some("foo")), "/foo bar\nbaz");
+    }
+
     #[test]
     fn human_sizes() {
         use super::human_size;

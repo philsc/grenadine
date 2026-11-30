@@ -7707,6 +7707,13 @@ class AgentTest(ServerTestCase):
         expect(start).to_be_disabled()
         self.page.get_by_label("Prompt").fill("")
         expect(start).to_be_enabled()
+        # So would an attached file.
+        self.page.locator(".agent-form input[type=file]").set_input_files(
+            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"}]
+        )
+        expect(start).to_be_disabled()
+        self.page.get_by_role("button", name="Remove notes.txt").click()
+        expect(start).to_be_enabled()
         start.click()
 
         # The session gets its worktree and a shell in it, but no agent.

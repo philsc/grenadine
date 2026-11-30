@@ -20,7 +20,7 @@ use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentSession,
     AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, GENERAL, Landed,
     LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, ServerEvent, SessionKind,
-    WrapUp, WrapUpTarget, leading_command,
+    WrapUp, WrapUpTarget, leading_command, with_skill,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
@@ -4420,10 +4420,19 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
         return Ok(AgentStatus::Idle);
     }
     // The first prompt of a session that started terminal-only is the
-    // one it's titled and summarized after.
+    // one it's titled and summarized after, and gets the repository's
+    // session skill, as the New form gives a first prompt. The prompt
+    // check goes first: it finds an ordinary session's first prompt
+    // right away.
     let joining = session.kind == SessionKind::Interactive
-        && state.db.agent_started_terminal_only(id)?
-        && !state.db.agent_has_prompt(id)?;
+        && !state.db.agent_has_prompt(id)?
+        && state.db.agent_started_terminal_only(id)?;
+    let prompt = if joining {
+        let settings = state.db.repo_settings(&session.repo)?;
+        with_skill(&prompt, settings.session_skill.as_deref())
+    } else {
+        prompt
+    };
     emit(state, id, AgentEventKind::Prompt(prompt.clone()))?;
     if joining {
         state.db.set_agent_title(id, &title(&prompt))?;
@@ -4446,8 +4455,14 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     if !attachments.is_empty() {
         emit(state, id, AgentEventKind::Attachments(attachments.clone()))?;
     }
+    // A worktree still to build here means the session's own build failed
+    // or was interrupted, so it never opened its terminal either.
+    let unprepared = session.repo != GENERAL && session.base_sha.is_empty();
     if let Some(status) = ready_worktree(state, id, &mut session).await? {
         return Ok(status);
+    }
+    if joining && unprepared && state.agents.terminals.list(id).is_empty() {
+        crate::terminal::open(state, &session)?;
     }
     set_status(state, id, AgentStatus::Running);
 
@@ -5516,6 +5531,18 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(state.agents.terminals.list(id).len(), 1);
         assert!(!log.exists());
 
+        // The first prompt gets the repository's session skill, as the
+        // New form gives one.
+        state
+            .db
+            .set_repo_settings(
+                "owner/name",
+                &grenadine_core::api::RepoSettings {
+                    session_skill: Some("foo".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         send(
             &state,
             id,
@@ -5528,10 +5555,13 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             transcript[..2],
             [
                 AgentEventKind::TerminalOnly,
-                AgentEventKind::Prompt("Fix the build\nIt's red.".into())
+                AgentEventKind::Prompt("/foo Fix the build\nIt's red.".into())
             ]
         );
-        assert_eq!(state.db.agent(id).unwrap().unwrap().title, "Fix the build");
+        assert_eq!(
+            state.db.agent(id).unwrap().unwrap().title,
+            "/foo Fix the build"
+        );
         send(
             &state,
             id,
@@ -5540,7 +5570,10 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             None,
         );
         wait_for_turns(&state, id, 2).await;
-        assert_eq!(state.db.agent(id).unwrap().unwrap().title, "Fix the build");
+        assert_eq!(
+            state.db.agent(id).unwrap().unwrap().title,
+            "/foo Fix the build"
+        );
 
         let log = std::fs::read_to_string(&log).unwrap();
         let first = log
@@ -5558,6 +5591,49 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert!(second.trim_end().ends_with(" | again"), "{log}");
         assert!(!second.contains("started without an agent"), "{log}");
         state.agents.terminals.close_all(id).await;
+    }
+
+    /// A terminal-only session whose worktree build failed gets its
+    /// terminal from the first prompt's turn, which builds the worktree.
+    #[tokio::test]
+    async fn a_terminal_only_session_whose_build_failed_opens_its_terminal_later() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
+        Arc::get_mut(&mut state).unwrap().agents.terminals =
+            crate::terminal::Terminals::new("/bin/sh".into());
+        let session = create(
+            &state,
+            NewAgent {
+                prompt: String::new(),
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap();
+        let id = &session.id;
+        wait_for_turns(&state, id, 0).await;
+        // As if the build had failed: no worktree base and no terminal.
+        state.agents.terminals.close_all(id).await;
+        state.db.set_agent_base(id, "").unwrap();
+
+        send(&state, id, "go".into(), PermissionMode::from("auto"), None);
+        wait_for_turns(&state, id, 1).await;
+        assert!(!state.db.agent(id).unwrap().unwrap().base_sha.is_empty());
+        assert_eq!(state.agents.terminals.list(id).len(), 1);
+
+        // Later turns don't open more.
+        state.agents.terminals.close_all(id).await;
+        send(
+            &state,
+            id,
+            "again".into(),
+            PermissionMode::from("auto"),
+            None,
+        );
+        wait_for_turns(&state, id, 2).await;
+        assert!(state.agents.terminals.list(id).is_empty());
     }
 
     /// A terminal-only start can't carry a prompt, which nothing would

@@ -1797,7 +1797,13 @@ impl Db {
 
     /// Whether the session started terminal-only, without an agent.
     pub fn agent_started_terminal_only(&self, id: &str) -> Result<bool> {
-        self.agent_has_event(id, r#""terminal_only""#)
+        // The event's JSON is the bare string, so `=` matches it exactly;
+        // in LIKE, `_` is a wildcard.
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM agent_events WHERE agent_id = ? AND event = ?)",
+            params![id, r#""terminal_only""#],
+            |r| r.get(0),
+        )?)
     }
 
     /// Whether one of the session's stored events matches `pattern`, a
