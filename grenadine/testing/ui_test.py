@@ -7698,6 +7698,44 @@ class AgentTest(ServerTestCase):
         self.assertEqual(handshake("http://evil.example"), 403)
         self.assertEqual(handshake(f"http://127.0.0.1:{port}"), 101)
 
+    def test_terminal_only_session(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        start = self.page.get_by_role("button", name="Terminal only")
+        # A typed prompt would be dropped, so it needs an empty box.
+        self.page.get_by_label("Prompt").fill("not yet")
+        expect(start).to_be_disabled()
+        self.page.get_by_label("Prompt").fill("")
+        expect(start).to_be_enabled()
+        start.click()
+
+        # The session gets its worktree and a shell in it, but no agent.
+        hint = self.page.locator(".transcript .terminal-only")
+        expect(hint).to_have_text(
+            "No agent yet. Send a message to start one in this worktree."
+        )
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        session = Path(self.page.locator(".agent-worktree").inner_text()).name
+        tabs = self.page.get_by_role("tab", name=re.compile("^Terminal"))
+        expect(tabs).to_have_text(["Terminal 1"])
+        screen = self.page.locator(".terminal-host:not([hidden]) .xterm-rows")
+        expect(tabs.nth(0)).to_have_attribute("aria-busy", "false")
+        expect(screen).to_contain_text(re.compile(r"[$#]"))
+        tabs.nth(0).click()
+        self.page.keyboard.type('echo in-$(basename "$PWD")\n')
+        expect(screen).to_contain_text(f"in-{session}")
+        expect(self.page.locator(".transcript .turn-end")).to_have_count(1)
+
+        # The first message starts the agent, which titles the session.
+        self.page.get_by_label("Follow-up").fill("write a note")
+        self.page.get_by_label("Follow-up").press("Enter")
+        expect(self.page.locator(".transcript .turn-end")).to_have_count(2)
+        expect(hint).to_have_text("Started without an agent.")
+        expect(title).to_have_text("Task: write a note")
+
     def test_processes(self) -> None:
         self.session_page(1200)
         toggle = self.page.get_by_role("button", name="Terminal", exact=True)

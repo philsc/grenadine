@@ -1959,6 +1959,11 @@ pub struct NewAgent {
     /// the same draft returns the session the first one started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// Start with a worktree and a terminal but no agent: the prompt, its
+    /// images and attachments are empty, and the session's first prompt
+    /// later starts the agent in the same worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_only: bool,
 }
 
 /// A follow-up prompt for an agent session.
@@ -2377,6 +2382,10 @@ pub enum AgentEventKind {
     Landed(Landed),
     /// Wrapping up stopped; carries why.
     WrapUpFailed(String),
+    /// The session started without an agent, with a worktree and a
+    /// terminal for the user to work in. Its first prompt starts the
+    /// agent.
+    TerminalOnly,
 }
 
 /// How a task that a tool call started went.

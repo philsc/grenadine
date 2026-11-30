@@ -956,6 +956,7 @@ pub async fn hand_off(state: &Arc<State>, req: NewCleanupSession) -> Result<Opti
     let session = crate::agent::create(
         state,
         NewAgent {
+            terminal_only: false,
             backend: req.backend,
             repo: req.repo,
             pr: None,

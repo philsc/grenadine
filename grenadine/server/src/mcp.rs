@@ -718,6 +718,7 @@ async fn handoff(
         }
     };
     let mut req = NewAgent {
+        terminal_only: false,
         backend,
         repo,
         pr,
@@ -1325,6 +1326,7 @@ mod tests {
         assert_eq!(
             proposal,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: GENERAL.into(),
                 pr: None,

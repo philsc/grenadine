@@ -139,6 +139,18 @@ fn open_key(id: &str) -> String {
     format!("grenadine.terminal-open.{id}")
 }
 
+/// Where it's kept that session `id`'s panel opens once its first
+/// terminal shows up.
+fn open_once_key(id: &str) -> String {
+    format!("grenadine.terminal-open-once.{id}")
+}
+
+/// Opens session `id`'s panel once a terminal shows up in it, e.g. the
+/// one the server opens in a session started terminal-only.
+pub fn open_once(id: &str) {
+    save_flag(&open_once_key(id), true);
+}
+
 /// Where the tab last selected in session `id` is kept, so that switching
 /// to another session and back shows the same terminal.
 fn selected_key(id: &str) -> String {
@@ -649,6 +661,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
         }
     });
     let error = RwSignal::new(None::<String>);
+    let open_once_key = open_once_key(&id);
     Effect::new(move |_| match listed.get() {
         Some(Ok(list)) => {
             let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
@@ -664,6 +677,11 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
             // come back open on an empty body.
             if selected.get_untracked().is_none() {
                 open.set(false);
+            } else if load_flag(&open_once_key, false) {
+                if let Some(s) = storage() {
+                    let _ = s.remove_item(&open_once_key);
+                }
+                open.set(true);
             }
             terminals.set(ids);
         }

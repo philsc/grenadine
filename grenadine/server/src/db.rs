@@ -1782,6 +1782,35 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_agent_title(&self, id: &str, title: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET title = ? WHERE id = ?",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the session's transcript has a prompt in it.
+    pub fn agent_has_prompt(&self, id: &str) -> Result<bool> {
+        self.agent_has_event(id, r#"{"prompt":%"#)
+    }
+
+    /// Whether the session started terminal-only, without an agent.
+    pub fn agent_started_terminal_only(&self, id: &str) -> Result<bool> {
+        self.agent_has_event(id, r#""terminal_only""#)
+    }
+
+    /// Whether one of the session's stored events matches `pattern`, a
+    /// LIKE pattern on its JSON. Events are stored with their kind as the
+    /// only key, so a prefix finds those of one kind.
+    fn agent_has_event(&self, id: &str, pattern: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM agent_events WHERE agent_id = ? AND event LIKE ?)",
+            params![id, pattern],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_agent_model(&self, id: &str, model: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE agents SET model = ? WHERE id = ?",

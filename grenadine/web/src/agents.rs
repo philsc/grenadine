@@ -1800,11 +1800,14 @@ pub fn NewSession(
     let none_installed = move || matches!(backends().get(), Some(Ok(list)) if list.is_empty());
 
     let handoff = StoredValue::new(handoff);
-    let start = move || {
+    // Starts the session with the prompt, or with a worktree and a
+    // terminal but no agent when `terminal_only`, which needs the prompt
+    // box to be empty so nothing typed is dropped.
+    let start = move |terminal_only: bool| {
         if busy()
             || none_installed()
             || dictation.busy()
-            || prompt.with_untracked(|p| p.trim().is_empty())
+            || prompt.with_untracked(|p| p.trim().is_empty()) != terminal_only
             || files.pending_untracked()
         {
             return;
@@ -1828,8 +1831,11 @@ pub fn NewSession(
         let raw_prompt = prompt.get_untracked();
         let picked = model.get_untracked();
         let model = model_arg(model);
-        let images = images.get_untracked();
-        let attachments = files.ids();
+        let (images, attachments) = if terminal_only {
+            (Vec::new(), Vec::new())
+        } else {
+            (images.get_untracked(), files.ids())
+        };
         let id = id.get_value();
         // Read here because the task outlives the form, which owns it.
         let handoff = handoff.get_value();
@@ -1848,13 +1854,18 @@ pub fn NewSession(
                 None => api::repo_settings(&repo).await.ok(),
             };
             let req = NewAgent {
+                terminal_only,
                 backend,
                 repo,
                 pr,
-                prompt: with_skill(
-                    &raw_prompt,
-                    settings.as_ref().and_then(|s| s.session_skill.as_deref()),
-                ),
+                prompt: if terminal_only {
+                    String::new()
+                } else {
+                    with_skill(
+                        &raw_prompt,
+                        settings.as_ref().and_then(|s| s.session_skill.as_deref()),
+                    )
+                },
                 permission_mode: if mode_picked {
                     mode
                 } else {
@@ -1890,6 +1901,9 @@ pub fn NewSession(
                     // Its follow-ups go on in the mode and with the model
                     // it started with.
                     adopt_start(&id, &session.id);
+                    if terminal_only {
+                        crate::terminal::open_once(&session.id);
+                    }
                     list_started(listed, updates, &session);
                     // Go to the session only while its draft is still
                     // open; the user may have moved on while it started.
@@ -1934,7 +1948,7 @@ pub fn NewSession(
                 class:locked=pr.is_some()
                 on:submit=move |ev| {
                     ev.prevent_default();
-                    start();
+                    start(false);
                 }
                 on:dragover=images::drag_over
                 on:drop=move |ev| images::drop(ev, attached)
@@ -2019,7 +2033,7 @@ pub fn NewSession(
                             }
                             if submits(&ev) {
                                 ev.prevent_default();
-                                start();
+                                start(false);
                             }
                         }
                         on:keyup=move |ev| suggest.keyup(&ev)
@@ -2076,6 +2090,21 @@ pub fn NewSession(
                     >
                         {move || if busy() { "Starting…" } else { "Start" }}
                     </button>
+                    {(!proposed).then(|| view! {
+                        <button
+                            type="button"
+                            class="terminal-only"
+                            title=move || if prompt.with(|p| p.trim().is_empty()) {
+                                "Start with a worktree and a terminal; a message later starts the agent"
+                            } else {
+                                "Empty the prompt box to start without an agent"
+                            }
+                            disabled=move || busy() || none_installed() || dictation.busy() || !prompt.with(|p| p.trim().is_empty())
+                            on:click=move |_| start(true)
+                        >
+                            "Terminal only"
+                        </button>
+                    })}
                     <RecordButton dictation=dictation />
                     <AttachButton attached=attached />
                     {asks_why.then(|| view! {
@@ -4476,6 +4505,20 @@ fn Transcript(
                         AgentEventKind::WrapUpFailed(e) => view! {
                             <pre class="turn-error">{format!("Couldn't wrap up: {e}")}</pre>
                         }.into_any(),
+                        AgentEventKind::TerminalOnly => {
+                            let joined = move || events.with(|events| {
+                                events.iter().any(|e| matches!(e.kind, AgentEventKind::Prompt(_)))
+                            });
+                            view! {
+                                <p class="turn-end terminal-only">
+                                    {move || if joined() {
+                                        "Started without an agent."
+                                    } else {
+                                        "No agent yet. Send a message to start one in this worktree."
+                                    }}
+                                </p>
+                            }.into_any()
+                        }
                         AgentEventKind::ToolResult { .. }
                         | AgentEventKind::TaskStarted { .. }
                         | AgentEventKind::TaskEnded { .. }
