@@ -832,6 +832,9 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                             aria-selected=move || (selected.get() == Some(Tab::Processes)).to_string()
                             title="What runs in the session"
                             on:click=move |_| {
+                                // A later choice than a toggle click
+                                // still waiting for the list.
+                                pending.set(false);
                                 selected.set(Some(Tab::Processes));
                                 open.set(true);
                             }
