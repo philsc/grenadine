@@ -711,14 +711,22 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
             });
         }
     };
+    // The toggle collapses the panel, or opens it on a terminal: the one
+    // last selected, else the newest, else a new one. Processes has its
+    // own tab.
     let toggle = {
         let create = create.clone();
         move |_| {
-            open.update(|o| *o = !*o);
-            if open.get_untracked()
-                && terminals.with_untracked(Vec::is_empty)
-                && selected.get_untracked() != Some(Tab::Processes)
-            {
+            if open.get_untracked() {
+                open.set(false);
+                return;
+            }
+            if matches!(selected.get_untracked(), Some(Tab::Terminal(_))) {
+                open.set(true);
+            } else if let Some(t) = terminals.with_untracked(|ts| ts.last().copied()) {
+                selected.set(Some(Tab::Terminal(t)));
+                open.set(true);
+            } else {
                 create();
             }
         }
@@ -772,16 +780,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                 <div class="terminal-resize" title="Drag to resize" on:mousedown=start_drag></div>
             })}
             <div class="terminal-bar">
-                <button
-                    class="terminal-toggle"
-                    aria-expanded=move || open.get().to_string()
-                    title="The session's processes and shells in its worktree"
-                    on:click=toggle
-                >
-                    <span class="terminal-chevron" aria-hidden="true">{move || if open.get() { "▾" } else { "▸" }}</span>
-                    "Terminal"
-                </button>
-                <div class="terminal-tabs" role="tablist">
+                <div class="terminal-tabs terminal-processes" role="tablist">
                     <span
                         class="terminal-tab"
                         class:selected=move || selected.get() == Some(Tab::Processes)
@@ -797,6 +796,17 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                             }
                         >"Processes"</button>
                     </span>
+                </div>
+                <button
+                    class="terminal-toggle"
+                    aria-expanded=move || open.get().to_string()
+                    title="Shells in the session's worktree"
+                    on:click=toggle
+                >
+                    <span class="terminal-chevron" aria-hidden="true">{move || if open.get() { "▾" } else { "▸" }}</span>
+                    "Terminal"
+                </button>
+                <div class="terminal-tabs" role="tablist">
                     <For
                         each=move || terminals.get()
                         key=|t| *t

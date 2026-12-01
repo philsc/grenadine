@@ -7752,8 +7752,13 @@ class AgentTest(ServerTestCase):
         rows = pane.locator("tbody tr")
         no_systemd = pane.get_by_text("needs a systemd user manager")
 
-        # The tab opens the panel without starting a shell, and so does the
-        # toggle while the tab is selected. A reload comes back to it.
+        # The Processes tab comes before the toggle.
+        bar = self.page.locator(".terminal-bar button")
+        expect(bar.nth(0)).to_have_text("Processes")
+        expect(bar.nth(1)).to_have_attribute("aria-expanded", "false")
+
+        # The tab opens the panel without starting a shell. The toggle
+        # collapses it, and a reload comes back to the tab.
         tab.click()
         expect(toggle).to_have_attribute("aria-expanded", "true")
         expect(tab).to_have_attribute("aria-selected", "true")
@@ -7764,16 +7769,24 @@ class AgentTest(ServerTestCase):
         ).to_be_visible()
         toggle.click()
         expect(pane).to_be_hidden()
-        toggle.click()
+        tab.click()
         expect(pane).to_be_visible()
         self.page.reload()
         expect(tab).to_have_attribute("aria-selected", "true")
         expect(pane).to_be_visible()
         expect(terminals).to_have_count(0)
 
+        # The collapsed toggle opens a terminal rather than the tab, and
+        # starts a shell when there's none.
+        toggle.click()
+        expect(pane).to_be_hidden()
+        toggle.click()
+        expect(terminals).to_have_text(["Terminal 1"])
+        expect(terminals).to_have_attribute("aria-selected", "true")
+        expect(pane).to_be_hidden()
+
         # What a terminal runs is below its shell until it ends. Slices
         # need a systemd user manager; without one a note stands in.
-        self.page.get_by_role("button", name="New terminal").click()
         expect(terminals).to_have_attribute("aria-busy", "false")
         screen = self.page.locator(".terminal-host:not([hidden]) .xterm-rows")
         expect(screen).to_contain_text(re.compile(r"[$#]"))
@@ -7796,7 +7809,18 @@ class AgentTest(ServerTestCase):
             tab.click()
             expect(sleep).to_have_count(0)
 
+        # With a shell there, the collapsed toggle opens it again instead
+        # of the tab, without starting another.
+        expect(tab).to_have_attribute("aria-selected", "true")
+        toggle.click()
+        toggle.click()
+        expect(terminals).to_have_attribute("aria-selected", "true")
+        expect(pane).to_be_hidden()
+        self.page.wait_for_timeout(500)
+        expect(terminals).to_have_text(["Terminal 1"])
+
         # The panel stays open on the tab as the last shell closes.
+        tab.click()
         self.page.get_by_role("button", name="Close terminal 1").click()
         expect(terminals).to_have_count(0)
         expect(pane).to_be_visible()
@@ -7890,7 +7914,7 @@ class AgentTest(ServerTestCase):
         self.page.wait_for_timeout(3000)
         self.assertEqual(polls, before)
 
-        self.page.get_by_role("button", name="Terminal", exact=True).click()
+        self.page.get_by_role("tab", name="Processes").click()
         snapshot = {"now_ms": now_ms, "processes": []}
         expect(pane).to_contain_text("No processes are running.")
         snapshot = {"now_ms": now_ms, "processes": None}
