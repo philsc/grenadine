@@ -7594,13 +7594,15 @@ class AgentTest(ServerTestCase):
             # Remote executors run the tests as root, whose prompt is #.
             expect(screen).to_contain_text(re.compile(r"[$#]"))
 
-        # Opening the panel starts a shell in the worktree. The output
-        # differs from the command line it echoes.
-        self.page.get_by_role("button", name="Terminal", exact=True).click()
+        # Opening the panel starts a shell in the worktree, only one even
+        # when clicked twice before it's there. The output differs from
+        # the command line it echoes.
+        self.page.get_by_role("button", name="Terminal", exact=True).dblclick()
         expect(tabs).to_have_text(["Terminal 1"])
         wait_for_shell(tabs.nth(0))
         self.page.keyboard.type('echo in-$(basename "$PWD")\n')
         expect(screen).to_contain_text(f"in-{session}")
+        expect(tabs).to_have_text(["Terminal 1"])
 
         # Another tab gets its own shell, and the first keeps its output.
         self.page.get_by_role("button", name="New terminal").click()

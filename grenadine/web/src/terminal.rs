@@ -690,13 +690,19 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
         None => {}
     });
 
+    // Whether a terminal is being opened, so that clicking the toggle
+    // again before it's there doesn't open a second one.
+    let creating = RwSignal::new(false);
     let create = {
         let id = id.clone();
         move || {
             let id = id.clone();
             error.set(None);
+            creating.set(true);
             spawn_local(async move {
-                match api::open_terminal(&id).await {
+                let opened = api::open_terminal(&id).await;
+                creating.set(false);
+                match opened {
                     Ok(t) => {
                         terminals.update(|ts| {
                             if !ts.contains(&t.id) {
@@ -726,7 +732,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
             } else if let Some(t) = terminals.with_untracked(|ts| ts.last().copied()) {
                 selected.set(Some(Tab::Terminal(t)));
                 open.set(true);
-            } else {
+            } else if !creating.get_untracked() {
                 create();
             }
         }
