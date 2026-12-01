@@ -662,7 +662,68 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
         }
     });
     let error = RwSignal::new(None::<String>);
+    // The terminal tab last selected, which the toggle goes back to after
+    // Processes was selected.
+    let last_terminal = RwSignal::new(None::<u64>);
+    Effect::new(move |_| {
+        if let Some(Tab::Terminal(t)) = selected.get() {
+            last_terminal.set(Some(t));
+        }
+    });
+    // Whether a terminal is being opened, so that clicking the toggle
+    // again before it's there doesn't open a second one.
+    let creating = RwSignal::new(false);
+    let create = {
+        let id = id.clone();
+        move || {
+            let id = id.clone();
+            error.set(None);
+            creating.set(true);
+            spawn_local(async move {
+                let opened = api::open_terminal(&id).await;
+                creating.set(false);
+                match opened {
+                    Ok(t) => {
+                        terminals.update(|ts| {
+                            if !ts.contains(&t.id) {
+                                ts.push(t.id);
+                            }
+                        });
+                        selected.set(Some(Tab::Terminal(t.id)));
+                        open.set(true);
+                    }
+                    Err(e) => error.set(Some(e)),
+                }
+            });
+        }
+    };
+    // Opens the panel on a terminal: the selected one, else the one last
+    // selected, else the newest, else a new one.
+    let show_terminal = {
+        let create = create.clone();
+        move || {
+            let pick = match selected.get_untracked() {
+                Some(Tab::Terminal(t)) => Some(t),
+                _ => terminals.with_untracked(|ts| {
+                    last_terminal
+                        .get_untracked()
+                        .filter(|t| ts.contains(t))
+                        .or_else(|| ts.last().copied())
+                }),
+            };
+            if let Some(t) = pick {
+                selected.set(Some(Tab::Terminal(t)));
+                open.set(true);
+            } else if !creating.get_untracked() {
+                create();
+            }
+        }
+    };
+    // A click on the toggle before the terminals are listed, which opens one
+    // once they are.
+    let pending = RwSignal::new(false);
     let open_once_key = open_once_key(&id);
+    let show_listed = show_terminal.clone();
     Effect::new(move |_| match listed.get() {
         Some(Ok(list)) => {
             let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
@@ -685,41 +746,29 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                 open.set(true);
             }
             terminals.set(ids);
+            if pending.get_untracked() {
+                pending.set(false);
+                show_listed();
+            }
         }
-        Some(Err(e)) => error.set(Some(e)),
+        Some(Err(e)) => {
+            pending.set(false);
+            error.set(Some(e));
+        }
         None => {}
     });
 
-    let create = {
-        let id = id.clone();
-        move || {
-            let id = id.clone();
-            error.set(None);
-            spawn_local(async move {
-                match api::open_terminal(&id).await {
-                    Ok(t) => {
-                        terminals.update(|ts| {
-                            if !ts.contains(&t.id) {
-                                ts.push(t.id);
-                            }
-                        });
-                        selected.set(Some(Tab::Terminal(t.id)));
-                        open.set(true);
-                    }
-                    Err(e) => error.set(Some(e)),
-                }
-            });
-        }
-    };
+    // The toggle collapses the panel, or opens it on a terminal. Processes
+    // has its own tab.
     let toggle = {
-        let create = create.clone();
+        let show_terminal = show_terminal.clone();
         move |_| {
-            open.update(|o| *o = !*o);
-            if open.get_untracked()
-                && terminals.with_untracked(Vec::is_empty)
-                && selected.get_untracked() != Some(Tab::Processes)
-            {
-                create();
+            if open.get_untracked() {
+                open.set(false);
+            } else if listed.with_untracked(Option::is_some) {
+                show_terminal();
+            } else {
+                pending.set(true);
             }
         }
     };
@@ -772,16 +821,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                 <div class="terminal-resize" title="Drag to resize" on:mousedown=start_drag></div>
             })}
             <div class="terminal-bar">
-                <button
-                    class="terminal-toggle"
-                    aria-expanded=move || open.get().to_string()
-                    title="The session's processes and shells in its worktree"
-                    on:click=toggle
-                >
-                    <span class="terminal-chevron" aria-hidden="true">{move || if open.get() { "▾" } else { "▸" }}</span>
-                    "Terminal"
-                </button>
-                <div class="terminal-tabs" role="tablist">
+                <div class="terminal-tabs terminal-processes" role="tablist" aria-label="Processes">
                     <span
                         class="terminal-tab"
                         class:selected=move || selected.get() == Some(Tab::Processes)
@@ -792,11 +832,25 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                             aria-selected=move || (selected.get() == Some(Tab::Processes)).to_string()
                             title="What runs in the session"
                             on:click=move |_| {
+                                // A later choice than a toggle click
+                                // still waiting for the list.
+                                pending.set(false);
                                 selected.set(Some(Tab::Processes));
                                 open.set(true);
                             }
                         >"Processes"</button>
                     </span>
+                </div>
+                <button
+                    class="terminal-toggle"
+                    aria-expanded=move || open.get().to_string()
+                    title="Shells in the session's worktree"
+                    on:click=toggle
+                >
+                    <span class="terminal-chevron" aria-hidden="true">{move || if open.get() { "▾" } else { "▸" }}</span>
+                    "Terminal"
+                </button>
+                <div class="terminal-tabs" role="tablist" aria-label="Terminals">
                     <For
                         each=move || terminals.get()
                         key=|t| *t
