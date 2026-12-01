@@ -2537,6 +2537,75 @@ class EditPrTest(ServerTestCase):
         self.assertEqual(pr.body, "")
 
 
+class MarkdownTableTest(ServerTestCase):
+    """Lays out markdown tables without breaking short words."""
+
+    WORDY = "A long explanation that has to wrap over several lines " * 6
+    URL = "https://example.com/" + "x" * 300
+
+    @classmethod
+    def load(cls, gh: FakeGitHub) -> None:
+        repo = gh.repo(scenarios.REPO)
+        repo.checkout("main")
+        repo.commit("Seed the repo", {"README.md": "# test\n"})
+        repo.push("main")
+        cls.prs = {}
+        for title, body in (
+            (
+                "Short words",
+                (
+                    "| Comment | Decision | Reasoning | Action |\n"
+                    "| --- | --- | --- | --- |\n"
+                    f"| First | Fixed | {cls.WORDY} | {cls.WORDY} |\n"
+                    f"| Second | Declined | {cls.WORDY} | {cls.WORDY} |\n"
+                ),
+            ),
+            (
+                "Long URL",
+                f"| Link | Note |\n| --- | --- |\n| {cls.URL} | Short |\n",
+            ),
+        ):
+            branch = f"table/{len(cls.prs)}"
+            repo.checkout(branch, "main")
+            repo.commit(title, {f"{branch}.md": "x\n"})
+            repo.push(branch)
+            cls.prs[title] = repo.open_pr(title, head=branch, body=body)
+
+    def open(self, title: str) -> Locator:
+        self.page.set_viewport_size({"width": 800, "height": 900})
+        pr = self.prs[title]
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{pr.number}")
+        table = self.page.locator("section.description .markdown table")
+        expect(table).to_be_visible()
+        return table
+
+    def test_short_words_stay_on_one_line(self) -> None:
+        table = self.open("Short words")
+        for word in ("Decision", "Fixed", "Declined"):
+            cell = table.locator("th, td").filter(has_text=re.compile(f"^{word}$"))
+            lines = cell.evaluate(
+                """cell => {
+                  const range = document.createRange();
+                  range.selectNodeContents(cell);
+                  return range.getClientRects().length;
+                }"""
+            )
+            self.assertEqual(lines, 1, word)
+
+    def test_a_table_too_wide_scrolls(self) -> None:
+        table = self.open("Long URL")
+        sizes = table.evaluate(
+            """table => ({
+              scroll: table.scrollWidth,
+              client: table.clientWidth,
+              table: table.getBoundingClientRect().width,
+              markdown: table.closest('.markdown').getBoundingClientRect().width,
+            })"""
+        )
+        self.assertGreater(sizes["scroll"], sizes["client"])
+        self.assertLessEqual(sizes["table"], sizes["markdown"])
+
+
 class FileOrderTest(ServerTestCase):
     """Lists a C++ header before the source files that share its stem."""
 
