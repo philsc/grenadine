@@ -20,7 +20,7 @@ use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentSession,
     AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, GENERAL, Landed,
     LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, ServerEvent, SessionKind,
-    WrapUp, WrapUpTarget, leading_command,
+    WrapUp, WrapUpTarget, leading_command, with_skill,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
@@ -602,6 +602,12 @@ struct Queued {
     attachments: Vec<Attachment>,
     mode: PermissionMode,
     model: Option<String>,
+    /// Only make the worktree and open a terminal in it, for a
+    /// terminal-only session; there's no prompt and no agent runs.
+    prepare: bool,
+    /// Whether the user wrote the prompt, rather than the server, as for
+    /// a wrap-up's or a review's.
+    from_user: bool,
 }
 
 impl Live {
@@ -678,6 +684,9 @@ fn title(prompt: &str) -> String {
         None => line.to_owned(),
     }
 }
+
+/// What a terminal-only session is called until its first prompt.
+const TERMINAL_TITLE: &str = "Terminal session";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -1292,7 +1301,14 @@ pub async fn create_session(
     title: Option<String>,
     handed_off_from: Option<&str>,
 ) -> Result<AgentSession> {
-    if req.prompt.trim().is_empty() {
+    if req.terminal_only {
+        if kind != SessionKind::Interactive {
+            bail!("only interactive sessions can start terminal-only");
+        }
+        if !req.prompt.trim().is_empty() || !req.images.is_empty() || !req.attachments.is_empty() {
+            bail!("a terminal-only session starts without a prompt");
+        }
+    } else if req.prompt.trim().is_empty() {
         bail!("the prompt is empty");
     }
     let id = uuid();
@@ -1311,7 +1327,13 @@ pub async fn create_session(
         backend: req.backend,
         repo: req.repo,
         pr: req.pr,
-        title: title.unwrap_or_else(|| self::title(&req.prompt)),
+        title: title.unwrap_or_else(|| {
+            if req.terminal_only {
+                TERMINAL_TITLE.to_owned()
+            } else {
+                self::title(&req.prompt)
+            }
+        }),
         summary: None,
         branch,
         worktree: worktree.to_string_lossy().into_owned(),
@@ -1372,6 +1394,25 @@ pub async fn create_session(
         state.poke.notify_one();
     }
     state.send(ServerEvent::AgentsChanged);
+    if req.terminal_only {
+        emit(state, &id, AgentEventKind::TerminalOnly)?;
+        let start = state.agents.with_live(&id, |l| {
+            l.queue.push_back(Queued {
+                prompt: String::new(),
+                images: Vec::new(),
+                attachments: Vec::new(),
+                mode: req.permission_mode,
+                model: req.model,
+                prepare: true,
+                from_user: false,
+            });
+            !std::mem::replace(&mut l.running, true)
+        });
+        if start {
+            tokio::spawn(run(state.clone(), id));
+        }
+        return Ok(session);
+    }
     let images = save_images(state, &id, &req.images).await?;
     if kind == SessionKind::Interactive {
         let pr = session.pr.map(|number| PrKey {
@@ -1557,7 +1598,19 @@ pub fn send(
     mode: PermissionMode,
     model: Option<String>,
 ) {
-    send_with_files(state, id, prompt, Vec::new(), Vec::new(), mode, model);
+    enqueue(
+        state,
+        id,
+        Queued {
+            prompt,
+            images: Vec::new(),
+            attachments: Vec::new(),
+            mode,
+            model,
+            prepare: false,
+            from_user: false,
+        },
+    );
 }
 
 /// Sends `prompt` like `send`, but only to a session with no turn running
@@ -1579,6 +1632,8 @@ pub fn send_if_idle(
             attachments: Vec::new(),
             mode,
             model,
+            prepare: false,
+            from_user: false,
         });
         l.running = true;
         true
@@ -1600,9 +1655,9 @@ pub fn is_busy(state: &State, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Queues a prompt with the images `save_images` saved for it and the
-/// files `attachments::claim` claimed for it. While a handoff is being
-/// written, it waits for the handoff.
+/// Queues a prompt the user wrote, with the images `save_images` saved
+/// for it and the files `attachments::claim` claimed for it. While a
+/// handoff is being written, it waits for the handoff.
 pub fn send_with_files(
     state: &Arc<State>,
     id: &str,
@@ -1612,14 +1667,26 @@ pub fn send_with_files(
     mode: PermissionMode,
     model: Option<String>,
 ) {
-    let start = state.agents.with_live(id, |l| {
-        l.queue.push_back(Queued {
+    enqueue(
+        state,
+        id,
+        Queued {
             prompt,
             images,
             attachments,
             mode,
             model,
-        });
+            prepare: false,
+            from_user: true,
+        },
+    );
+}
+
+/// Queues `queued` and starts the session's turns if none run. While a
+/// handoff is being written, it waits for the handoff.
+fn enqueue(state: &Arc<State>, id: &str, queued: Queued) {
+    let start = state.agents.with_live(id, |l| {
+        l.queue.push_back(queued);
         if l.running || l.writing_handoff {
             return false;
         }
@@ -1822,6 +1889,8 @@ pub fn queue_next(state: &State, id: &str, prompt: String, mode: Option<Permissi
             attachments: Vec::new(),
             mode: mode.clone().unwrap_or(turn_mode),
             model,
+            prepare: false,
+            from_user: false,
         });
     });
 }
@@ -4323,6 +4392,40 @@ fn pr_text(message: &str) -> (String, String) {
     (subject.trim().to_owned(), reflow(body.trim(), 72))
 }
 
+/// What the agent is told on the first turn of a session that started
+/// terminal-only.
+const TERMINAL_ONLY_NOTE: &str = "This session started without an agent: the user worked in \
+     this session's working directory on their own before sending you their first prompt. Run \
+     `git status` and `git log` to see what they changed. The grenadine MCP server's \
+     list_terminals and read_terminal tools show the shells they worked in.";
+
+/// Makes the session's worktree, or a general session's directory, if
+/// it's not there. Nothing of a general session's is lost with its
+/// directory, so one that went away comes back. A repo session's worktree
+/// is made by the first turn, not when its row is inserted, since the
+/// fetch can take a while. Returns the status to end the turn with when a
+/// delete or interrupt won the race.
+async fn ready_worktree(
+    state: &Arc<State>,
+    id: &str,
+    session: &mut AgentSession,
+) -> Result<Option<AgentStatus>> {
+    if session.repo == GENERAL {
+        tokio::fs::create_dir_all(&session.worktree).await?;
+    } else if session.base_sha.is_empty() {
+        set_status(state, id, AgentStatus::Creating);
+        ensure_worktree(state, session).await?;
+        *session = state
+            .db
+            .agent(id)?
+            .ok_or_else(|| anyhow!("the session is gone"))?;
+        if state.agents.interrupted(id) {
+            return Ok(Some(AgentStatus::Interrupted));
+        }
+    }
+    Ok(None)
+}
+
 /// Runs one prompt with the session's backend and returns the status the
 /// session ends up in.
 async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatus> {
@@ -4332,12 +4435,52 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
         attachments,
         mode,
         model,
+        prepare,
+        from_user,
     } = queued;
     let mut session = state
         .db
         .agent(id)?
         .ok_or_else(|| anyhow!("the session is gone"))?;
+    if prepare {
+        let interrupted = ready_worktree(state, id, &mut session).await?;
+        // An interrupt doesn't stop a build that's under way, so the
+        // worktree may be there anyway, and it gets its terminal.
+        if session.repo == GENERAL || !session.base_sha.is_empty() {
+            crate::terminal::open(state, &session)?;
+        }
+        return Ok(interrupted.unwrap_or(AgentStatus::Idle));
+    }
+    // The first turn of a session that started terminal-only starts its
+    // agent. The prompt check goes first: it finds an ordinary session's
+    // first prompt right away.
+    let joining = session.kind == SessionKind::Interactive
+        && !state.db.agent_has_prompt(id)?
+        && state.db.agent_started_terminal_only(id)?;
+    // Its first prompt from the user, rather than a wrap-up's, is the one
+    // it's titled and summarized after, and gets the repository's session
+    // skill, as the New form gives a first prompt. Until then it keeps
+    // its terminal-only title.
+    let naming = from_user
+        && session.kind == SessionKind::Interactive
+        && session.title == TERMINAL_TITLE
+        && state.db.agent_started_terminal_only(id)?;
+    let prompt = if naming {
+        let settings = state.db.repo_settings(&session.repo)?;
+        with_skill(&prompt, settings.session_skill.as_deref())
+    } else {
+        prompt
+    };
     emit(state, id, AgentEventKind::Prompt(prompt.clone()))?;
+    if naming {
+        state.db.set_agent_title(id, &title(&prompt))?;
+        state.send(ServerEvent::AgentsChanged);
+        let pr = session.pr.map(|number| PrKey {
+            repo: session.repo.clone(),
+            number,
+        });
+        crate::summary::start(state, id, session.backend, &prompt, pr.as_ref());
+    }
     // Reviews' prompts are written by the server, not the user.
     if session.kind != SessionKind::AutoReview
         && let Some(name) = leading_command(&prompt)
@@ -4350,22 +4493,14 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     if !attachments.is_empty() {
         emit(state, id, AgentEventKind::Attachments(attachments.clone()))?;
     }
-    // Nothing of a general session's is lost with its directory, so one
-    // that went away comes back. A repo session's worktree is made here,
-    // not when its row is inserted, since the fetch can take a while.
-    if session.repo == GENERAL {
-        tokio::fs::create_dir_all(&session.worktree).await?;
-    } else if session.base_sha.is_empty() {
-        set_status(state, id, AgentStatus::Creating);
-        ensure_worktree(state, &session).await?;
-        // A delete or interrupt that won the race stops the turn here.
-        session = state
-            .db
-            .agent(id)?
-            .ok_or_else(|| anyhow!("the session is gone"))?;
-        if state.agents.interrupted(id) {
-            return Ok(AgentStatus::Interrupted);
-        }
+    // A worktree still to build here means the session's own build failed
+    // or was interrupted, so it never opened its terminal either.
+    let unprepared = session.repo != GENERAL && session.base_sha.is_empty();
+    if let Some(status) = ready_worktree(state, id, &mut session).await? {
+        return Ok(status);
+    }
+    if joining && unprepared && state.agents.terminals.list(id).is_empty() {
+        crate::terminal::open(state, &session)?;
     }
     set_status(state, id, AgentStatus::Running);
 
@@ -4382,6 +4517,7 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
             .as_ref()
             .map(|pr| pr_note(pr, &landed_prs(&session))),
         landed_note(&session),
+        joining.then(|| TERMINAL_ONLY_NOTE.to_owned()),
         terminals_note(state, id),
         Some(images_note()),
         handoff_note(&session),
@@ -4931,6 +5067,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         let req = |draft: Option<&str>, attachments: Vec<String>| NewAgent {
+            terminal_only: false,
             draft: draft.map(str::to_owned),
             backend: AgentBackend::Claude,
             repo: GENERAL.into(),
@@ -4977,6 +5114,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
 
     fn new_repo_session() -> NewAgent {
         NewAgent {
+            terminal_only: false,
             backend: AgentBackend::Claude,
             repo: "owner/name".into(),
             pr: None,
@@ -5390,6 +5528,245 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
     const READ_PROMPT: &str =
         r#"prompt=$(sed -n 's/.*"text":"\(\(\\.\|[^\\"]\)*\)".*/\1/p' | sed 's/\\"/"/g')"#;
 
+    /// A terminal-only session gets its worktree and a terminal but no
+    /// turn. Its first prompt titles it and starts the agent there, told
+    /// that the user worked in it first; later turns resume as usual.
+    #[tokio::test]
+    async fn a_terminal_only_session_starts_its_agent_with_its_first_prompt() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"#!/bin/sh
+{READ_PROMPT}
+echo "$* | $prompt" >> {log}
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+"#,
+            log = log.display()
+        );
+        let mut state = state_with_claude(&fx, dir.path(), &script);
+        Arc::get_mut(&mut state).unwrap().agents.terminals =
+            crate::terminal::Terminals::new("/bin/sh".into());
+        let session = create(
+            &state,
+            NewAgent {
+                prompt: String::new(),
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap();
+        let id = &session.id;
+        assert_eq!(session.title, "Terminal session");
+        let transcript = wait_for_turns(&state, id, 0).await;
+        assert_eq!(transcript, [AgentEventKind::TerminalOnly]);
+        let ready = state.db.agent(id).unwrap().unwrap();
+        assert_eq!(ready.status, AgentStatus::Idle);
+        assert!(!ready.base_sha.is_empty());
+        assert!(std::path::Path::new(&ready.worktree).join(".git").exists());
+        assert_eq!(state.agents.terminals.list(id).len(), 1);
+        assert!(!log.exists());
+
+        state
+            .db
+            .set_repo_settings(
+                "owner/name",
+                &grenadine_core::api::RepoSettings {
+                    session_skill: Some("foo".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // A prompt the server writes, as a wrap-up's, starts the agent but
+        // doesn't name the session or get the skill.
+        send(
+            &state,
+            id,
+            "Wrap up".into(),
+            PermissionMode::from("auto"),
+            None,
+        );
+        let transcript = wait_for_turns(&state, id, 1).await;
+        assert_eq!(transcript[1], AgentEventKind::Prompt("Wrap up".into()));
+        assert_eq!(
+            state.db.agent(id).unwrap().unwrap().title,
+            "Terminal session"
+        );
+
+        // The user's first prompt gets the repository's session skill, as
+        // the New form gives one, and names the session.
+        let user = |prompt: &str| {
+            send_with_files(
+                &state,
+                id,
+                prompt.into(),
+                Vec::new(),
+                Vec::new(),
+                PermissionMode::from("auto"),
+                None,
+            )
+        };
+        user("Fix the build\nIt's red.");
+        let transcript = wait_for_turns(&state, id, 2).await;
+        assert!(
+            transcript.contains(&AgentEventKind::Prompt(
+                "/foo Fix the build\nIt's red.".into()
+            )),
+            "{transcript:?}"
+        );
+        assert_eq!(
+            state.db.agent(id).unwrap().unwrap().title,
+            "/foo Fix the build"
+        );
+        user("again");
+        let transcript = wait_for_turns(&state, id, 3).await;
+        assert!(
+            transcript.contains(&AgentEventKind::Prompt("again".into())),
+            "{transcript:?}"
+        );
+        assert_eq!(
+            state.db.agent(id).unwrap().unwrap().title,
+            "/foo Fix the build"
+        );
+
+        // Only the agent's first turn is told how the session started.
+        let log = std::fs::read_to_string(&log).unwrap();
+        let first = log
+            .split("\n-p ")
+            .find(|c| c.contains(&format!("--session-id {id} ")))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(first.trim_end().ends_with(" | Wrap up"), "{log}");
+        assert!(
+            first.contains("This session started without an agent"),
+            "{log}"
+        );
+        let resumed: Vec<_> = log
+            .split("\n-p ")
+            .filter(|c| c.contains(&format!("--resume {id} ")))
+            .collect();
+        assert_eq!(resumed.len(), 2, "{log}");
+        assert!(resumed[1].trim_end().ends_with(" | again"), "{log}");
+        assert!(
+            resumed
+                .iter()
+                .all(|c| !c.contains("started without an agent")),
+            "{log}"
+        );
+        state.agents.terminals.close_all(id).await;
+    }
+
+    /// A terminal-only session whose worktree build failed gets its
+    /// terminal from the first prompt's turn, which builds the worktree.
+    #[tokio::test]
+    async fn a_terminal_only_session_whose_build_failed_opens_its_terminal_later() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
+        Arc::get_mut(&mut state).unwrap().agents.terminals =
+            crate::terminal::Terminals::new("/bin/sh".into());
+        let session = create(
+            &state,
+            NewAgent {
+                prompt: String::new(),
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap();
+        let id = &session.id;
+        wait_for_turns(&state, id, 0).await;
+        // As if the build had failed: no worktree base and no terminal.
+        state.agents.terminals.close_all(id).await;
+        state.db.set_agent_base(id, "").unwrap();
+
+        send(&state, id, "go".into(), PermissionMode::from("auto"), None);
+        wait_for_turns(&state, id, 1).await;
+        assert!(!state.db.agent(id).unwrap().unwrap().base_sha.is_empty());
+        assert_eq!(state.agents.terminals.list(id).len(), 1);
+
+        // Later turns don't open more.
+        state.agents.terminals.close_all(id).await;
+        send(
+            &state,
+            id,
+            "again".into(),
+            PermissionMode::from("auto"),
+            None,
+        );
+        wait_for_turns(&state, id, 2).await;
+        assert!(state.agents.terminals.list(id).is_empty());
+    }
+
+    /// An interrupt doesn't stop a terminal-only session's worktree
+    /// build that's under way, so the session still gets its terminal.
+    #[tokio::test]
+    async fn a_terminal_only_session_interrupted_while_building_opens_its_terminal() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
+        Arc::get_mut(&mut state).unwrap().agents.terminals =
+            crate::terminal::Terminals::new("/bin/sh".into());
+        let cloned = state.repos["owner/name"].clone();
+        let held = cloned.git_lock.lock().await;
+        let session = create(
+            &state,
+            NewAgent {
+                prompt: String::new(),
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap();
+        let id = &session.id;
+        for _ in 0..500 {
+            // The build waits for the held lock once its turn runs.
+            if state.agents.with_live(id, |l| l.turn.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        interrupt(&state, id);
+        drop(held);
+        for _ in 0..500 {
+            if !is_busy(&state, id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let done = state.db.agent(id).unwrap().unwrap();
+        assert_eq!(done.status, AgentStatus::Interrupted);
+        assert!(!done.base_sha.is_empty());
+        assert_eq!(state.agents.terminals.list(id).len(), 1);
+        state.agents.terminals.close_all(id).await;
+    }
+
+    /// A terminal-only start can't carry a prompt, which nothing would
+    /// send.
+    #[tokio::test]
+    async fn a_terminal_only_session_starts_without_a_prompt() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
+        let e = create(
+            &state,
+            NewAgent {
+                terminal_only: true,
+                ..new_repo_session()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "a terminal-only session starts without a prompt"
+        );
+        assert!(state.db.agents().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn runs_turns_in_a_worktree_and_resumes() {
         let fx = crate::git::tests::fixture();
@@ -5411,6 +5788,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Hi there"
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -5544,6 +5922,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -5593,6 +5972,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.2
         let state = state_with_claude(&fx, dir.path(), script);
 
         let req = |prompt: &str| NewAgent {
+            terminal_only: false,
             backend: AgentBackend::Claude,
             repo: "owner/name".into(),
             pr: None,
@@ -5686,6 +6066,7 @@ sleep 3
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -5848,6 +6229,7 @@ done
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -5888,6 +6270,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"","total_
         );
         let state = state_with_claude(&fx, dir.path(), &script);
         let new = |pr| NewAgent {
+            terminal_only: false,
             backend: AgentBackend::Claude,
             repo: GENERAL.into(),
             pr,
@@ -5991,6 +6374,7 @@ esac
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6134,6 +6518,7 @@ esac
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6399,6 +6784,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6585,6 +6971,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6622,6 +7009,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6677,6 +7065,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6850,6 +7239,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -6947,6 +7337,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = create(
             state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: Some(number),
@@ -9535,6 +9926,7 @@ pub(crate) mod devin_tests {
         create(
             state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Devin,
                 repo: fx.clone.slug.clone(),
                 pr: None,
@@ -9786,6 +10178,7 @@ pub(crate) mod devin_tests {
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Devin,
                 repo: fx.clone.slug.clone(),
                 pr: None,
@@ -10051,6 +10444,7 @@ mod devin_job_tests {
         let session = create(
             &state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Devin,
                 repo: fx.clone.slug.clone(),
                 pr: None,
@@ -10209,6 +10603,7 @@ esac
             let session = create(
                 &state,
                 NewAgent {
+                    terminal_only: false,
                     backend: AgentBackend::Devin,
                     repo: fx.clone.slug.clone(),
                     pr: None,
@@ -10350,6 +10745,8 @@ esac
                 attachments: Vec::new(),
                 mode: PermissionMode::from("auto"),
                 model: None,
+                prepare: false,
+                from_user: false,
             })
         });
         with("c", |l| l.landing = true);

@@ -1458,7 +1458,17 @@ async fn create_agent(AxState(state): St, Json(req): Json<NewAgent>) -> ApiResul
 /// The response refusing to start `req`, if it can't be started: from
 /// the form, or from a handoff's approval card.
 async fn check_new_agent(state: &Arc<State>, req: &NewAgent) -> Option<Response> {
-    if req.prompt.trim().is_empty() {
+    if req.terminal_only {
+        if !req.prompt.trim().is_empty() || !req.images.is_empty() || !req.attachments.is_empty() {
+            return Some(
+                (
+                    StatusCode::BAD_REQUEST,
+                    "a terminal-only session starts without a prompt",
+                )
+                    .into_response(),
+            );
+        }
+    } else if req.prompt.trim().is_empty() {
         return Some((StatusCode::BAD_REQUEST, "the prompt is empty").into_response());
     }
     if let Some(d) = &req.draft
@@ -3405,6 +3415,7 @@ mod tests {
         // The listing failing keeps Claude Code offered.
         let state = crate::agent::tests::state_with_claude(&fx, dir.path(), "#!/bin/sh\nexit 1\n");
         let req = |mode: &str| NewAgent {
+            terminal_only: false,
             backend: grenadine_core::api::AgentBackend::Claude,
             repo: GENERAL.into(),
             pr: None,
@@ -3433,6 +3444,7 @@ mod tests {
     async fn a_missing_backend_is_rejected() {
         let state = crate::sync::test_state();
         let req = NewAgent {
+            terminal_only: false,
             backend: grenadine_core::api::AgentBackend::Claude,
             repo: GENERAL.into(),
             pr: None,

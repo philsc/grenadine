@@ -506,6 +506,7 @@ async fn launch(
     }
     tracing::info!("{}#{}: starting a review of {head}", key.repo, key.number);
     let req = NewAgent {
+        terminal_only: false,
         backend: settings.review_backend,
         repo: key.repo.clone(),
         pr: Some(key.number),
@@ -1163,6 +1164,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let req = NewAgent {
+            terminal_only: false,
             backend: AgentBackend::Claude,
             repo: fx.clone.slug.clone(),
             pr: None,
@@ -1467,6 +1469,7 @@ sleep 30
             .unwrap()
             .unwrap();
         let req = NewAgent {
+            terminal_only: false,
             backend: AgentBackend::Devin,
             repo: fx.clone.slug.clone(),
             pr: None,

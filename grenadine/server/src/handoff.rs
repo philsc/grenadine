@@ -312,6 +312,7 @@ async fn write(state: &Arc<State>, session: &AgentSession, req: &WriteHandoff) -
         images: Vec::new(),
         attachments: Vec::new(),
         draft: None,
+        terminal_only: false,
     })
 }
 
@@ -570,6 +571,7 @@ esac
         let session = agent::create(
             state,
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
@@ -648,6 +650,7 @@ esac
                 ..proposed.clone()
             },
             NewAgent {
+                terminal_only: false,
                 backend: AgentBackend::Claude,
                 repo: "owner/name".into(),
                 pr: None,
