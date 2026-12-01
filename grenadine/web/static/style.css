@@ -794,11 +794,21 @@ input[type="text"] {
   border-radius: 6px;
   overflow-x: auto;
 }
+/* A table shrinks to fit and scrolls sideways when even its longest words
+   don't fit, so it never widens the page. */
 .markdown table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
 }
+/* `anywhere` would let the table layout squeeze a column down to one
+   character, breaking short words that would fit. `break-word` keeps each
+   column at least as wide as its longest word. */
 .markdown td,
 .markdown th {
+  overflow-wrap: break-word;
   border: 1px solid var(--border);
   padding: 4px 8px;
 }
