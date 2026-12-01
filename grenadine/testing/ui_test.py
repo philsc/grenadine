@@ -7622,6 +7622,16 @@ class AgentTest(ServerTestCase):
         expect(tabs.nth(0)).to_have_attribute("aria-selected", "true")
         expect(screen).to_contain_text(f"in-{session}")
 
+        # After Processes, the toggle goes back to the terminal last
+        # selected rather than the newest.
+        toggle = self.page.get_by_role("button", name="Terminal", exact=True)
+        self.page.get_by_role("tab", name="Processes").click()
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        toggle.click()
+        expect(tabs.nth(0)).to_have_attribute("aria-selected", "true")
+        expect(screen).to_contain_text(f"in-{session}")
+
         # Each session keeps its own panel: another session without
         # terminals has it collapsed, and coming back shows the tab that
         # was selected.

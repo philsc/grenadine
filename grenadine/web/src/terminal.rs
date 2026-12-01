@@ -662,34 +662,14 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
         }
     });
     let error = RwSignal::new(None::<String>);
-    let open_once_key = open_once_key(&id);
-    Effect::new(move |_| match listed.get() {
-        Some(Ok(list)) => {
-            let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
-            let is_there = |tab: &Tab| match tab {
-                Tab::Processes => true,
-                Tab::Terminal(t) => ids.contains(t),
-            };
-            if !selected.get_untracked().as_ref().is_some_and(is_there) {
-                let kept = stored.filter(|t| *t != Tab::Processes && is_there(t));
-                selected.set(kept.or_else(|| ids.last().copied().map(Tab::Terminal)));
-            }
-            // Without a tab there's nothing to show, so the panel doesn't
-            // come back open on an empty body.
-            if selected.get_untracked().is_none() {
-                open.set(false);
-            } else if load_flag(&open_once_key, false) {
-                if let Some(s) = storage() {
-                    let _ = s.remove_item(&open_once_key);
-                }
-                open.set(true);
-            }
-            terminals.set(ids);
+    // The terminal tab last selected, which the toggle goes back to after
+    // Processes was selected.
+    let last_terminal = RwSignal::new(None::<u64>);
+    Effect::new(move |_| {
+        if let Some(Tab::Terminal(t)) = selected.get() {
+            last_terminal.set(Some(t));
         }
-        Some(Err(e)) => error.set(Some(e)),
-        None => {}
     });
-
     // Whether a terminal is being opened, so that clicking the toggle
     // again before it's there doesn't open a second one.
     let creating = RwSignal::new(false);
@@ -717,24 +697,78 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
             });
         }
     };
-    // The toggle collapses the panel, or opens it on a terminal: the one
-    // last selected, else the newest, else a new one. Processes has its
-    // own tab. No terminal is opened before the list shows whether there
-    // are some already.
-    let toggle = {
+    // Opens the panel on a terminal: the selected one, else the one last
+    // selected, else the newest, else a new one.
+    let show_terminal = {
         let create = create.clone();
+        move || {
+            let pick = match selected.get_untracked() {
+                Some(Tab::Terminal(t)) => Some(t),
+                _ => terminals.with_untracked(|ts| {
+                    last_terminal
+                        .get_untracked()
+                        .filter(|t| ts.contains(t))
+                        .or_else(|| ts.last().copied())
+                }),
+            };
+            if let Some(t) = pick {
+                selected.set(Some(Tab::Terminal(t)));
+                open.set(true);
+            } else if !creating.get_untracked() {
+                create();
+            }
+        }
+    };
+    // A click on the toggle before the terminals are listed, which opens one
+    // once they are.
+    let pending = RwSignal::new(false);
+    let open_once_key = open_once_key(&id);
+    let show_listed = show_terminal.clone();
+    Effect::new(move |_| match listed.get() {
+        Some(Ok(list)) => {
+            let ids: Vec<u64> = list.iter().map(|t| t.id).collect();
+            let is_there = |tab: &Tab| match tab {
+                Tab::Processes => true,
+                Tab::Terminal(t) => ids.contains(t),
+            };
+            if !selected.get_untracked().as_ref().is_some_and(is_there) {
+                let kept = stored.filter(|t| *t != Tab::Processes && is_there(t));
+                selected.set(kept.or_else(|| ids.last().copied().map(Tab::Terminal)));
+            }
+            // Without a tab there's nothing to show, so the panel doesn't
+            // come back open on an empty body.
+            if selected.get_untracked().is_none() {
+                open.set(false);
+            } else if load_flag(&open_once_key, false) {
+                if let Some(s) = storage() {
+                    let _ = s.remove_item(&open_once_key);
+                }
+                open.set(true);
+            }
+            terminals.set(ids);
+            if pending.get_untracked() {
+                pending.set(false);
+                show_listed();
+            }
+        }
+        Some(Err(e)) => {
+            pending.set(false);
+            error.set(Some(e));
+        }
+        None => {}
+    });
+
+    // The toggle collapses the panel, or opens it on a terminal. Processes
+    // has its own tab.
+    let toggle = {
+        let show_terminal = show_terminal.clone();
         move |_| {
             if open.get_untracked() {
                 open.set(false);
-                return;
-            }
-            if matches!(selected.get_untracked(), Some(Tab::Terminal(_))) {
-                open.set(true);
-            } else if let Some(t) = terminals.with_untracked(|ts| ts.last().copied()) {
-                selected.set(Some(Tab::Terminal(t)));
-                open.set(true);
-            } else if !creating.get_untracked() && listed.with_untracked(Option::is_some) {
-                create();
+            } else if listed.with_untracked(Option::is_some) {
+                show_terminal();
+            } else {
+                pending.set(true);
             }
         }
     };
