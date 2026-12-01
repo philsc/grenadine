@@ -719,7 +719,8 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
     };
     // The toggle collapses the panel, or opens it on a terminal: the one
     // last selected, else the newest, else a new one. Processes has its
-    // own tab.
+    // own tab. No terminal is opened before the list shows whether there
+    // are some already.
     let toggle = {
         let create = create.clone();
         move |_| {
@@ -732,7 +733,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
             } else if let Some(t) = terminals.with_untracked(|ts| ts.last().copied()) {
                 selected.set(Some(Tab::Terminal(t)));
                 open.set(true);
-            } else if !creating.get_untracked() {
+            } else if !creating.get_untracked() && listed.with_untracked(Option::is_some) {
                 create();
             }
         }
@@ -786,7 +787,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                 <div class="terminal-resize" title="Drag to resize" on:mousedown=start_drag></div>
             })}
             <div class="terminal-bar">
-                <div class="terminal-tabs terminal-processes" role="tablist">
+                <div class="terminal-tabs terminal-processes" role="tablist" aria-label="Processes">
                     <span
                         class="terminal-tab"
                         class:selected=move || selected.get() == Some(Tab::Processes)
@@ -812,7 +813,7 @@ pub fn TerminalPanel(id: String, #[prop(optional)] compact: bool) -> impl IntoVi
                     <span class="terminal-chevron" aria-hidden="true">{move || if open.get() { "▾" } else { "▸" }}</span>
                     "Terminal"
                 </button>
-                <div class="terminal-tabs" role="tablist">
+                <div class="terminal-tabs" role="tablist" aria-label="Terminals">
                     <For
                         each=move || terminals.get()
                         key=|t| *t
