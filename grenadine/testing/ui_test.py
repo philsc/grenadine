@@ -9704,6 +9704,10 @@ class AutoReviewTest(ServerTestCase):
         # cancelling it.
         expect(box.locator(".agent-status")).to_have_text("working…")
         expect(box.get_by_role("button", name=re.compile("Review"))).to_have_count(0)
+        # The hash is the commit under review, labelled as one.
+        expect(box.locator(".auto-review-state")).to_contain_text(
+            f"commit {pr.head_oid[:8]}"
+        )
         expect(box.get_by_role("link", name="Open session")).to_have_attribute(
             "href", re.compile(r"^#/auto-reviews/review/\d+$")
         )
