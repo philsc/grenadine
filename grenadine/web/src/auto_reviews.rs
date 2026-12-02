@@ -334,7 +334,7 @@ pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl
         let short = r.head_oid.chars().take(8).collect::<String>();
         let active = matches!(r.state, AutoReviewState::Queued | AutoReviewState::Running);
         let queued = r.state == AutoReviewState::Queued;
-        let mut meta = vec![short];
+        let mut meta = Vec::new();
         // Nothing's spent before it starts, and little early on.
         if !active || r.cost > 0.0 {
             meta.push(cost(r.cost, r.cost_unit));
@@ -366,7 +366,11 @@ pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl
         view! {
             <p class="auto-review-state">
                 {badge(&r)}
-                <span class="muted">{meta.join(" · ")}</span>
+                // The commit it reviews, not its session.
+                <span class="muted">
+                    "commit " <code>{short}</code>
+                    {meta.into_iter().map(|m| format!(" · {m}")).collect::<String>()}
+                </span>
             </p>
             {r.error.clone().map(|e| view! { <p class="muted auto-review-error">{e}</p> })}
             {queued.then(|| view! {
