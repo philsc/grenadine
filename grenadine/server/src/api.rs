@@ -1777,6 +1777,7 @@ async fn agent_message(
         files,
         msg.permission_mode,
         msg.model,
+        msg.queue,
     );
     Ok(StatusCode::NO_CONTENT.into_response())
 }

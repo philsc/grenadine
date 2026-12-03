@@ -414,7 +414,11 @@ if "--json-schema" in args:
 import os
 import pathlib
 import re
-content = json.loads(sys.stdin.read())["message"]["content"]
+import select
+# Like Claude Code, it reads one stream-json message per line, and its
+# stdin stays open for the user's hints until its answer.
+message = json.loads(sys.stdin.readline())
+content = message["message"]["content"]
 images = sum(block["type"] == "image" for block in content)
 ATTACHED = "The user attached these files"
 texts = [block["text"] for block in content if block["type"] == "text"]
@@ -469,6 +473,14 @@ emit({
     "skills": ["bar", "baz", "foo"],
     "terminal_slash_commands": ["doctor"],
 })
+
+
+def replay(message):
+    # What --replay-user-messages echoes once it has the message.
+    emit({"type": "user", "message": message["message"], "uuid": message.get("uuid") or uuid.uuid4().hex, "isReplay": True})
+
+
+replay(message)
 for word in ["Working ", "on ", "it"]:
     emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": word}}})
     time.sleep(0.05)
@@ -698,6 +710,17 @@ if long:
         size = 1024 + (29 * 1024) * i // max(count - 1, 1)
         padding = ("0123456789abcdef" * ((size // 16) + 1))[:size]
         result(tool_use, f"result {i}: {padding}")
+# `steer` runs a Bash command that waits for a hint, and says what the
+# hint said once it has it.
+if prompt == "steer":
+    tool_use = use("Bash", {"command": "make"})
+    ready, _, _ = select.select([sys.stdin], [], [], 30)
+    hint = json.loads(sys.stdin.readline()) if ready else None
+    result(tool_use, "built")
+    if hint:
+        replay(hint)
+        said = "".join(b["text"] for b in hint["message"]["content"] if b["type"] == "text")
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"Steered: {said}"}]}})
 # `background N` runs a command of N seconds in the background: the call
 # returns at once, and the process goes on after its answer until the
 # command's task is over, as Claude Code's does.
@@ -711,6 +734,10 @@ emit({"type": "result", "subtype": "success", "is_error": False, "result": "", "
 if background:
     time.sleep(float(seconds))
     emit({"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": background, "status": "completed", "output_file": "", "summary": ""})
+# Like Claude Code, it takes a hint that came too late for the answer as
+# a turn of its own, until its stdin closes.
+for line in sys.stdin:
+    subprocess.run([sys.argv[0], *args], input=line, text=True, check=False)
 """
 
 
@@ -9538,6 +9565,65 @@ class AgentTest(ServerTestCase):
         expect(self.page.locator(".turn-end")).to_have_text(
             ["Done · $0.01", "Done · $0.01"]
         )
+
+    def start_auto_session(self, prompt: str) -> None:
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill(prompt)
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+
+    def test_steering_a_running_turn(self) -> None:
+        self.start_auto_session("steer")
+        transcript = self.page.locator(".transcript")
+        expect(transcript.locator(".tool").filter(has_text="make")).to_be_visible()
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
+        follow_up.fill("use the other file")
+        follow_up.press("Enter")
+        # The agent gets it in the same turn, and it shows where it did.
+        expect(transcript.locator(".turn-text").last).to_have_text(
+            "Steered: use the other file"
+        )
+        hint = transcript.locator(".turn-hint")
+        expect(hint.locator(".turn-hint-label")).to_have_text(["Hint"])
+        expect(hint.locator(".turn-prompt")).to_have_text("use the other file")
+        expect(transcript.locator(".turn-end")).to_have_text(["Done · $0.01"])
+        expect(self.page.locator(".agent-status-line .agent-status")).to_have_text(
+            "idle"
+        )
+        self.delete_session()
+
+    def test_alt_enter_queues_a_follow_up(self) -> None:
+        self.start_auto_session("sleep 3")
+        transcript = self.page.locator(".transcript")
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
+        follow_up.fill("after it")
+        follow_up.press("Alt+Enter")
+        # It's a turn of its own, after the running one.
+        expect(transcript.locator(".turn-end")).to_have_text(
+            ["Done · $0.01", "Done · $0.01"], timeout=20_000
+        )
+        expect(transcript.locator(".turn-prompt").last).to_have_text("after it")
+        expect(transcript.locator(".turn-hint")).to_have_count(0)
+        self.delete_session()
+
+    def test_stopping_drops_a_pending_hint(self) -> None:
+        self.start_auto_session("sleep 30")
+        transcript = self.page.locator(".transcript")
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
+        follow_up.fill("too late")
+        follow_up.press("Enter")
+        label = transcript.locator(".turn-hint .turn-hint-label")
+        expect(label).to_have_text(["Hint · waiting for the agent"])
+        self.page.get_by_role("button", name="Stop").click()
+        expect(label).to_have_text(["Hint · not delivered"])
+        expect(self.page.locator(".agent-status-line .agent-status")).to_have_text(
+            "interrupted"
+        )
+        self.delete_session()
 
     def test_tab_counts_waiting_sessions(self) -> None:
         tab = self.page.locator(".topbar-tabs a").filter(has_text="Agents")

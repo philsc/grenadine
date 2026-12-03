@@ -3456,3 +3456,11 @@ dialog.settings-dialog::backdrop {
   margin-right: auto;
   font-size: 12px;
 }
+.turn-hint-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-bottom: 2px;
+}
+.turn-hint .turn-prompt {
+  border: 1px dashed var(--border);
+}

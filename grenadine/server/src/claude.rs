@@ -152,11 +152,14 @@ fn parse_models(line: &str) -> Option<Vec<AgentModelInfo>> {
 /// in `dir` named `images`, and `attached`, what it's told about the
 /// files attached to the prompt. The text goes last: Claude Code only
 /// takes a prompt for a slash command when its last block is the command.
+/// `uuid` is the message's id, which `--replay-user-messages` echoes
+/// once Claude gets the message.
 async fn user_message(
     prompt: &str,
     dir: &Path,
     images: &[String],
     attached: Option<&str>,
+    uuid: Option<&str>,
 ) -> Result<String> {
     let mut content = Vec::new();
     for name in images {
@@ -181,11 +184,14 @@ async fn user_message(
     if !prompt.trim().is_empty() {
         content.push(json!({"type": "text", "text": prompt}));
     }
-    let message = json!({
+    let mut message = json!({
         "type": "user",
         "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
     });
+    if let Some(uuid) = uuid {
+        message["uuid"] = uuid.into();
+    }
     Ok(format!("{message}\n"))
 }
 
@@ -239,6 +245,8 @@ async fn turn(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Says when Claude gets each hint.
+        "--replay-user-messages",
         "--permission-mode",
         mode.as_str(),
         "--permission-prompt-tool",
@@ -265,7 +273,8 @@ async fn turn(
     if attachments.is_dir() {
         cmd.arg("--allowedTools").arg(read_rule(&attachments));
     }
-    let input = user_message(prompt, &state.agents.images().join(id), images, attached).await?;
+    let images_dir = state.agents.images().join(id);
+    let input = user_message(prompt, &images_dir, images, attached, None).await?;
     let mut child = cmd
         .spawn()
         .with_context(|| format!("can't run {}", claude.display()))?;
@@ -273,14 +282,24 @@ async fn turn(
     state.agents.set_stopper(id, stopper.clone());
     // The prompt goes through stdin so that one starting with `-` isn't
     // taken for a flag. If claude exits without reading it, its exit status
-    // and stderr below say why.
-    let mut stdin = child.stdin.take().unwrap();
-    if let Err(e) = stdin.write_all(input.as_bytes()).await
-        && e.kind() != std::io::ErrorKind::BrokenPipe
+    // and stderr below say why. Stdin stays open for the user's hints
+    // until the turn's answer: Claude Code exits once it's closed.
+    let mut stdin = child.stdin.take();
+    if let Some(pipe) = &mut stdin
+        && let Err(e) = pipe.write_all(input.as_bytes()).await
     {
-        return Err(e.into());
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(e.into());
+        }
+        stdin = None;
     }
-    drop(stdin);
+    let mut hints = state.agents.open_hints(id);
+    let mut taking_hints = stdin.is_some();
+    if !taking_hints {
+        crate::agent::close_hints(state, id, &mut hints);
+    }
+    // The hints written to Claude that it hasn't got yet, by uuid.
+    let mut sent: Vec<String> = Vec::new();
 
     let stderr = crate::agent::stderr_tail(child.stderr.take().unwrap());
     let mut lines = OutputLines::new(child.stdout.take().unwrap(), stopper);
@@ -290,21 +309,77 @@ async fn turn(
     // background subagent's, don't put the deadline off.
     let mut deadline = None;
     loop {
-        let line = match deadline {
-            Some(at) => match tokio::time::timeout_at(at, lines.next(state)).await {
-                Ok(line) => line?,
-                Err(_) => {
-                    sink.background();
-                    deadline = None;
+        let next = async {
+            match deadline {
+                Some(at) => tokio::time::timeout_at(at, lines.next(state)).await.ok(),
+                None => Some(lines.next(state).await),
+            }
+        };
+        let line = tokio::select! {
+            line = next => line,
+            hint = hints.recv(), if taking_hints => {
+                let Some(hint) = hint else {
+                    // The user stopped the turn.
+                    taking_hints = false;
+                    stdin = None;
                     continue;
+                };
+                let uuid = crate::agent::uuid();
+                let attached = crate::attachments::note(
+                    state.agents.attachments(),
+                    id,
+                    &hint.attachments,
+                );
+                let message = user_message(
+                    &hint.prompt,
+                    &images_dir,
+                    &hint.images,
+                    attached.as_deref(),
+                    Some(&uuid),
+                )
+                .await;
+                sink.event(AgentEventKind::Hint {
+                    id: uuid.clone(),
+                    prompt: hint.prompt,
+                    images: hint.images,
+                    attachments: hint.attachments,
+                })?;
+                let written = match (message, &mut stdin) {
+                    (Ok(message), Some(pipe)) => {
+                        pipe.write_all(message.as_bytes()).await.is_ok()
+                    }
+                    (Err(e), _) => {
+                        tracing::warn!("agent {id}: hint: {e:#}");
+                        false
+                    }
+                    (_, None) => false,
+                };
+                if written {
+                    sent.push(uuid);
+                } else {
+                    sink.event(AgentEventKind::HintDropped { id: uuid })?;
                 }
-            },
-            None => lines.next(state).await?,
+                continue;
+            }
+        };
+        let line = match line {
+            Some(line) => line?,
+            None => {
+                sink.background();
+                deadline = None;
+                continue;
+            }
         };
         let Some(line) = line else {
             break;
         };
         match parse_line(&line) {
+            Parsed::Replayed { uuid } => {
+                if let Some(i) = sent.iter().position(|u| *u == uuid) {
+                    sent.remove(i);
+                    sink.event(AgentEventKind::HintDelivered { id: uuid })?;
+                }
+            }
             Parsed::Started { model, commands } => {
                 sink.started(id, model)?;
                 if let Some(commands) = commands {
@@ -314,15 +389,37 @@ async fn turn(
             Parsed::Events(events) => {
                 // A task starting or ending isn't the agent working, so
                 // it leaves the deadline alone.
+                // A hint Claude hasn't got yet makes a turn of its own
+                // after the answer, in the same process.
                 if let Some(last) = events.last().filter(|e| !e.is_task()) {
                     deadline = matches!(last, AgentEventKind::TurnEnded { error: None, .. })
-                        .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE);
+                        .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
+                        .filter(|_| sent.is_empty());
                 }
+                let answered = events
+                    .iter()
+                    .any(|e| matches!(e, AgentEventKind::TurnEnded { .. }));
                 for kind in events {
                     sink.event(kind)?;
                 }
+                // Once the agent has answered and has every hint, the
+                // turn takes no more: closing stdin lets Claude Code exit,
+                // or go on with only its background tasks. Hints sent
+                // meanwhile wait for the next turn.
+                if answered && sent.is_empty() && taking_hints {
+                    taking_hints = false;
+                    crate::agent::close_hints(state, id, &mut hints);
+                    stdin = None;
+                }
             }
         }
+    }
+    if taking_hints {
+        crate::agent::close_hints(state, id, &mut hints);
+    }
+    drop(stdin);
+    for uuid in sent {
+        sink.event(AgentEventKind::HintDropped { id: uuid })?;
     }
     let exit = child.wait().await?;
     let stderr = stderr.await.unwrap_or_default();
@@ -377,6 +474,10 @@ enum Parsed {
         /// The commands a prompt can start with; `None` when the line
         /// doesn't list them.
         commands: Option<Vec<String>>,
+    },
+    /// Claude got the user message with `uuid`, e.g. a hint.
+    Replayed {
+        uuid: String,
     },
     Events(Vec<AgentEventKind>),
 }
@@ -538,6 +639,11 @@ fn parse_line(line: &str) -> Parsed {
                 }),
             )
             .collect(),
+        Some("user") if v["isReplay"].as_bool() == Some(true) => {
+            return Parsed::Replayed {
+                uuid: v["uuid"].as_str().unwrap_or_default().to_owned(),
+            };
+        }
         Some("user") => blocks()
             .filter(|b| b["type"] == "tool_result")
             .map(|b| AgentEventKind::ToolResult {
@@ -703,7 +809,35 @@ pub(crate) mod tests {
         match parse_line(line) {
             Parsed::Events(e) => e,
             Parsed::Started { .. } => panic!("{line} started a session"),
+            Parsed::Replayed { .. } => panic!("{line} is a replay"),
         }
+    }
+
+    /// With `--replay-user-messages`, Claude Code echoes each user
+    /// message once it gets it, a hint with the uuid it was sent with.
+    /// Tool results aren't replays.
+    #[test]
+    fn parses_replayed_user_messages() {
+        assert_eq!(
+            parse_line(
+                r#"{"type":"user","message":{"role":"user","content":"steer"},"uuid":"11111111-2222-4333-8444-555555555555","isReplay":true,"parent_tool_use_id":null}"#
+            ),
+            Parsed::Replayed {
+                uuid: "11111111-2222-4333-8444-555555555555".into()
+            }
+        );
+        assert_eq!(
+            events(
+                r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"done","is_error":false}]},"uuid":"u","parent_tool_use_id":null}"#
+            ),
+            [AgentEventKind::ToolResult {
+                id: "t".into(),
+                content: "done".into(),
+                is_error: false,
+                patch: Vec::new(),
+                images: Vec::new(),
+            }]
+        );
     }
 
     /// Lines as Claude Code 2.1 writes them, shortened.

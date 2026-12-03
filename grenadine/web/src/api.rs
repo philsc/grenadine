@@ -503,6 +503,7 @@ pub async fn send_agent_message(
     attachments: Vec<String>,
     permission_mode: PermissionMode,
     model: Option<String>,
+    queue: bool,
 ) -> Result<()> {
     let req = Request::post(&format!("/api/agents/{id}/messages"))
         .json(&AgentMessage {
@@ -511,6 +512,7 @@ pub async fn send_agent_message(
             model,
             images,
             attachments,
+            queue,
         })
         .map_err(|e| e.to_string())?;
     check(req.send().await).await.map(|_| ())

@@ -3308,10 +3308,20 @@ pub fn SavedTranscript(session: AgentSession, events: Vec<AgentEvent>) -> impl I
 
 /// The events to show, without the repeated ends of a turn that older
 /// servers stored: one for each background task that finished after the
-/// answer.
+/// answer. A hint shows where the agent got it, or where it was dropped,
+/// and one still on its way to the agent goes last.
 fn shown(events: &[Arc<AgentEvent>]) -> Vec<Arc<AgentEvent>> {
     let ended = |e: &Arc<AgentEvent>| matches!(e.kind, AgentEventKind::TurnEnded { .. });
-    events
+    let settled: HashSet<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            AgentEventKind::HintDelivered { id } | AgentEventKind::HintDropped { id } => {
+                Some(id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let (pending, mut shown): (Vec<_>, Vec<_>) = events
         .iter()
         .enumerate()
         .filter(|&(i, e)| {
@@ -3319,8 +3329,75 @@ fn shown(events: &[Arc<AgentEvent>]) -> Vec<Arc<AgentEvent>> {
                 && i > 0
                 && ended(&events[i - 1]))
         })
+        .filter(|(_, e)| {
+            !matches!(&e.kind, AgentEventKind::Hint { id, .. } if settled.contains(id.as_str()))
+        })
         .map(|(_, e)| e.clone())
+        .partition(|e| matches!(e.kind, AgentEventKind::Hint { .. }));
+    shown.extend(pending);
+    shown
+}
+
+/// The hints in `events`, by id.
+fn hints(events: &[Arc<AgentEvent>]) -> HashMap<String, Arc<AgentEvent>> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            AgentEventKind::Hint { id, .. } => Some((id.clone(), e.clone())),
+            _ => None,
+        })
         .collect()
+}
+
+/// A hint the user sent into a turn, `hint` being its `Hint` event, as
+/// the transcript shows it: `label` says how it went, `at` is when.
+fn hint_view(session: &str, hint: &AgentEvent, label: &'static str, at: Option<i64>) -> AnyView {
+    let AgentEventKind::Hint {
+        prompt,
+        images,
+        attachments,
+        ..
+    } = &hint.kind
+    else {
+        return ().into_any();
+    };
+    view! {
+        <div class="turn-msg turn-msg-user turn-hint">
+            <span class="turn-hint-label">{label}</span>
+            {(!prompt.trim().is_empty()).then(|| view! { <div class="turn-prompt">{prompt.clone()}</div> })}
+            {(!images.is_empty()).then(|| view! {
+                <div class="turn-images">
+                    {images.iter().map(|name| {
+                        let url = format!("/api/agents/{session}/images/{name}");
+                        view! {
+                            <a href=url.clone() target="_blank" rel="noopener">
+                                <img src=url.clone() alt="Image sent with the hint" />
+                            </a>
+                        }
+                    }).collect_view()}
+                </div>
+            })}
+            {(!attachments.is_empty()).then(|| view! {
+                <div class="turn-files">
+                    {attachments.iter().map(|f| {
+                        let url = format!(
+                            "/api/agents/{session}/attachments/{}/{}",
+                            f.dir,
+                            js_sys::encode_uri_component(&f.name),
+                        );
+                        view! {
+                            <a class="file-chip" href=url download=f.name.clone() title="Download the file">
+                                <span class="prompt-file-name">{f.name.clone()}</span>
+                                <span class="prompt-file-status">{files::human_size(f.size)}</span>
+                            </a>
+                        }
+                    }).collect_view()}
+                </div>
+            })}
+            {turn_time(at)}
+        </div>
+    }
+    .into_any()
 }
 
 /// The seqs of prompts whose images or files come in the next event, and
@@ -3899,6 +3976,7 @@ fn Transcript(
     });
     // The calls whose tasks outlived their results.
     let tasks = Memo::new(move |_| events.with(|e| background_tasks(e)));
+    let hints_by_id = Memo::new(move |_| events.with(|e| hints(e)));
     // Calls from before the current turn that have no result belong to
     // interrupted turns, so they don't get a running timer.
     let turn_start = Signal::derive(move || turn.get().and_then(|e| e.seq));
@@ -4511,6 +4589,21 @@ fn Transcript(
                                 </p>
                             }.into_any()
                         }
+                        AgentEventKind::Hint { .. } => {
+                            hint_view(&id, &e, "Hint · waiting for the agent", at)
+                        }
+                        AgentEventKind::HintDelivered { id: hint }
+                        | AgentEventKind::HintDropped { id: hint } => {
+                            let label = if matches!(e.kind, AgentEventKind::HintDelivered { .. }) {
+                                "Hint"
+                            } else {
+                                "Hint · not delivered"
+                            };
+                            match hints_by_id.with(|h| h.get(hint).cloned()) {
+                                Some(sent) => hint_view(&id, &sent, label, at),
+                                None => ().into_any(),
+                            }
+                        }
                         AgentEventKind::ToolResult { .. }
                         | AgentEventKind::TaskStarted { .. }
                         | AgentEventKind::TaskEnded { .. }
@@ -4666,7 +4759,8 @@ fn PlanCard(
         error.set(None);
         spawn_local(async move {
             if let Err(e) =
-                api::send_agent_message(&agent, prompt, Vec::new(), Vec::new(), next, model).await
+                api::send_agent_message(&agent, prompt, Vec::new(), Vec::new(), next, model, true)
+                    .await
             {
                 error.set(Some(e));
             }
@@ -5271,7 +5365,21 @@ fn Composer(
         })
     };
 
-    let send = move || {
+    // Whether a prompt sent now goes into the running turn as a hint;
+    // the server queues it if the turn has ended by then.
+    let steers = move || {
+        session.with(|s| {
+            s.backend.takes_hints()
+                && matches!(
+                    s.status,
+                    AgentStatus::Running | AgentStatus::AwaitingApproval
+                )
+        })
+    };
+
+    // `queue` sends the prompt as a turn of its own, even while a turn
+    // runs.
+    let send = move |queue: bool| {
         if blank()
             || dictation.busy()
             || files.pending_untracked()
@@ -5288,7 +5396,9 @@ fn Composer(
         let id = id.get_value();
         spawn_local(async move {
             let sent = text.clone();
-            match api::send_agent_message(&id, text, sent_images, ids.clone(), mode, model).await {
+            match api::send_agent_message(&id, text, sent_images, ids.clone(), mode, model, queue)
+                .await
+            {
                 Ok(()) => {
                     // The session may have been left by now. This box's
                     // signals are gone then, and with them what keeps the
@@ -5346,7 +5456,7 @@ fn Composer(
             class="composer"
             on:submit=move |ev| {
                 ev.prevent_default();
-                send();
+                send(false);
             }
             on:dragover=images::drag_over
             on:drop=move |ev| images::drop(ev, attached)
@@ -5358,7 +5468,7 @@ fn Composer(
                 aria-label="Follow-up"
                 prop:readOnly=move || dictation.busy()
                 class:dictating=move || dictation.busy()
-                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
+                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if steers() { format!("Steer {}… (Enter sends a hint into this turn, Alt+Enter queues a follow-up, Shift+Enter for a new line)", backend.get().agent_name()) } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
                 prop:value=move || prompt.get()
                 on:input=move |ev| {
                     prompt.set(event_target_value(&ev));
@@ -5371,7 +5481,7 @@ fn Composer(
                     }
                     if submits(&ev) {
                         ev.prevent_default();
-                        send();
+                        send(ev.alt_key());
                     }
                 }
                 on:keyup=move |ev| suggest.keyup(&ev)
@@ -5387,7 +5497,14 @@ fn Composer(
             <div class="form-buttons">
                 <ModeSelect mode=mode backend=backend />
                 <ModelSelect model=model backend=backend session=SessionPick { id, reported: active_model } />
-                <button type="submit" class="primary" disabled=move || blank() || dictation.busy() || files.pending() || writing_handoff.get()>"Send"</button>
+                <button
+                    type="submit"
+                    class="primary"
+                    title=move || steers().then_some("Send a hint into the running turn (Alt+Enter queues a follow-up instead)")
+                    disabled=move || blank() || dictation.busy() || files.pending() || writing_handoff.get()
+                >
+                    "Send"
+                </button>
                 <RecordButton dictation=dictation />
                 <AttachButton attached=attached />
                 {move || working().then(|| view! { <button type="button" on:click=stop>"Stop"</button> })}
@@ -5498,6 +5615,37 @@ mod tests {
         .map(Arc::new);
         let seqs: Vec<_> = shown(&events).iter().filter_map(|e| e.seq).collect();
         assert_eq!(seqs, [1, 2, 4, 6, 7]);
+    }
+
+    /// A delivered or dropped hint shows where that happened; one on its
+    /// way to the agent goes last.
+    #[test]
+    fn shows_hints_where_they_landed() {
+        let event = |seq, kind| AgentEvent {
+            seq: Some(seq),
+            at: None,
+            kind,
+        };
+        let hint = |id: &str| AgentEventKind::Hint {
+            id: id.into(),
+            prompt: id.into(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let events = [
+            event(1, AgentEventKind::Prompt("go".into())),
+            event(2, hint("a")),
+            event(3, hint("b")),
+            event(4, hint("c")),
+            event(5, AgentEventKind::Text("working".into())),
+            event(6, AgentEventKind::HintDelivered { id: "a".into() }),
+            event(7, AgentEventKind::HintDropped { id: "c".into() }),
+            event(8, AgentEventKind::Text("more".into())),
+        ]
+        .map(Arc::new);
+        let seqs: Vec<_> = shown(&events).iter().filter_map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 5, 6, 7, 8, 3]);
+        assert_eq!(hints(&events).len(), 3);
     }
 
     #[test]
