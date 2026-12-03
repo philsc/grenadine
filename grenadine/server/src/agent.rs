@@ -598,12 +598,17 @@ struct Live {
 }
 
 /// What the user sent to steer a running turn: a prompt with the names
-/// of its images and its attached files.
+/// of its images and its attached files, and the mode and model it would
+/// have gone with as a turn of its own.
 #[derive(Debug)]
 pub struct Hint {
     pub prompt: String,
     pub images: Vec<String>,
     pub attachments: Vec<Attachment>,
+    /// The turn it steers can't change its mode or model, but a hint
+    /// that comes too late for it is queued with these.
+    pub mode: PermissionMode,
+    pub model: Option<String>,
 }
 
 /// A prompt with the names of its images and its attached files, and the
@@ -1697,6 +1702,8 @@ pub fn send_with_files(
         prompt,
         images,
         attachments,
+        mode,
+        model,
     };
     let hint = if queue {
         hint
@@ -1715,6 +1722,8 @@ pub fn send_with_files(
         prompt,
         images,
         attachments,
+        mode,
+        model,
     } = hint;
     enqueue(
         state,
@@ -1835,14 +1844,11 @@ pub fn remove_orphaned_session_dirs(db: &crate::db::Db, dir: &Path) -> Result<()
 
 /// Takes the session's running turn's hints away from the user, and
 /// returns the ones `hints` hasn't got yet to the queue, as prompts of
-/// their own. Those of a turn the user stopped go with the queue.
+/// their own, with the mode and model the user sent them with. Those of
+/// a turn the user stopped go with the queue.
 pub fn close_hints(state: &State, id: &str, hints: &mut mpsc::UnboundedReceiver<Hint>) {
     state.agents.with_live(id, |l| {
         l.hints = None;
-        let (mode, model) = l
-            .turn
-            .clone()
-            .unwrap_or_else(|| (PermissionMode::plan(), None));
         while let Ok(hint) = hints.try_recv() {
             if l.interrupted {
                 continue;
@@ -1851,8 +1857,8 @@ pub fn close_hints(state: &State, id: &str, hints: &mut mpsc::UnboundedReceiver<
                 prompt: hint.prompt,
                 images: hint.images,
                 attachments: hint.attachments,
-                mode: mode.clone(),
-                model: model.clone(),
+                mode: hint.mode,
+                model: hint.model,
                 prepare: false,
                 from_user: true,
             });
@@ -2063,6 +2069,27 @@ pub fn expire_orphaned_approvals(state: &State) -> Result<()> {
     }
     for (session, tool_use) in open {
         expire_approval(state, &session, &tool_use);
+    }
+    Ok(())
+}
+
+/// Drops the hints the transcripts still show as on their way to the
+/// agent: the turns they were sent into ended with the server.
+pub fn drop_orphaned_hints(state: &State) -> Result<()> {
+    let mut open: Vec<(String, String)> = Vec::new();
+    for (session, kind) in state.db.hint_events()? {
+        match kind {
+            AgentEventKind::Hint { id, .. } => open.push((session, id)),
+            AgentEventKind::HintDelivered { id } | AgentEventKind::HintDropped { id } => {
+                open.retain(|(s, o)| !(*s == session && *o == id));
+            }
+            _ => {}
+        }
+    }
+    for (session, hint) in open {
+        if let Err(e) = emit(state, &session, AgentEventKind::HintDropped { id: hint }) {
+            tracing::warn!("agent {session}: {e:#}");
+        }
     }
     Ok(())
 }
@@ -7282,6 +7309,43 @@ sleep 0.5
         );
         let sent = std::fs::read_to_string(&log).unwrap();
         assert!(!sent.contains("more:"), "{sent}");
+    }
+
+    /// A hint that comes too late for its turn is queued with the mode
+    /// and model the user sent it with, not the turn's.
+    #[tokio::test]
+    async fn a_closed_hint_keeps_its_mode_and_model() {
+        let state = crate::sync::test_state();
+        let id = "s";
+        let mut hints = state.agents.open_hints(id);
+        state.agents.with_live(id, |l| {
+            l.turn = Some((PermissionMode::from("auto"), Some("turn-model".into())));
+        });
+        send_with_files(
+            &state,
+            id,
+            "later".into(),
+            Vec::new(),
+            Vec::new(),
+            PermissionMode::plan(),
+            Some("hint-model".into()),
+            false,
+        );
+        close_hints(&state, id, &mut hints);
+        let queued = state.agents.with_live(id, |l| {
+            l.queue
+                .iter()
+                .map(|q| (q.prompt.clone(), q.mode.clone(), q.model.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            queued,
+            [(
+                "later".to_owned(),
+                PermissionMode::plan(),
+                Some("hint-model".to_owned())
+            )]
+        );
     }
 
     /// Stopping a turn drops the hints Claude hasn't got yet.

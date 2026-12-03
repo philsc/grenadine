@@ -308,119 +308,129 @@ async fn turn(
     // exiting from showing as one. Lines the transcript skips, like a
     // background subagent's, don't put the deadline off.
     let mut deadline = None;
-    loop {
-        let next = async {
-            match deadline {
-                Some(at) => tokio::time::timeout_at(at, lines.next(state)).await.ok(),
-                None => Some(lines.next(state).await),
-            }
-        };
-        let line = tokio::select! {
-            line = next => line,
-            hint = hints.recv(), if taking_hints => {
-                let Some(hint) = hint else {
-                    // The user stopped the turn.
-                    taking_hints = false;
-                    stdin = None;
+    // The loop runs in a block of its own so that whichever way it ends,
+    // e.g. on an error reading Claude's output, the hints are settled
+    // below: the page shows a hint as on its way until they are.
+    let looped = async {
+        loop {
+            let next = async {
+                match deadline {
+                    Some(at) => tokio::time::timeout_at(at, lines.next(state)).await.ok(),
+                    None => Some(lines.next(state).await),
+                }
+            };
+            let line = tokio::select! {
+                line = next => line,
+                hint = hints.recv(), if taking_hints => {
+                    let Some(hint) = hint else {
+                        // The user stopped the turn.
+                        taking_hints = false;
+                        stdin = None;
+                        continue;
+                    };
+                    let uuid = crate::agent::uuid();
+                    let attached = crate::attachments::note(
+                        state.agents.attachments(),
+                        id,
+                        &hint.attachments,
+                    );
+                    let message = user_message(
+                        &hint.prompt,
+                        &images_dir,
+                        &hint.images,
+                        attached.as_deref(),
+                        Some(&uuid),
+                    )
+                    .await;
+                    sink.event(AgentEventKind::Hint {
+                        id: uuid.clone(),
+                        prompt: hint.prompt,
+                        images: hint.images,
+                        attachments: hint.attachments,
+                    })?;
+                    let written = match (message, &mut stdin) {
+                        (Ok(message), Some(pipe)) => {
+                            pipe.write_all(message.as_bytes()).await.is_ok()
+                        }
+                        (Err(e), _) => {
+                            tracing::warn!("agent {id}: hint: {e:#}");
+                            false
+                        }
+                        (_, None) => false,
+                    };
+                    if written {
+                        sent.push(uuid);
+                    } else {
+                        sink.event(AgentEventKind::HintDropped { id: uuid })?;
+                    }
                     continue;
-                };
-                let uuid = crate::agent::uuid();
-                let attached = crate::attachments::note(
-                    state.agents.attachments(),
-                    id,
-                    &hint.attachments,
-                );
-                let message = user_message(
-                    &hint.prompt,
-                    &images_dir,
-                    &hint.images,
-                    attached.as_deref(),
-                    Some(&uuid),
-                )
-                .await;
-                sink.event(AgentEventKind::Hint {
-                    id: uuid.clone(),
-                    prompt: hint.prompt,
-                    images: hint.images,
-                    attachments: hint.attachments,
-                })?;
-                let written = match (message, &mut stdin) {
-                    (Ok(message), Some(pipe)) => {
-                        pipe.write_all(message.as_bytes()).await.is_ok()
+                }
+            };
+            let line = match line {
+                Some(line) => line?,
+                None => {
+                    sink.background();
+                    deadline = None;
+                    continue;
+                }
+            };
+            let Some(line) = line else {
+                break;
+            };
+            match parse_line(&line) {
+                Parsed::Replayed { uuid } => {
+                    if let Some(i) = sent.iter().position(|u| *u == uuid) {
+                        sent.remove(i);
+                        sink.event(AgentEventKind::HintDelivered { id: uuid })?;
                     }
-                    (Err(e), _) => {
-                        tracing::warn!("agent {id}: hint: {e:#}");
-                        false
+                }
+                Parsed::Started { model, commands } => {
+                    sink.started(id, model)?;
+                    if let Some(commands) = commands {
+                        sink.commands(AgentBackend::Claude, &commands)?;
                     }
-                    (_, None) => false,
-                };
-                if written {
-                    sent.push(uuid);
-                } else {
-                    sink.event(AgentEventKind::HintDropped { id: uuid })?;
                 }
-                continue;
-            }
-        };
-        let line = match line {
-            Some(line) => line?,
-            None => {
-                sink.background();
-                deadline = None;
-                continue;
-            }
-        };
-        let Some(line) = line else {
-            break;
-        };
-        match parse_line(&line) {
-            Parsed::Replayed { uuid } => {
-                if let Some(i) = sent.iter().position(|u| *u == uuid) {
-                    sent.remove(i);
-                    sink.event(AgentEventKind::HintDelivered { id: uuid })?;
-                }
-            }
-            Parsed::Started { model, commands } => {
-                sink.started(id, model)?;
-                if let Some(commands) = commands {
-                    sink.commands(AgentBackend::Claude, &commands)?;
-                }
-            }
-            Parsed::Events(events) => {
-                // A task starting or ending isn't the agent working, so
-                // it leaves the deadline alone.
-                // A hint Claude hasn't got yet makes a turn of its own
-                // after the answer, in the same process.
-                if let Some(last) = events.last().filter(|e| !e.is_task()) {
-                    deadline = matches!(last, AgentEventKind::TurnEnded { error: None, .. })
-                        .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
-                        .filter(|_| sent.is_empty());
-                }
-                let answered = events
-                    .iter()
-                    .any(|e| matches!(e, AgentEventKind::TurnEnded { .. }));
-                for kind in events {
-                    sink.event(kind)?;
-                }
-                // Once the agent has answered and has every hint, the
-                // turn takes no more: closing stdin lets Claude Code exit,
-                // or go on with only its background tasks. Hints sent
-                // meanwhile wait for the next turn.
-                if answered && sent.is_empty() && taking_hints {
-                    taking_hints = false;
-                    crate::agent::close_hints(state, id, &mut hints);
-                    stdin = None;
+                Parsed::Events(events) => {
+                    // A task starting or ending isn't the agent working, so
+                    // it leaves the deadline alone.
+                    // A hint Claude hasn't got yet makes a turn of its own
+                    // after the answer, in the same process.
+                    if let Some(last) = events.last().filter(|e| !e.is_task()) {
+                        deadline = matches!(last, AgentEventKind::TurnEnded { error: None, .. })
+                            .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
+                            .filter(|_| sent.is_empty());
+                    }
+                    let answered = events
+                        .iter()
+                        .any(|e| matches!(e, AgentEventKind::TurnEnded { .. }));
+                    for kind in events {
+                        sink.event(kind)?;
+                    }
+                    // Once the agent has answered and has every hint, the
+                    // turn takes no more: closing stdin lets Claude Code exit,
+                    // or go on with only its background tasks. Hints sent
+                    // meanwhile wait for the next turn.
+                    if answered && sent.is_empty() && taking_hints {
+                        taking_hints = false;
+                        crate::agent::close_hints(state, id, &mut hints);
+                        stdin = None;
+                    }
                 }
             }
         }
+        anyhow::Ok(())
     }
+    .await;
     if taking_hints {
         crate::agent::close_hints(state, id, &mut hints);
     }
     drop(stdin);
     for uuid in sent {
-        sink.event(AgentEventKind::HintDropped { id: uuid })?;
+        if let Err(e) = sink.event(AgentEventKind::HintDropped { id: uuid }) {
+            tracing::warn!("agent {id}: {e:#}");
+        }
     }
+    looped?;
     let exit = child.wait().await?;
     let stderr = stderr.await.unwrap_or_default();
     sink.finish(|| {

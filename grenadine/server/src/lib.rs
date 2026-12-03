@@ -405,6 +405,10 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
     if let Err(e) = agent::expire_orphaned_approvals(&state) {
         tracing::warn!("can't expire the permission requests left open: {e:#}");
     }
+    // Nor does any hint from before it still reach its turn.
+    if let Err(e) = agent::drop_orphaned_hints(&state) {
+        tracing::warn!("can't drop the hints left undelivered: {e:#}");
+    }
     // Nor is any handoff from before it still being written.
     if let Err(e) = handoff::fail_orphaned(&state) {
         tracing::warn!("can't fail the handoffs left being written: {e:#}");
