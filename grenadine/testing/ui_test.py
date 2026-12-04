@@ -370,6 +370,194 @@ def devin_scenario(tmp: Path) -> dict:
 # "result i:", so a page can tell them and which call they answer apart.
 # `hand off PROMPT` hands PROMPT off to a new session with the handoff MCP
 # tool.
+def antigravity_scenario(tmp: Path) -> dict:
+    """What the fake `agy acp` (//grenadine/testing:fake_acp) plays, in the
+    shapes `agy acp` 1.5 sends: a turn that asks to run a command, a
+    question when the prompt asks for one, and in plan mode a plan written
+    as an artifact, after which the prompt ends. Feedback gets another
+    plan, and an approval the work. Every prompt's answer says what it
+    took in tokens. The background jobs of an Antigravity session get a
+    summary, no cleanup items and no stale ones. It logs what grenadine
+    sends to `agy_acp.log` in `tmp`."""
+
+    def update(u: dict) -> dict:
+        return {"update": u}
+
+    def text(t: str) -> dict:
+        content = {"type": "text", "text": t}
+        return update({"sessionUpdate": "agent_message_chunk", "content": content})
+
+    def tool(id: str, name: str, raw_input: dict) -> tuple[dict, dict]:
+        """The updates of a tool call: the call, then its completion."""
+        call = {
+            "toolCallId": f"{id}:{{turn}}",
+            "name": name,
+            "kind": "other",
+            "title": f"Run {name}",
+            "rawInput": raw_input,
+        }
+        output = [{"type": "content", "content": {"type": "text", "text": "ok"}}]
+        return (
+            update({**call, "sessionUpdate": "tool_call", "status": "in_progress"}),
+            update(
+                {
+                    **call,
+                    "sessionUpdate": "tool_call_update",
+                    "status": "completed",
+                    "content": output,
+                }
+            ),
+        )
+
+    def plan(id: str, body: str) -> tuple[dict, dict]:
+        """A plan: an artifact that asks for feedback."""
+        return tool(
+            id,
+            "write_file",
+            {
+                "ArtifactMetadata": {"RequestFeedback": True, "UserFacing": True},
+                "Content": body,
+                "Overwrite": True,
+                "Path": "/home/u/.gemini/antigravity-cli/brain/s/implementation_plan.md",
+            },
+        )
+
+    def end(tokens: int) -> dict:
+        return {"end": "end_turn", "usage": {"totalTokens": tokens}}
+
+    def reply(answer: dict) -> list:
+        return [text(json.dumps(answer)), end(1000)]
+
+    command = tool(
+        "run_command",
+        "run_command",
+        {"CommandLine": "touch note.txt", "toolSummary": "Write the note"},
+    )
+    question = tool(
+        "ask_question",
+        "ask_question",
+        {
+            "questions": [
+                {
+                    "question": "Tea or coffee?",
+                    "options": ["Tea", "Coffee"],
+                    "is_multi_select": False,
+                }
+            ]
+        },
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "q1": {
+                "type": "string",
+                "title": "Tea or coffee?",
+                "oneOf": [
+                    {"const": "1", "title": "Tea"},
+                    {"const": "2", "title": "Coffee"},
+                ],
+            },
+            "q1_other": {"type": "string", "title": "Other"},
+        },
+    }
+    first = plan("plan", "# The plan\n\nDo the thing.\n")
+    revised = plan("revised", "# The plan\n\nDo the thing in detail.\n")
+    return {
+        "log": str(tmp / "agy_acp.log"),
+        "session_id": "agy-test",
+        "model_id": "gemini-4-neon-high",
+        "models": [
+            {"value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+            {"value": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+        ],
+        "load": [
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Replayed."},
+            }
+        ],
+        "prompts": [
+            {
+                "match": "Summarize it as a title",
+                "steps": reply({"summary": "An Antigravity task"}),
+            },
+            {
+                "match": "A coding agent session was just deleted",
+                "steps": reply({"items": []}),
+            },
+            {
+                "match": "Find the items that can be deleted",
+                "steps": reply({"stale": []}),
+            },
+            {
+                "match": "Your review isn't on the pull request.",
+                "steps": [end(0)],
+            },
+            {
+                "match": "Review pull request",
+                "steps": [text("Reviewed."), end(52300)],
+            },
+            {"match": "more detail", "steps": [*revised, end(2000)]},
+            {
+                "match": "I approve the plan",
+                "steps": [text("Did the thing."), end(3000)],
+            },
+            {
+                "mode": "plan",
+                "steps": [*first, text("Please reply to approve."), end(1000)],
+            },
+            {
+                "match": "question",
+                "steps": [
+                    question[0],
+                    {
+                        "request": "elicitation/create",
+                        "params": {
+                            "mode": "form",
+                            "sessionId": "agy-test",
+                            "toolCallId": "ask_question:{turn}",
+                            "message": "The agent has a question.",
+                            "requestedSchema": schema,
+                        },
+                    },
+                    question[1],
+                    end(500),
+                ],
+            },
+            {
+                "steps": [
+                    text("On it."),
+                    command[0],
+                    {
+                        "request": "session/request_permission",
+                        "params": {
+                            "sessionId": "agy-test",
+                            "toolCall": {
+                                "toolCallId": "run_command:{turn}",
+                                "name": "run_command",
+                            },
+                            "options": [
+                                {
+                                    "optionId": "allow",
+                                    "name": "Allow",
+                                    "kind": "allow_once",
+                                },
+                                {
+                                    "optionId": "deny",
+                                    "name": "Deny",
+                                    "kind": "reject_once",
+                                },
+                            ],
+                        },
+                    },
+                    command[1],
+                    end(42283),
+                ],
+            },
+        ],
+    }
+
+
 FAKE_CLAUDE = r"""
 import base64
 import json
@@ -783,6 +971,11 @@ class ServerTestCase(unittest.TestCase):
         fake_acp = Path(os.environ["FAKE_ACP"]).absolute()
         devin.write_text(f'#!/bin/sh\nexec {fake_acp} --scenario={scenario} "$@"\n')
         devin.chmod(0o755)
+        scenario = tmp / "agy_scenario.json"
+        scenario.write_text(json.dumps(antigravity_scenario(tmp)))
+        agy = bin_dir / "agy"
+        agy.write_text(f'#!/bin/sh\nexec {fake_acp} --scenario={scenario} "$@"\n')
+        agy.chmod(0o755)
 
         # The skills a prompt is offered before any session listed its
         # own: the same as the fake claude lists.
@@ -825,6 +1018,7 @@ class ServerTestCase(unittest.TestCase):
         port = free_port()
         cls.url = f"http://127.0.0.1:{port}/"
         cls.devin_log = tmp / "devin_acp.log"
+        cls.agy_log = tmp / "agy_acp.log"
         # The database goes on tmpfs where there is one. Each of its
         # commits waits for an fsync, which on a remote executor whose disk
         # is busy with other actions' inputs held the server's startup for
@@ -842,6 +1036,7 @@ class ServerTestCase(unittest.TestCase):
                 f"--worktrees={tmp / 'worktrees'}",
                 f"--github-api={api}",
                 f"--devin={devin}",
+                f"--antigravity={agy}",
                 f"--poll-interval={cls.POLL_INTERVAL}",
                 # The fake GitHub shows posted reviews at once, so a review
                 # that posts nothing needn't be looked for over 25s.
@@ -995,6 +1190,14 @@ class ServerTestCase(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f"devin never saw {needle}: {self.devin_log.read_text()}")
+
+    def agy_saw(self, needle: str) -> None:
+        # Waits until the fake agy's client log holds `needle`.
+        for _ in range(200):
+            if self.agy_log.exists() and needle in self.agy_log.read_text():
+                return
+            time.sleep(0.05)
+        self.fail(f"agy never saw {needle}: {self.agy_log.read_text()}")
 
 
 class ChromeTest(ServerTestCase):
@@ -5303,6 +5506,16 @@ class AgentTest(ServerTestCase):
         expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
         return self.page.locator(".transcript")
 
+    def start_antigravity_session(self, permissions: str, prompt: str) -> Locator:
+        self.page.goto(self.url + "#/agents")
+        self.page.get_by_label("Repository").select_option(label="General")
+        self.page.get_by_label("Backend").select_option(label="Antigravity")
+        self.page.get_by_label("Permissions").select_option(label=permissions)
+        self.page.get_by_label("Prompt").fill(prompt)
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        return self.page.locator(".transcript")
+
     def delete_session(self) -> None:
         # The summary can relabel the session before the delete lands, so
         # the wait is for its link to be gone, not for its title.
@@ -5857,6 +6070,107 @@ class AgentTest(ServerTestCase):
         # transcript already has.
         self.devin_saw('"method":"session/load"')
         expect(transcript).not_to_contain_text("Replayed.")
+        self.delete_session()
+
+    def test_antigravity_session(self) -> None:
+        self.page.goto(self.url + "#/agents")
+        backend = self.page.get_by_label("Backend")
+        backend.select_option(label="Antigravity")
+        # Its modes are Claude's four, and it starts where Claude does.
+        permissions = self.page.get_by_label("Permissions")
+        expect(permissions.locator("option")).to_have_text(
+            ["Ask for everything", "Accept edits", "Auto", "Plan first"]
+        )
+        # Its models come with their thinking levels, from `agy models`.
+        model = self.page.get_by_label("Model")
+        expect(model.locator("option")).to_contain_text(
+            ["Gemini 4 Neon (High)", "Gemini 4 Carbon (Low)"]
+        )
+        model.select_option("gemini-4-carbon-low")
+
+        transcript = self.start_antigravity_session(
+            "Ask for everything", "write a note"
+        )
+        expect(transcript.locator(".turn-text")).to_contain_text("On it.")
+        approval = transcript.locator(".approval")
+        # run_command comes as Bash, with its command.
+        expect(approval).to_contain_text("Antigravity wants to use Bash")
+        expect(approval.locator(".tool-input")).to_contain_text("touch note.txt")
+        approval.get_by_role("button", name="Allow").click()
+        expect(approval).to_have_count(0)
+        tool = transcript.locator("details.tool")
+        expect(tool.locator(".approval-mark")).to_have_attribute(
+            "aria-label", "Allowed"
+        )
+        expect(tool.locator(".tool-status")).to_have_attribute(
+            "aria-label", "Succeeded"
+        )
+        # The turn cost the tokens its prompt took.
+        expect(transcript.locator(".turn-end")).to_have_text(["Done · 42.3k tokens"])
+        self.agy_saw('"modeId":"default"')
+        # The model goes with its thinking level in one request.
+        self.agy_saw('"method":"session/set_model"')
+        self.agy_saw('"modelId":"gemini-4-carbon-low"')
+        expect(self.page.locator(".composer .agent-model")).to_have_text(
+            "gemini-4-carbon-low"
+        )
+        # Antigravity wrote the summary that labels the session.
+        sessions = self.section("General").locator(".agent-entry")
+        expect(sessions.filter(has_text="An Antigravity task")).to_have_count(1)
+        self.delete_session()
+
+    def test_antigravity_question(self) -> None:
+        transcript = self.start_antigravity_session("Auto", "ask me a question")
+        question = transcript.locator(".approval")
+        expect(question).to_contain_text("Antigravity asks")
+        question.get_by_text("Tea", exact=True).click()
+        question.get_by_role("button", name="Answer").click()
+        # The answer goes back as the number of the picked option.
+        self.agy_saw('"action":"accept"')
+        self.agy_saw('"q1":"1"')
+        expect(transcript.locator(".turn-end")).to_have_count(1)
+        self.delete_session()
+
+    def test_antigravity_plan(self) -> None:
+        transcript = self.start_antigravity_session("Plan first", "make a plan")
+        plan = transcript.locator(".approval.plan")
+        # Antigravity writes its plan as an artifact and ends its prompt;
+        # the card shows the artifact's text and the turn stays open.
+        expect(plan).to_contain_text("Antigravity's plan is waiting for your approval")
+        expect(plan.locator(".plan-text")).to_contain_text("Do the thing.")
+        expect(transcript.locator(".turn-end")).to_have_count(0)
+        # Its after-plan modes are Claude's, with Auto picked.
+        after = plan.get_by_label("After the plan")
+        expect(after).to_have_value("auto")
+        expect(after.locator("option")).to_have_text(
+            ["Ask for everything", "Accept edits", "Auto"]
+        )
+        # Sent back with feedback, the feedback is the turn's next prompt,
+        # still in plan mode.
+        plan.get_by_label("Feedback").fill("more detail")
+        plan.get_by_role("button", name="Keep planning").click()
+        self.agy_saw("more detail")
+
+        # The revised plan gets a card of its own; approving it switches
+        # the mode and tells Antigravity to go ahead.
+        revised = transcript.locator(".approval.plan").last
+        expect(revised.locator(".plan-text")).to_contain_text("Do the thing in detail.")
+        expect(revised).to_contain_text(
+            "Antigravity's plan is waiting for your approval"
+        )
+        revised.get_by_label("After the plan").select_option(label="Accept edits")
+        revised.get_by_role("button", name="Approve plan").click()
+        self.agy_saw('"modeId":"accept-edits"')
+        self.agy_saw("I approve the plan. Carry it out.")
+        expect(revised).to_contain_text("Plan approved")
+        expect(transcript.locator(".turn-text").last).to_contain_text("Did the thing.")
+        # It was all one turn, which cost what its three prompts took.
+        expect(transcript.locator(".turn-end")).to_have_text(["Done · 6.0k tokens"])
+        self.assertNotIn('"method":"session/load"', self.agy_log.read_text())
+        # The composer goes on in the mode the plan was approved with.
+        expect(
+            self.page.locator(".composer").get_by_label("Permissions")
+        ).to_have_value("accept-edits")
         self.delete_session()
 
     def test_general_session(self) -> None:
@@ -9658,6 +9972,7 @@ class AutoReviewTest(ServerTestCase):
     QUIET_REPO = "test/quiet"
     OFF_REPO = "test/off"
     DEVIN_REPO = "test/devin"
+    ANTIGRAVITY_REPO = "test/antigravity"
     # Reviews are only asked for from the PRs' pages.
     MANUAL_REPO = "test/manual"
     REPOS: ClassVar[list[str]] = [
@@ -9665,6 +9980,7 @@ class AutoReviewTest(ServerTestCase):
         QUIET_REPO,
         OFF_REPO,
         DEVIN_REPO,
+        ANTIGRAVITY_REPO,
         MANUAL_REPO,
     ]
     POLL_INTERVAL: ClassVar[int] = 1
@@ -10003,6 +10319,34 @@ class AutoReviewTest(ServerTestCase):
                 ".turn-prompt", has_text="Your review isn't on the pull request."
             )
         ).to_have_count(2)
+
+    def test_an_antigravity_review(self) -> None:
+        dialog = self.settings(self.ANTIGRAVITY_REPO)
+        dialog.get_by_label("Review with").select_option(label="Antigravity")
+        dialog.get_by_label("Review model").select_option(label="Gemini 4 Carbon (Low)")
+        dialog.get_by_role("button", name="Save").click()
+        expect(dialog).to_have_count(0)
+
+        pr = self.open_pr(self.ANTIGRAVITY_REPO, "Antigravity change")
+        self.page.get_by_role("link", name="Auto-reviews").click()
+        entry = self.review_entry("Antigravity change")
+        # The fake agy can't post to GitHub, so nothing is posted.
+        expect(entry.locator(".agent-status")).to_have_text(
+            "didn't post", timeout=60_000
+        )
+        self.assertEqual(pr.issue_comments, [])
+        self.agy_saw("Review pull request")
+        # The review ran on the picked model, in Auto mode.
+        self.agy_saw('"modelId":"gemini-4-carbon-low"')
+        self.agy_saw('"modeId":"auto"')
+
+        # Its page shows the review's prompt and its cost in tokens.
+        entry.locator("a.agent-item").click()
+        transcript = self.page.locator(".transcript")
+        expect(transcript).to_contain_text(f"Review pull request {pr.url}")
+        expect(transcript.locator(".turn-end").first).to_have_text(
+            "Done · 52.3k tokens"
+        )
 
     def test_review_with_lists_only_installed_backends(self) -> None:
         # With only Devin installed, it's the only backend offered. The

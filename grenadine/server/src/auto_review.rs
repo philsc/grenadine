@@ -65,6 +65,7 @@ fn review_mode(backend: AgentBackend) -> PermissionMode {
     match backend {
         AgentBackend::Claude => PermissionMode::new("auto"),
         AgentBackend::Devin => PermissionMode::new("smart"),
+        AgentBackend::Antigravity => PermissionMode::new("auto"),
     }
 }
 

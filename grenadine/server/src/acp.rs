@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use futures::future::BoxFuture;
 use grenadine_core::api::{
     AgentBackend, AgentEventKind, AgentModelInfo, AgentSession, AgentStatus, ApprovalKind,
     ApprovalOption, PermissionMode, SessionKind,
@@ -95,8 +96,56 @@ pub trait Dialect: Send + Sync {
         options: &[ApprovalOption],
     ) -> Option<(String, Option<PermissionMode>)>;
 
-    /// The tool call an elicitation's `_meta` says it asks for.
+    /// Whether the agent ends its prompt once it has presented a plan and
+    /// waits for the next prompt to approve it, rather than asking in a
+    /// permission request. The turn then asks the user itself, and goes on
+    /// with their answer as its next prompt.
+    fn plans_end_prompts(&self) -> bool {
+        false
+    }
+
+    /// The tool call an elicitation's `_meta` says it asks for, when the
+    /// request itself doesn't.
     fn elicitation_tool_call<'a>(&self, meta: &'a Value) -> Option<&'a str>;
+
+    /// An elicitation's `content`: the user's `answers`, which are keyed
+    /// by each question's text, in the shape its `requestedSchema` asks
+    /// for. None when the form has no place for one of them; the request
+    /// is then declined, so the agent asks again in text.
+    fn elicitation_content(
+        &self,
+        schema: &Value,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Option<serde_json::Map<String, Value>>;
+
+    /// The `_meta` of `session/new` and `session/load` that tells the
+    /// agent the turn's `notes`. Without one, the notes are the prompt's
+    /// first block.
+    fn session_meta(&self, _notes: &[String]) -> Option<Value> {
+        None
+    }
+
+    /// The model the session runs on, from the answer to `session/new` or
+    /// `session/load`.
+    fn current_model(&self, result: &Value) -> Option<String>;
+
+    /// The request, as its method and params, that has `session` run on
+    /// `model`.
+    fn set_model(&self, session: &str, model: &str) -> (&'static str, Value);
+
+    /// The model the session runs on now, from `set_model`'s answer.
+    fn model_set(&self, result: &Value, requested: &str) -> Option<String>;
+
+    /// What a prompt cost, in the backend's cost unit, if the answer to
+    /// `session/prompt` says.
+    fn prompt_cost(&self, _result: &Value) -> Option<f64> {
+        None
+    }
+
+    /// Removes `session` of the agent `exe` from the user's history; `rpc`
+    /// is the process that ran it.
+    fn forget<'a>(&'a self, rpc: &'a mut Rpc, exe: &'a Path, session: &'a str)
+    -> BoxFuture<'a, ()>;
 
     /// The mode background jobs run in: one that asks before it changes
     /// anything.
@@ -263,6 +312,9 @@ enum ContentBlock {
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub tool_call_id: String,
+    /// What the agent calls the tool, if it says so outside of `_meta`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -328,15 +380,6 @@ struct NewSessionResponse {
     config_options: Vec<Value>,
 }
 
-/// The answer to `session/load` and the requests that set the mode or a
-/// config option; it may be `null`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigResponse {
-    #[serde(default, deserialize_with = "null_default")]
-    config_options: Vec<Value>,
-}
-
 /// A model the `model` config option offers.
 #[derive(Debug, Deserialize)]
 struct ConfigValue {
@@ -388,6 +431,12 @@ fn current_model(options: &[Value]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The model the `model` config option is set to in an answer that has
+/// the session's `configOptions`; `None` for one without them.
+pub fn config_model(result: &Value) -> Option<String> {
+    current_model(result.get("configOptions")?.as_array()?)
+}
+
 /// The answer to `session/prompt`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -424,27 +473,17 @@ struct PermissionOption {
 }
 
 /// An `elicitation/create` request's params: a form whose properties are
-/// the questions, with each question's text as its description.
+/// the questions.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Elicitation {
-    requested_schema: ElicitationSchema,
+    /// The tool call it asks for.
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    requested_schema: Value,
     #[serde(rename = "_meta", default)]
     meta: Value,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ElicitationSchema {
-    #[serde(default)]
-    properties: BTreeMap<String, ElicitationProperty>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ElicitationProperty {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
 }
 
 /// An agent process's stdin, shared by the turn and the tasks that
@@ -495,7 +534,7 @@ impl Acp {
 
 /// A running agent: its stdin behind a writer task, its stdout as
 /// parsed messages and its stderr's tail.
-struct Rpc {
+pub struct Rpc {
     /// What errors call the agent.
     name: &'static str,
     child: tokio::process::Child,
@@ -566,7 +605,7 @@ impl Rpc {
 
     /// Sends `method` and returns its result. Requests the agent makes
     /// meanwhile are declined, and anything else is dropped.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.call_with(method, params, decline).await
     }
 
@@ -635,8 +674,8 @@ const TURN_COST_WAIT: Duration = Duration::from_millis(500);
 /// How long listing the models may take.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a throwaway session gets to be deleted.
-const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a throwaway session gets to be removed from the history.
+pub const FORGET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The models the agent offers, from a throwaway session's model config
 /// option; the session is deleted again so it doesn't stay in the user's
@@ -677,8 +716,7 @@ async fn list_models_within(
     // history, whether or not the listing worked. An error here doesn't
     // fail the listing.
     if let Some(session) = session {
-        let delete = rpc.call("session/delete", json!({"sessionId": session}));
-        let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
+        dialect.forget(&mut rpc, exe, &session).await;
     }
     let listed = listed
         .map_err(|_| anyhow!("{} didn't list its models in time", dialect.name()))
@@ -732,6 +770,20 @@ struct Updates {
     turn_cost: Option<f64>,
     /// Whether a subagent has reported anything.
     subagents: bool,
+    /// What the turn's prompts cost, for an agent that says with each
+    /// prompt's answer.
+    prompted: Option<f64>,
+    /// The latest plan of an agent that ends its prompt to have it
+    /// approved, until the turn has asked the user about it or the agent
+    /// has called another tool.
+    plan: Option<Plan>,
+}
+
+/// A plan the agent presented: the tool call that carries it and that
+/// call's input.
+struct Plan {
+    tool_call: String,
+    input: Value,
 }
 
 impl Updates {
@@ -744,15 +796,21 @@ impl Updates {
             spent: None,
             turn_cost: None,
             subagents: false,
+            prompted: None,
+            plan: None,
         }
     }
 
     /// What the turn has cost so far: the agent's total for the turn
     /// once it came, else the root's, and never less than the root's.
     fn total(&self) -> Option<f64> {
-        match (self.turn_cost, self.spent) {
+        let running = match (self.turn_cost, self.spent) {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
+        };
+        match (running, self.prompted) {
+            (Some(r), Some(p)) => Some(r + p),
+            (r, p) => r.or(p),
         }
     }
 
@@ -812,6 +870,14 @@ impl Updates {
                 let input = self.dialect.tool_input(&name, &call.raw_input, &call.meta);
                 // A subagent's calls never get updates.
                 if parent.is_none() {
+                    // A plan the agent goes on past isn't waiting for
+                    // approval anymore.
+                    if self.dialect.plans_end_prompts() {
+                        self.plan = (name == PLAN).then(|| Plan {
+                            tool_call: call.tool_call_id.clone(),
+                            input: input.clone(),
+                        });
+                    }
                     self.tools.lock().unwrap().insert(
                         call.tool_call_id.clone(),
                         Tool {
@@ -1056,7 +1122,7 @@ async fn run_turn(
     t: &Turn<'_>,
     ctx: &mut TurnCtx<'_, '_>,
 ) -> Result<Prompted> {
-    let state = ctx.state.clone();
+    let (dialect, state) = (ctx.dialect, ctx.state.clone());
     let id = &session.id;
     rpc.call_with("initialize", initialize_params(), |acp, m| {
         ctx.handle(acp, m)
@@ -1068,6 +1134,15 @@ async fn run_turn(
         "url": t.mcp_url,
         "headers": [],
     }]);
+    // An agent that takes the notes with the session gets them here,
+    // each turn's anew.
+    let meta = dialect.session_meta(t.notes);
+    let with_meta = |mut params: Value| {
+        if let Some(meta) = &meta {
+            params["_meta"] = meta.clone();
+        }
+        params
+    };
     let (backend_session, mut model) = if let Some(backend) = state.db.backend_session(id)? {
         // Resuming replays the whole conversation as updates; the
         // transcript already has them.
@@ -1075,32 +1150,39 @@ async fn run_turn(
         let result = rpc
             .call_with(
                 "session/load",
-                json!({"sessionId": backend, "cwd": session.worktree, "mcpServers": mcp}),
+                with_meta(
+                    json!({"sessionId": backend, "cwd": session.worktree, "mcpServers": mcp}),
+                ),
                 |acp, m| ctx.handle(acp, m),
             )
             .await?;
         ctx.loading = false;
-        let loaded = parse::<Option<ConfigResponse>>(result)?.unwrap_or_default();
-        (backend, current_model(&loaded.config_options))
+        (backend, dialect.current_model(&result))
     } else {
         let result = rpc
             .call_with(
                 "session/new",
-                json!({"cwd": session.worktree, "mcpServers": mcp}),
+                with_meta(json!({"cwd": session.worktree, "mcpServers": mcp})),
                 |acp, m| ctx.handle(acp, m),
             )
             .await?;
+        let model = dialect.current_model(&result);
         let created: NewSessionResponse = parse(result)?;
-        let model = current_model(&created.config_options);
         (created.session_id, model)
     };
     ctx.session = Some(backend_session.clone());
     // Interrupts and shutdown now stop the turn with session/cancel; an
     // agent ignores one with nothing running, so stopping again is
     // harmless.
+    // A wait for the user between two prompts ends with it too.
+    let interrupt = Arc::new(tokio::sync::Notify::new());
     let stopper = {
         let (acp, backend_session) = (rpc.acp.clone(), backend_session.clone());
-        Stopper::new(move || acp.notify("session/cancel", json!({"sessionId": backend_session})))
+        let interrupt = interrupt.clone();
+        Stopper::new(move || {
+            acp.notify("session/cancel", json!({"sessionId": backend_session}));
+            interrupt.notify_one();
+        })
     };
     state.agents.set_stopper(id, stopper.clone());
     ctx.tasks.spawn({
@@ -1123,25 +1205,22 @@ async fn run_turn(
     )
     .await?;
     if let Some(m) = t.model.as_deref().filter(|m| *m != "default") {
+        let (method, params) = dialect.set_model(&backend_session, m);
         let result = rpc
-            .call_with(
-                "session/set_config_option",
-                json!({"sessionId": backend_session, "configId": "model", "value": m}),
-                |acp, m| ctx.handle(acp, m),
-            )
+            .call_with(method, params, |acp, m| ctx.handle(acp, m))
             .await?;
-        let set = parse::<Option<ConfigResponse>>(result)?.unwrap_or_default();
-        model = current_model(&set.config_options).or(model);
+        model = dialect.model_set(&result, m).or(model);
     }
     ctx.sink.started(&backend_session, model)?;
     if stopped() {
         return Ok(Prompted::No);
     }
 
-    // The prompt's blocks: the notes first, then the images, then what
-    // it's told about the attached files, then the text.
+    // The prompt's blocks: the notes first, unless the session took them,
+    // then the images, then what it's told about the attached files, then
+    // the text.
     let mut blocks = Vec::new();
-    if !t.notes.is_empty() {
+    if meta.is_none() && !t.notes.is_empty() {
         blocks.push(json!({"type": "text", "text": t.notes.join("\n\n")}));
     }
     for name in t.images {
@@ -1160,39 +1239,104 @@ async fn run_turn(
     if !t.prompt.trim().is_empty() {
         blocks.push(json!({"type": "text", "text": t.prompt}));
     }
-    let result = rpc
-        .call_with(
-            "session/prompt",
-            json!({"sessionId": backend_session, "prompt": blocks}),
-            |acp, m| ctx.handle(acp, m),
-        )
-        .await;
-    // With subagents, only the agent's total has the turn's whole cost,
-    // and it may come after the prompt's answer.
-    if result.is_ok() && ctx.updates.subagents && ctx.updates.turn_cost.is_none() {
-        let acp = rpc.acp.clone();
-        let drained = tokio::time::timeout(TURN_COST_WAIT, async {
-            while ctx.updates.turn_cost.is_none() {
-                match rpc.next().await {
-                    Some(m) => ctx.handle(&acp, m)?,
-                    None => break,
-                }
-            }
-            anyhow::Ok(())
-        })
-        .await;
-        if let Ok(drained) = drained {
-            drained?;
+    let result = loop {
+        let result = rpc
+            .call_with(
+                "session/prompt",
+                json!({"sessionId": backend_session, "prompt": blocks}),
+                |acp, m| ctx.handle(acp, m),
+            )
+            .await;
+        if let Ok(r) = &result
+            && let Some(cost) = dialect.prompt_cost(r)
+        {
+            ctx.updates.prompted = Some(ctx.updates.prompted.unwrap_or_default() + cost);
+            ctx.bill()?;
         }
-    }
-    for e in ctx.updates.flush() {
-        ctx.sink.event(e)?;
-    }
+        // With subagents, only the agent's total has the turn's whole
+        // cost, and it may come after the prompt's answer.
+        if result.is_ok() && ctx.updates.subagents && ctx.updates.turn_cost.is_none() {
+            let acp = rpc.acp.clone();
+            let drained = tokio::time::timeout(TURN_COST_WAIT, async {
+                while ctx.updates.turn_cost.is_none() {
+                    match rpc.next().await {
+                        Some(m) => ctx.handle(&acp, m)?,
+                        None => break,
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await;
+            if let Ok(drained) = drained {
+                drained?;
+            }
+        }
+        for e in ctx.updates.flush() {
+            ctx.sink.event(e)?;
+        }
+        // A plan the agent ended its prompt for is the user's to answer,
+        // and their answer is the turn's next prompt.
+        let ended = matches!(&result, Ok(r) if r["stopReason"] == "end_turn");
+        let Some(plan) = ctx.updates.plan.take().filter(|_| ended) else {
+            break result;
+        };
+        let decision = tokio::select! {
+            d = await_approval(&state, id, &plan.tool_call, PLAN, &plan.input, Vec::new()) => d,
+            _ = interrupt.notified() => None,
+        };
+        let Some(answer) = decision.and_then(|d| plan_answer(&state, id, d)) else {
+            break result;
+        };
+        if let Some(mode) = &answer.mode {
+            rpc.call_with(
+                "session/set_mode",
+                json!({"sessionId": backend_session, "modeId": mode.as_str()}),
+                |acp, m| ctx.handle(acp, m),
+            )
+            .await?;
+        }
+        if stopped() {
+            break result;
+        }
+        blocks = vec![json!({"type": "text", "text": answer.prompt})];
+    };
     Ok(match result.and_then(parse::<PromptResponse>) {
         // The interrupt's TurnEnded comes from `finish`.
         Ok(r) if r.stop_reason == "cancelled" => Prompted::No,
         Ok(r) => Prompted::Stopped(r.stop_reason),
         Err(e) => Prompted::Failed(e),
+    })
+}
+
+/// What the user's answer to a plan means for a turn whose agent waits
+/// for it as a prompt.
+struct PlanAnswer {
+    /// What the agent is told.
+    prompt: String,
+    /// The mode the turn goes on in, if it changes.
+    mode: Option<PermissionMode>,
+}
+
+/// The next prompt of a turn whose agent ended the last one for the user
+/// to answer its plan: the approval, with the mode to go on in and the
+/// user's notes, or their feedback, which keeps the agent planning. `None`
+/// for an unattended review, whose denial as a prompt would only have the
+/// agent ask again.
+fn plan_answer(state: &State, id: &str, d: Decision) -> Option<PlanAnswer> {
+    let message = d.message.filter(|m| !m.trim().is_empty());
+    if d.allow {
+        return Some(PlanAnswer {
+            prompt: grenadine_core::api::plan_answer(true, message.as_deref()),
+            mode: d.mode,
+        });
+    }
+    let review = matches!(
+        state.db.agent(id),
+        Ok(Some(s)) if s.kind == SessionKind::AutoReview
+    );
+    (!review).then(|| PlanAnswer {
+        prompt: grenadine_core::api::plan_answer(false, message.as_deref()),
+        mode: None,
     })
 }
 
@@ -1389,8 +1533,10 @@ async fn elicitation(
 ) {
     // The request names the tool call it asks for; without one, it gets
     // a card of its own.
-    let tool_call = dialect
-        .elicitation_tool_call(&request.meta)
+    let tool_call = request
+        .tool_call_id
+        .as_deref()
+        .or_else(|| dialect.elicitation_tool_call(&request.meta))
         .map_or_else(|| crate::agent::approval_id("request"), str::to_owned);
     let input = tools
         .lock()
@@ -1410,34 +1556,14 @@ async fn elicitation(
     let answer = match decision {
         Some(d) if d.allow => {
             let answers = d.answers.unwrap_or_default();
-            let content = elicitation_content(&request.requested_schema, &answers);
-            json!({"action": "accept", "content": content})
+            match dialect.elicitation_content(&request.requested_schema, &answers) {
+                Some(content) => json!({"action": "accept", "content": content}),
+                None => json!({"action": "decline"}),
+            }
         }
         _ => json!({"action": "decline"}),
     };
     acp.respond(&rpc_id, answer);
-}
-
-/// The elicitation's `content`: the schema's questions are keyed q0,
-/// q1, ...; their text is each property's description, which the
-/// answers are keyed by. An array property — a multi-select question —
-/// gets the answers as a JSON array, the rest as a joined string.
-fn elicitation_content(
-    schema: &ElicitationSchema,
-    answers: &BTreeMap<String, Vec<String>>,
-) -> serde_json::Map<String, Value> {
-    schema
-        .properties
-        .iter()
-        .filter_map(|(qid, prop)| {
-            let a = answers.get(prop.description.as_deref()?)?;
-            let value = match prop.kind.as_deref() {
-                Some("array") => json!(a),
-                _ => json!(a.join(", ")),
-            };
-            Some((qid.clone(), value))
-        })
-        .collect()
 }
 
 /// The JSON object in `reply`: all of it, else the last fenced block
@@ -1525,9 +1651,8 @@ pub async fn structured(
                 .notify("session/cancel", json!({"sessionId": session}));
         }
         // The session only existed for the job; it doesn't belong in the
-        // user's history. A hung delete doesn't keep the job.
-        let delete = rpc.call("session/delete", json!({"sessionId": session}));
-        let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
+        // user's history.
+        dialect.forget(&mut rpc, exe, &session).await;
     }
     rpc.kill().await;
     result
@@ -1568,6 +1693,9 @@ fn exec_command(dialect: &dyn Dialect, raw_input: &Value, meta: &Value) -> Optio
 
 /// The transcript's name for the tool that runs a command.
 const EXEC: &str = "Bash";
+
+/// The transcript's name for the tool that presents a plan.
+const PLAN: &str = "ExitPlanMode";
 
 impl JobRun<'_, '_> {
     /// Takes what the agent sent while the prompt ran; an error once the
@@ -1695,11 +1823,8 @@ async fn run_job(
         let created: NewSessionResponse = parse(result)?;
         session = Some(created.session_id.clone());
         let id = created.session_id;
-        rpc.call(
-            "session/set_config_option",
-            json!({"sessionId": id, "configId": "model", "value": model}),
-        )
-        .await?;
+        let (method, params) = dialect.set_model(&id, model);
+        rpc.call(method, params).await?;
         rpc.call(
             "session/set_mode",
             json!({"sessionId": id, "modeId": dialect.job_mode()}),
@@ -1972,8 +2097,14 @@ mod tests {
             current_model(&created.config_options).as_deref(),
             Some("swe-2")
         );
-        let loaded = parse::<Option<ConfigResponse>>(json!({"configOptions": null})).unwrap();
-        assert_eq!(current_model(&loaded.unwrap().config_options), None);
+        // An answer may be `null`, or have `null` for its options.
+        assert_eq!(config_model(&Value::Null), None);
+        assert_eq!(config_model(&json!({"configOptions": null})), None);
+        assert_eq!(
+            config_model(&json!({"configOptions": [{"id": "model", "currentValue": "swe-2"}]}))
+                .as_deref(),
+            Some("swe-2")
+        );
     }
 
     /// A tool call update with `null` content and usage in floats still
@@ -2694,6 +2825,20 @@ mod job_tests {
         ).unwrap()).is_empty());
     }
 
+    /// A plan the agent goes on past in the same prompt isn't left to be
+    /// approved.
+    #[test]
+    fn a_plan_followed_by_another_call_is_dropped() {
+        let mut u = Updates::new(&crate::antigravity::DIALECT);
+        let plan = r#"{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"write_file","title":"Plan","rawInput":{"ArtifactMetadata":{"RequestFeedback":true},"Content":"Do it.","Path":"/b/implementation_plan.md"}}"#;
+        u.update(&serde_json::from_str(plan).unwrap());
+        assert_eq!(u.plan.as_ref().unwrap().tool_call, "call_1");
+        u.update(&serde_json::from_str(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"run_command","title":"ls","rawInput":{"CommandLine":"ls"}}"#,
+        ).unwrap());
+        assert!(u.plan.is_none());
+    }
+
     /// A subagent's tool call while the root writes its answer doesn't
     /// cut the answer in two.
     #[test]
@@ -2754,42 +2899,5 @@ mod job_tests {
         assert_eq!(parse("```json\n{\"a\": 6}\nThat's all."), json!({"a": 6}));
         assert!(parse_reply("t", "no json here").is_err());
         assert!(parse_reply("t", "[1, 2]").is_err());
-    }
-
-    /// An array property takes its answers as a JSON array, anything
-    /// else as a joined string.
-    #[test]
-    fn builds_the_elicitations_content() {
-        let schema: ElicitationSchema = serde_json::from_value(json!({
-            "properties": {
-                "q0": {
-                    "title": "Drinks",
-                    "description": "Which drinks?",
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {"anyOf": [{"const": "Tea"}, {"const": "Coffee"}]},
-                },
-                "q1": {
-                    "title": "Drink",
-                    "description": "Tea or coffee?",
-                    "oneOf": [{"const": "Tea"}, {"const": "Coffee"}],
-                },
-            },
-        }))
-        .unwrap();
-        let answers = BTreeMap::from([
-            (
-                "Which drinks?".to_owned(),
-                vec!["Tea".to_owned(), "Coffee".to_owned()],
-            ),
-            ("Tea or coffee?".to_owned(), vec!["Tea".to_owned()]),
-        ]);
-        assert_eq!(
-            elicitation_content(&schema, &answers),
-            serde_json::Map::from_iter([
-                ("q0".to_owned(), json!(["Tea", "Coffee"])),
-                ("q1".to_owned(), json!("Tea")),
-            ])
-        );
     }
 }

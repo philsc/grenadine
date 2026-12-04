@@ -2,6 +2,7 @@
 //! This is what Devin does in its own way: its tools' names, its plans,
 //! its ACU costs and the `cognition.ai/*` extensions it reports them in.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -11,9 +12,9 @@ use grenadine_core::api::{
     AgentBackend, AgentModelInfo, AgentSession, AgentStatus, ApprovalOption, PermissionMode,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::acp::{self, Dialect, Notification, ToolCall};
+use crate::acp::{self, Dialect, Notification, Rpc, ToolCall};
 use crate::agent::{Backend, Budget, JobKind, JobSpec, ModelList, Turn, TurnSink};
 use crate::sync::State;
 
@@ -174,6 +175,62 @@ impl Dialect for DevinDialect {
         extension(meta, "toolCallId").and_then(Value::as_str)
     }
 
+    /// The schema's questions are keyed q0, q1, ...; their text is each
+    /// property's description, which the answers are keyed by. An array
+    /// property — a multi-select question — gets the answers as a JSON
+    /// array, the rest as a joined string.
+    fn elicitation_content(
+        &self,
+        schema: &Value,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Option<serde_json::Map<String, Value>> {
+        let schema = ElicitationSchema::deserialize(schema).unwrap_or_default();
+        let content = schema
+            .properties
+            .iter()
+            .filter_map(|(qid, prop)| {
+                let a = answers.get(prop.description.as_deref()?)?;
+                let value = match prop.kind.as_deref() {
+                    Some("array") => json!(a),
+                    _ => json!(a.join(", ")),
+                };
+                Some((qid.clone(), value))
+            })
+            .collect();
+        Some(content)
+    }
+
+    /// The model is the session's `model` config option.
+    fn current_model(&self, result: &Value) -> Option<String> {
+        acp::config_model(result)
+    }
+
+    fn set_model(&self, session: &str, model: &str) -> (&'static str, Value) {
+        (
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "model", "value": model}),
+        )
+    }
+
+    fn model_set(&self, result: &Value, _requested: &str) -> Option<String> {
+        acp::config_model(result)
+    }
+
+    /// Devin deletes a session on request. A hung delete doesn't keep
+    /// whoever waits for it.
+    fn forget<'a>(
+        &'a self,
+        rpc: &'a mut Rpc,
+        _exe: &'a Path,
+        session: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        async move {
+            let delete = rpc.call("session/delete", json!({"sessionId": session}));
+            let _ = tokio::time::timeout(acp::FORGET_TIMEOUT, delete).await;
+        }
+        .boxed()
+    }
+
     /// Ask mode answers questions without code changes.
     fn job_mode(&self) -> &'static str {
         "ask"
@@ -205,6 +262,22 @@ struct StopStats {
     /// What the turn cost, in ACU, subagents included.
     #[serde(default)]
     acu_cost: Option<f64>,
+}
+
+/// The form of an `elicitation/create` request: its properties are the
+/// questions, with each question's text as its description.
+#[derive(Debug, Default, Deserialize)]
+struct ElicitationSchema {
+    #[serde(default)]
+    properties: BTreeMap<String, ElicitationProperty>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ElicitationProperty {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 /// The transcript names Devin's tool calls come under.
@@ -269,5 +342,41 @@ mod tests {
         assert_eq!(devin.after_plan(), ["accept-edits", "smart", "bypass"]);
         assert_eq!(devin.plan_default_mode(), "smart");
         assert_eq!(devin.cost_unit(), grenadine_core::api::CostUnit::Acu);
+    }
+
+    /// An array property takes its answers as a JSON array, anything
+    /// else as a joined string.
+    #[test]
+    fn builds_the_elicitations_content() {
+        let schema = json!({
+            "properties": {
+                "q0": {
+                    "title": "Drinks",
+                    "description": "Which drinks?",
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"anyOf": [{"const": "Tea"}, {"const": "Coffee"}]},
+                },
+                "q1": {
+                    "title": "Drink",
+                    "description": "Tea or coffee?",
+                    "oneOf": [{"const": "Tea"}, {"const": "Coffee"}],
+                },
+            },
+        });
+        let answers = BTreeMap::from([
+            (
+                "Which drinks?".to_owned(),
+                vec!["Tea".to_owned(), "Coffee".to_owned()],
+            ),
+            ("Tea or coffee?".to_owned(), vec!["Tea".to_owned()]),
+        ]);
+        assert_eq!(
+            DIALECT.elicitation_content(&schema, &answers),
+            Some(serde_json::Map::from_iter([
+                ("q0".to_owned(), json!(["Tea", "Coffee"])),
+                ("q1".to_owned(), json!("Tea")),
+            ]))
+        );
     }
 }

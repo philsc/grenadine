@@ -82,6 +82,11 @@ pub fn cost(amount: f64, unit: CostUnit) -> String {
     match unit {
         CostUnit::Usd => format!("${amount:.2}"),
         CostUnit::Acu => format!("{amount:.3} ACU"),
+        // The cut-offs are of the rounded amounts, so 999.6 shows as 1.0k
+        // rather than 1000.
+        CostUnit::Tokens if amount < 999.5 => format!("{amount:.0} tokens"),
+        CostUnit::Tokens if amount < 999_950.0 => format!("{:.1}k tokens", amount / 1e3),
+        CostUnit::Tokens => format!("{:.1}M tokens", amount / 1e6),
     }
 }
 
@@ -4650,17 +4655,7 @@ fn PlanCard(
             return;
         }
         // The turn that asked is gone, so the answer starts a new one.
-        let prompt = if allow {
-            match message {
-                Some(m) => format!(
-                    "I approve the plan. Carry it out, keeping the following in mind:\n\n{}",
-                    m.trim()
-                ),
-                None => "I approve the plan. Carry it out.".to_string(),
-            }
-        } else {
-            message.unwrap_or_else(|| "Keep planning.".to_string())
-        };
+        let prompt = grenadine_core::api::plan_answer(allow, message.as_deref());
         let (agent, model) = (agent.clone(), model_arg(model));
         busy.set(true);
         error.set(None);
@@ -5806,6 +5801,18 @@ mod tests {
         );
         assert_eq!(question_parts("Tea?   \n\nMilk?"), ("Tea?", Some("Milk?")));
         assert_eq!(question_parts("Title\n   \n"), ("Title", None));
+    }
+
+    #[test]
+    fn costs_are_shown_in_their_units() {
+        assert_eq!(cost(0.126, CostUnit::Usd), "$0.13");
+        assert_eq!(cost(0.0037, CostUnit::Acu), "0.004 ACU");
+        assert_eq!(cost(0.0, CostUnit::Tokens), "0 tokens");
+        assert_eq!(cost(950.0, CostUnit::Tokens), "950 tokens");
+        assert_eq!(cost(42_283.0, CostUnit::Tokens), "42.3k tokens");
+        assert_eq!(cost(1_250_000.0, CostUnit::Tokens), "1.2M tokens");
+        assert_eq!(cost(999.6, CostUnit::Tokens), "1.0k tokens");
+        assert_eq!(cost(999_960.0, CostUnit::Tokens), "1.0M tokens");
     }
 
     #[test]
