@@ -9280,6 +9280,29 @@ class AgentTest(ServerTestCase):
         self.page.reload()
         expect(transcript.locator(".question-answer")).to_have_text("Go ahead")
 
+    def test_primary_button_hover_keeps_the_accent(self) -> None:
+        # The generic button hover used to win over `button.primary`,
+        # leaving white text on a light grey background.
+        self.page.emulate_media(color_scheme="light")
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Ask for everything")
+        self.page.get_by_label("Prompt").fill("question the plan")
+        self.page.get_by_role("button", name="Start").click()
+        question = self.page.locator(".transcript .approval.questions")
+        question.get_by_label("Go ahead").check()
+        answer = question.get_by_role("button", name="Answer")
+        expect(answer).to_have_css("background-color", "rgb(9, 105, 218)")
+
+        answer.hover()
+        expect(answer).to_have_css("background-color", "rgb(8, 88, 185)")
+        expect(answer).to_have_css("color", "rgb(255, 255, 255)")
+
+        self.page.emulate_media(color_scheme="dark")
+        expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
+        answer.hover()
+        expect(answer).to_have_css("background-color", "rgb(49, 109, 202)")
+        expect(answer).to_have_css("color", "rgb(255, 255, 255)")
+
     def test_question_times(self) -> None:
         asked = r"Asked \d{2}:\d{2}"
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2}$")
