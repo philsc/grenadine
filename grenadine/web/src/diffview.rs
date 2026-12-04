@@ -470,7 +470,22 @@ pub fn DiffView(
                         })
                     }
                 }}
-                <ul class="file-index">
+                <ul class="file-index" style={{
+                    // Every row's counts column is as wide as the widest
+                    // counts, so the bars' axes still line up.
+                    let files = files.clone();
+                    move || {
+                        let mode = rebase_older.get();
+                        let widest = files
+                            .iter()
+                            .map(|f| f.stats(mode))
+                            .filter(|s| !s.all_rebase)
+                            .map(counts_width)
+                            .max()
+                            .unwrap_or(0);
+                        format!("--counts-width: {widest}ch")
+                    }
+                }}>
                     {{
                         let files = files.clone();
                         move || {
@@ -588,6 +603,19 @@ fn line_counts(added: usize, removed: usize) -> impl IntoView {
             {(removed > 0).then(|| view! { <span class="minus">{format!("−{removed}")}</span> })}
         </span>
     }
+}
+
+/// How many characters a file's counts take in the file list: those of
+/// `line_counts`, or of "binary".
+fn counts_width(stats: &Stats) -> usize {
+    if stats.binary {
+        return "binary".len();
+    }
+    let digits = |n: usize| n.to_string().len();
+    let (added, removed) = (stats.added, stats.removed);
+    let added = if added > 0 { 1 + digits(added) } else { 0 };
+    let removed = if removed > 0 { 1 + digits(removed) } else { 0 };
+    added + removed + usize::from(added > 0 && removed > 0)
 }
 
 /// A diff's added and removed lines, then a bar of `SUMMARY_BLOCKS`
@@ -2649,6 +2677,24 @@ mod tests {
     use crate::pr::Thread;
 
     use super::*;
+
+    #[test]
+    fn counts_width_fits_the_counts() {
+        let stats = |added, removed, binary| Stats {
+            added,
+            removed,
+            blocks: 0,
+            split_rows: 0,
+            all_rebase: false,
+            binary,
+        };
+        assert_eq!(counts_width(&stats(0, 0, false)), 0);
+        assert_eq!(counts_width(&stats(7, 0, false)), "+7".len());
+        assert_eq!(counts_width(&stats(0, 12, false)), "-12".len());
+        assert_eq!(counts_width(&stats(1234, 1234, false)), "+1234 -1234".len());
+        assert_eq!(counts_width(&stats(12345, 678, false)), "+12345 -678".len());
+        assert_eq!(counts_width(&stats(0, 0, true)), "binary".len());
+    }
 
     #[test]
     fn summary_blocks_split_by_the_ratio() {

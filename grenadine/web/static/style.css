@@ -1072,11 +1072,12 @@ input[type="text"] {
   padding-left: 0;
   list-style: none;
 }
-/* Path, counts and bar; the fixed widths line the bars' axes up across
-   the rows and both columns. */
+/* Path, counts and bar; the counts' width, the widest counts of the
+   list, and the bar's fixed width line the bars' axes up across the rows
+   and both columns. */
 .file-index li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 10ch 120px;
+  grid-template-columns: minmax(0, 1fr) var(--counts-width, 10ch) 120px;
   gap: 8px;
   align-items: center;
 }

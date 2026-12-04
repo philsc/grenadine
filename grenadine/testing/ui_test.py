@@ -4767,6 +4767,33 @@ class VersionsTest(ServerTestCase):
         self.assertEqual(modified["added"], added["added"])
         self.assertEqual(modified["removed"], deleted["removed"])
 
+    def test_file_index_fits_large_counts(self) -> None:
+        self.open(scenarios.BIG_COUNTS)
+        n = scenarios.BIG_COUNTS_LINES
+        rows = self.page.locator(".file-index li")
+        expect(rows.locator(".counts")).to_have_text([f"+{n} −{n}", "+1"])
+        # The counts fit their column without running into the bar, and
+        # the axes still line up.
+        for i in range(2):
+            fits = rows.nth(i).evaluate(
+                """row => {
+                    const counts = row.querySelector(".counts");
+                    const bar = row.querySelector(".bar");
+                    return counts.scrollWidth <= counts.clientWidth
+                        && counts.getBoundingClientRect().right
+                            <= bar.getBoundingClientRect().left;
+                }"""
+            )
+            self.assertTrue(fits, f"row {i}")
+        # The rows sit in the list's two columns, so each axis is measured
+        # from its row's left edge.
+        axes = rows.evaluate_all(
+            """rows => rows.map(row =>
+                row.querySelector(".axis").getBoundingClientRect().left
+                    - row.getBoundingClientRect().left)"""
+        )
+        self.assertAlmostEqual(axes[0], axes[1], places=1)
+
     def test_big_diff_renders_every_file_highlighted(self) -> None:
         self.open(scenarios.BIG_DIFF)
         expect(self.page.locator(".diff-summary")).to_have_text(
