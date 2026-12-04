@@ -25,9 +25,10 @@ pip_compile(
     name = "requirements",
     requirements_in = "requirements.in",
     requirements_txt = "requirements.txt",
-    # The test resolves against PyPI, so it needs the network, and remote
-    # executors without it fail the test. Leave it out of //... and run it by
-    # hand after changing requirements.in.
+    # Only applies to requirements_test. The test resolves against PyPI, so it
+    # needs the network. rules_uv already tags it requires-network, but remote
+    # executors without network access ignore that and fail it. Leave it out of
+    # //... and run it by hand after changing requirements.in.
     tags = ["manual"],
     # No args= here on purpose. It *replaces* rules_uv's defaults, which are
     # --generate-hashes, --emit-index-url and --no-strip-extras; losing the
