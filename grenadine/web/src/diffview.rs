@@ -619,24 +619,21 @@ fn counts_width(stats: &Stats) -> usize {
 }
 
 /// A diff's added and removed lines, then a bar of `SUMMARY_BLOCKS`
-/// blocks split by their ratio.
+/// blocks split by their ratio. Like `git diff --stat`, a diff without
+/// changed lines, e.g. only renames or binary files, gets no bar.
 fn line_totals(added: usize, removed: usize) -> impl IntoView {
     let (green, red) = summary_blocks(added, removed);
     view! {
         <span class="totals">
             {line_counts(added, removed)}
-            <span class="blocks">
-                {(0..SUMMARY_BLOCKS).map(|i| {
-                    let class = if i < green {
-                        "block added"
-                    } else if i < green + red {
-                        "block removed"
-                    } else {
-                        "block"
-                    };
-                    view! { <span class=class></span> }
-                }).collect_view()}
-            </span>
+            {(green + red > 0).then(|| view! {
+                <span class="blocks">
+                    {(0..SUMMARY_BLOCKS).map(|i| {
+                        let class = if i < green { "block added" } else { "block removed" };
+                        view! { <span class=class></span> }
+                    }).collect_view()}
+                </span>
+            })}
         </span>
     }
 }
@@ -656,7 +653,8 @@ fn file_index_stats(stats: &Stats, max_added: usize, max_removed: usize) -> impl
     view! {
         {line_counts(added, removed)}
         <span class="bar">
-            <span class="axis" style=format!("left: {axis}%")></span>
+            // Kept inside the bar when it sits at the right edge.
+            <span class="axis" style=format!("left: min({axis}%, 100% - 1px)")></span>
             {(added > 0).then(|| view! {
                 <span class="bar-added" style=format!("right: {}%; width: {green}%", 100.0 - axis)></span>
             })}

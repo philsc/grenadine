@@ -4794,6 +4794,22 @@ class VersionsTest(ServerTestCase):
         )
         self.assertAlmostEqual(axes[0], axes[1], places=1)
 
+    def test_diff_without_changed_lines_has_no_summary_bar(self) -> None:
+        self.open(scenarios.ONLY_BINARY)
+        summary = self.page.locator(".diff-summary")
+        expect(summary).to_have_text("1 files changed")
+        expect(summary.locator(".block")).to_have_count(0)
+
+    def test_axis_stays_inside_a_bar_that_only_adds(self) -> None:
+        self.open(scenarios.BIG_DIFF)
+        rows = self.page.locator(".file-index li")
+        expect(rows).to_have_count(len(scenarios.BIG_FILES))
+        inside = rows.first.locator(".bar").evaluate(
+            """bar => bar.querySelector(".axis").getBoundingClientRect().right
+                <= bar.getBoundingClientRect().right"""
+        )
+        self.assertTrue(inside)
+
     def test_big_diff_renders_every_file_highlighted(self) -> None:
         self.open(scenarios.BIG_DIFF)
         expect(self.page.locator(".diff-summary")).to_have_text(

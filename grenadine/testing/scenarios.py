@@ -451,6 +451,8 @@ SCROLLBAR = "Add files small, large, and huge"
 # A rewrite with four-digit counts on both sides, next to a small file.
 BIG_COUNTS = "Rewrite a long file"
 BIG_COUNTS_LINES = 1200
+# A diff without a changed line.
+ONLY_BINARY = "Add only a binary file"
 
 
 def big_module(i: int) -> str:
@@ -728,6 +730,12 @@ def versions_cases(gh: FakeGitHub) -> Versions:
     repo.push("case/big-counts")
     prs[BIG_COUNTS] = repo.open_pr(BIG_COUNTS, head="case/big-counts")
     shas[BIG_COUNTS] = v
+
+    repo.checkout("case/only-binary", "main")
+    v = [repo.commit(ONLY_BINARY, {"binary/logo.bin": b"\x89PNG\x00\x03\xfe"})]
+    repo.push("case/only-binary")
+    prs[ONLY_BINARY] = repo.open_pr(ONLY_BINARY, head="case/only-binary")
+    shas[ONLY_BINARY] = v
 
     return Versions(prs, shas)
 
