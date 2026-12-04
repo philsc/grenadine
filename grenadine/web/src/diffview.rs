@@ -625,22 +625,22 @@ fn counts_width(stats: &Stats) -> usize {
 
 /// A diff's added and removed lines, then a bar of `SUMMARY_BLOCKS`
 /// blocks split by their ratio. Like `git diff --stat`, a diff without
-/// changed lines, e.g. only renames or binary files, gets no bar.
+/// changed lines, e.g. only renames or binary files, gets neither.
 fn line_totals(added: usize, removed: usize) -> impl IntoView {
     let (green, red) = summary_blocks(added, removed);
-    view! {
-        <span class="totals">
-            {line_counts(added, removed)}
-            {(green + red > 0).then(|| view! {
+    (green + red > 0).then(|| {
+        view! {
+            <span class="totals">
+                {line_counts(added, removed)}
                 <span class="blocks">
                     {(0..SUMMARY_BLOCKS).map(|i| {
                         let class = if i < green { "block added" } else { "block removed" };
                         view! { <span class=class></span> }
                     }).collect_view()}
                 </span>
-            })}
-        </span>
-    }
+            </span>
+        }
+    })
 }
 
 /// A file's counts and bar in the file list; see `bar_parts`. A binary
@@ -2692,10 +2692,16 @@ mod tests {
             binary,
         };
         assert_eq!(counts_width(&stats(0, 0, false)), 0);
-        assert_eq!(counts_width(&stats(7, 0, false)), "+7".len());
-        assert_eq!(counts_width(&stats(0, 12, false)), "-12".len());
-        assert_eq!(counts_width(&stats(1234, 1234, false)), "+1234 -1234".len());
-        assert_eq!(counts_width(&stats(12345, 678, false)), "+12345 -678".len());
+        assert_eq!(counts_width(&stats(7, 0, false)), "+7".chars().count());
+        assert_eq!(counts_width(&stats(0, 12, false)), "−12".chars().count());
+        assert_eq!(
+            counts_width(&stats(1234, 1234, false)),
+            "+1234 −1234".chars().count()
+        );
+        assert_eq!(
+            counts_width(&stats(12345, 678, false)),
+            "+12345 −678".chars().count()
+        );
         assert_eq!(counts_width(&stats(0, 0, true)), "binary".len());
     }
 

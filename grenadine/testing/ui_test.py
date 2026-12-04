@@ -4816,7 +4816,7 @@ class VersionsTest(ServerTestCase):
         self.open(scenarios.ONLY_BINARY)
         summary = self.page.locator(".diff-summary")
         expect(summary).to_have_text("1 files changed")
-        expect(summary.locator(".block")).to_have_count(0)
+        expect(summary.locator(".totals")).to_have_count(0)
 
     def test_axis_stays_inside_a_bar_that_only_adds(self) -> None:
         self.open(scenarios.BIG_DIFF)
