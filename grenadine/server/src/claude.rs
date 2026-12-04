@@ -268,11 +268,10 @@ async fn turn(
     }
     // The files attached to this prompt or earlier ones are read without
     // asking for permission. Only read: they're what the transcript
-    // serves as the files sent, so changing them still asks.
+    // serves as the files sent, so changing them still asks. The rule goes
+    // in even before the session has files: a hint can bring its first.
     let attachments = state.agents.attachments().join(id);
-    if attachments.is_dir() {
-        cmd.arg("--allowedTools").arg(read_rule(&attachments));
-    }
+    cmd.arg("--allowedTools").arg(read_rule(&attachments));
     let images_dir = state.agents.images().join(id);
     let input = user_message(prompt, &images_dir, images, attached, None).await?;
     let mut child = cmd
@@ -342,12 +341,6 @@ async fn turn(
                         Some(&uuid),
                     )
                     .await;
-                    sink.event(AgentEventKind::Hint {
-                        id: uuid.clone(),
-                        prompt: hint.prompt,
-                        images: hint.images,
-                        attachments: hint.attachments,
-                    })?;
                     let written = match (message, &mut stdin) {
                         (Ok(message), Some(pipe)) => {
                             pipe.write_all(message.as_bytes()).await.is_ok()
@@ -358,11 +351,20 @@ async fn turn(
                         }
                         (_, None) => false,
                     };
-                    if written {
-                        sent.push(uuid);
-                    } else {
-                        sink.event(AgentEventKind::HintDropped { id: uuid })?;
+                    if !written {
+                        // Claude can't take it: it runs as the next turn
+                        // instead, so the user's text isn't lost.
+                        crate::agent::requeue_hint(state, id, hint);
+                        continue;
                     }
+                    // Claude's replay of the hint is read only after this.
+                    sink.event(AgentEventKind::Hint {
+                        id: uuid.clone(),
+                        prompt: hint.prompt,
+                        images: hint.images,
+                        attachments: hint.attachments,
+                    })?;
+                    sent.push(uuid);
                     continue;
                 }
             };

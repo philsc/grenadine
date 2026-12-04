@@ -628,6 +628,23 @@ struct Queued {
 }
 
 impl Live {
+    /// Queues `hint` with the mode and model the user sent it with,
+    /// unless the user stopped the turn.
+    fn requeue(&mut self, hint: Hint) {
+        if self.interrupted {
+            return;
+        }
+        self.queue.push_back(Queued {
+            prompt: hint.prompt,
+            images: hint.images,
+            attachments: hint.attachments,
+            mode: hint.mode,
+            model: hint.model,
+            prepare: false,
+            from_user: true,
+        });
+    }
+
     fn new() -> Live {
         Live {
             events: broadcast::channel(1024).0,
@@ -1852,21 +1869,16 @@ pub fn close_hints(state: &State, id: &str, hints: &mut mpsc::UnboundedReceiver<
     state.agents.with_live(id, |l| {
         l.hints = None;
         while let Ok(hint) = hints.try_recv() {
-            if l.interrupted {
-                continue;
-            }
-            l.queue.push_back(Queued {
-                prompt: hint.prompt,
-                images: hint.images,
-                attachments: hint.attachments,
-                mode: hint.mode,
-                model: hint.model,
-                prepare: false,
-                from_user: true,
-            });
+            l.requeue(hint);
         }
     });
     hints.close();
+}
+
+/// Queues a hint the current turn couldn't take, so that it runs as the
+/// next turn instead of being lost.
+pub fn requeue_hint(state: &State, id: &str, hint: Hint) {
+    state.agents.with_live(id, |l| l.requeue(hint));
 }
 
 /// Stops the current turn and drops the queued prompts.
@@ -5574,9 +5586,15 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = start(&state, "plain text").await;
         let id = &session.id;
         let first = std::fs::read_to_string(&log).unwrap();
-        // Without attachments, claude may read nothing beyond its own
-        // directory.
-        assert!(!first.contains("Read(/"), "{first}");
+        // Without attachments yet, claude may still read the session's
+        // own attachments, which a hint can bring mid-turn, and nothing
+        // else beyond its own directory.
+        let rule = format!(
+            "--allowedTools Read(/{}/**)",
+            state.agents.attachments().join(id).display()
+        );
+        assert!(first.contains(&rule), "{first}");
+        assert_eq!(first.matches("Read(/").count(), 1, "{first}");
         std::fs::remove_file(&log).unwrap();
 
         let bytes = futures::stream::iter([Ok::<_, std::io::Error>(
@@ -7439,6 +7457,58 @@ echo '{"type":"user","message":{"role":"user","content":"x"},"isReplay":true,"uu
                 PermissionMode::plan(),
                 Some("hint-model".to_owned())
             )]
+        );
+    }
+
+    /// A hint Claude can't be sent, here because it closed its stdin, is
+    /// queued as the next turn rather than lost.
+    #[tokio::test]
+    async fn a_hint_that_can_t_be_written_is_queued() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+trap 'exit 0' INT
+read -r prompt
+exec 0<&-
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+while :; do sleep 0.05; done
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        send_with_files(
+            &state,
+            &session.id,
+            "keep me".into(),
+            Vec::new(),
+            Vec::new(),
+            PermissionMode::plan(),
+            Some("hint-model".into()),
+            false,
+        );
+        wait_for_live(&state, &session.id, |l| !l.queue.is_empty()).await;
+        let queued = state.agents.with_live(&session.id, |l| {
+            l.queue
+                .iter()
+                .map(|q| (q.prompt.clone(), q.mode.clone(), q.model.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            queued,
+            [(
+                "keep me".to_owned(),
+                PermissionMode::plan(),
+                Some("hint-model".to_owned())
+            )]
+        );
+        interrupt(&state, &session.id);
+        let transcript = wait_for_turns(&state, &session.id, 1).await;
+        // It was never shown as a hint.
+        assert!(
+            !transcript
+                .iter()
+                .any(|e| matches!(e, AgentEventKind::Hint { .. })),
+            "{transcript:?}"
         );
     }
 
