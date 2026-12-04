@@ -3,6 +3,7 @@
 //! The binary in main.rs embeds the web UI's files and calls [`run`]. They
 //! live apart so that this crate compiles while the UI's WebAssembly does.
 
+mod acp;
 mod agent;
 mod api;
 pub mod assets;
@@ -12,8 +13,6 @@ mod claude;
 mod claude_update;
 mod cleanup;
 mod db;
-// The file only moves here, so that the changes to it show up as such.
-#[path = "acp.rs"]
 mod devin;
 mod dictation;
 mod git;

@@ -45,11 +45,11 @@ py_test(
     deps = ["@grenadine_pypi//graphql_core"],
 )
 
-# Stands in for `devin acp` in the server's and the UI's tests, playing a
-# scenario file.
+# Stands in for an agent that speaks ACP, like `devin acp`, in the server's
+# and the UI's tests, playing a scenario file.
 py_binary(
-    name = "fake_devin",
-    srcs = ["fake_devin.py"],
+    name = "fake_acp",
+    srcs = ["fake_acp.py"],
     visibility = ["//grenadine/server:__pkg__"],
 )
 
@@ -60,7 +60,7 @@ py_test(
     size = "medium",
     srcs = ["ui_test.py"],
     data = [
-        ":fake_devin",
+        ":fake_acp",
         "//grenadine/server",
         "@chrome_deps//:lib_dir",
         "@chrome_deps//:libs",
@@ -70,7 +70,7 @@ py_test(
     env = {
         "CHROME": "$(rootpath @chrome_headless_shell//:chrome-headless-shell)",
         "CHROME_LIB_DIR": "$(rootpath @chrome_deps//:lib_dir)",
-        "FAKE_DEVIN": "$(rootpath :fake_devin)",
+        "FAKE_ACP": "$(rootpath :fake_acp)",
         "GRENADINE_SERVER": "$(rootpath //grenadine/server)",
     },
     # The shards run on remote executors at once, so the slowest one sets

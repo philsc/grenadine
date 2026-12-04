@@ -1,13 +1,17 @@
-//! The Devin backend. Every prompt runs one `devin acp` process that
-//! speaks JSON-RPC 2.0, one message per line: the session is created or
-//! resumed (which replays its updates), the mode and model are set, and
+//! The client for agents that speak the Agent Client Protocol (ACP),
+//! like `devin acp`. Every prompt runs one such process that speaks
+//! JSON-RPC 2.0, one message per line: the session is created or resumed
+//! (which replays its updates), the mode and model are set, and
 //! `session/prompt` streams `session/update` notifications until its
 //! response ends the turn. Tool uses that need the user arrive as
 //! `session/request_permission` and `elicitation/create` requests, which
-//! the page answers through the same approval flow as Claude's.
+//! the page answers through the same approval flow as Claude's. What the
+//! agents do differently is each one's `Dialect`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -15,8 +19,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use grenadine_core::api::{
     AgentBackend, AgentEventKind, AgentModelInfo, AgentSession, AgentStatus, ApprovalKind,
     ApprovalOption, PermissionMode, SessionKind,
@@ -29,8 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agent::{
-    Backend, Decision, JobKind, JobSpec, JobTools, ModelList, Stopper, Turn, TurnSink,
-    await_approval, backend_command, queue_next, stderr_tail,
+    Budget, Decision, JobSpec, JobTools, Stopper, Turn, TurnSink, await_approval, backend_command,
+    queue_next, stderr_tail,
 };
 use crate::mcp::ALLOWED_TOOLS;
 use crate::sync::State;
@@ -48,68 +50,63 @@ fn initialize_params() -> Value {
     })
 }
 
-/// How Devin runs: its executable and the models of its background jobs.
-pub struct DevinConfig {
-    /// The `devin` executable.
-    pub exe: PathBuf,
-    /// The model summaries and cleanup scans run on.
-    pub job_model: String,
-    /// The model checks for stale cleanup items run on, and handoffs
-    /// written from a session's transcript.
-    pub prune_model: String,
+/// What the agents that speak ACP do differently: how each names its
+/// tools, reports what it spent and presents its plans.
+pub trait Dialect: Send + Sync {
+    /// The backend it is.
+    fn backend(&self) -> AgentBackend;
+
+    /// What errors and logs call the agent, e.g. "devin".
+    fn name(&self) -> &'static str;
+
+    /// The subagent a message's `_meta` says it's about, by its id; `None`
+    /// for the session's own agent.
+    fn subagent<'a>(&self, meta: &'a Value) -> Option<&'a str>;
+
+    /// The transcript's name for a tool call, e.g. "Bash".
+    fn tool_name(&self, call: &ToolCall) -> String;
+
+    /// The transcript's input for a call of the tool `name`, from the
+    /// call's `rawInput` and `_meta`.
+    fn tool_input(&self, name: &str, raw_input: &Value, meta: &Value) -> Value;
+
+    /// What the agent has spent so far, in the backend's cost unit, if a
+    /// `usage_update`'s `_meta` says.
+    fn spent(&self, usage_meta: &Value) -> Option<f64>;
+
+    /// What the whole turn cost, subagents included, if `n` is the
+    /// session's own agent saying so.
+    fn turn_cost(&self, n: &Notification) -> Option<f64>;
+
+    /// The permission rule a permission request's `_meta` says it falls
+    /// under.
+    fn permission_rule<'a>(&self, meta: &'a Value) -> Option<&'a str>;
+
+    /// The command a permission request's `_meta` says the user could
+    /// edit before it runs.
+    fn editable_command(&self, meta: &Value) -> Option<String>;
+
+    /// The `optionId` a plan approved to go on in `mode` picks, and a
+    /// mode to switch to after the answer when the agent offers no option
+    /// for it.
+    fn plan_option(
+        &self,
+        mode: &PermissionMode,
+        options: &[ApprovalOption],
+    ) -> Option<(String, Option<PermissionMode>)>;
+
+    /// The tool call an elicitation's `_meta` says it asks for.
+    fn elicitation_tool_call<'a>(&self, meta: &'a Value) -> Option<&'a str>;
+
+    /// The mode background jobs run in: one that asks before it changes
+    /// anything.
+    fn job_mode(&self) -> &'static str;
+
+    /// What a background job may spend of `budget`, and the unit's name.
+    fn job_budget(&self, budget: &Budget) -> (f64, &'static str);
 }
 
-/// The Devin backend: how it runs and what it offers.
-pub struct Devin {
-    config: DevinConfig,
-    /// The models Devin offers.
-    models: ModelList,
-}
-
-impl Devin {
-    pub fn new(config: DevinConfig) -> Devin {
-        Devin {
-            config,
-            models: ModelList::default(),
-        }
-    }
-
-    /// The model `kind` of job runs on.
-    fn job_model(&self, kind: JobKind) -> &str {
-        match kind {
-            JobKind::Summary | JobKind::Scan => &self.config.job_model,
-            JobKind::Prune | JobKind::Handoff => &self.config.prune_model,
-        }
-    }
-}
-
-impl Backend for Devin {
-    fn models(&self) -> BoxFuture<'_, Result<Vec<AgentModelInfo>>> {
-        self.models
-            .get("Devin", || list_models(&self.config.exe))
-            .boxed()
-    }
-
-    fn turn<'a>(
-        &'a self,
-        state: &'a Arc<State>,
-        session: &'a AgentSession,
-        t: Turn<'a>,
-        sink: TurnSink<'a>,
-    ) -> BoxFuture<'a, Result<AgentStatus>> {
-        turn(&self.config.exe, state, session, t, sink).boxed()
-    }
-
-    fn structured<'a>(
-        &'a self,
-        job: &'a JobSpec<'a>,
-        cwd: &'a Path,
-    ) -> BoxFuture<'a, Result<Value>> {
-        structured(&self.config.exe, self.job_model(job.kind), job, cwd).boxed()
-    }
-}
-
-/// A JSON-RPC request id. The client's are numbers and Devin's are
+/// A JSON-RPC request id. The client's are numbers and the agents' are
 /// strings, so they can't collide.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -127,7 +124,7 @@ impl std::fmt::Display for RequestId {
     }
 }
 
-/// A message `devin acp` writes, one per line.
+/// A message the agent writes, one per line.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Incoming {
@@ -135,8 +132,8 @@ enum Incoming {
     Request(Request),
     /// The answer to one of the client's requests.
     Response(Response),
-    /// A notification, such as `session/update` or Devin's own
-    /// `_cognition.ai/*` ones.
+    /// A notification, such as `session/update` or one of the agent's
+    /// own.
     Notification(Notification),
 }
 
@@ -160,10 +157,10 @@ struct Response {
 }
 
 #[derive(Debug, Deserialize)]
-struct Notification {
-    method: String,
+pub struct Notification {
+    pub method: String,
     #[serde(default)]
-    params: Value,
+    pub params: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,7 +194,7 @@ struct SessionNotification {
     update: SessionUpdate,
 }
 
-/// What a `session/update` reports. `_meta` holds Devin's `cognition.ai/*`
+/// What a `session/update` reports. `_meta` holds the agent's own
 /// extensions.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
@@ -240,8 +237,8 @@ impl SessionUpdate {
 
     /// The subagent the update is about, by its id; `None` for the
     /// session's own agent.
-    fn subagent(&self) -> Option<&str> {
-        self.meta().and_then(subagent_of)
+    fn subagent(&self, dialect: &dyn Dialect) -> Option<&str> {
+        self.meta().and_then(|m| dialect.subagent(m))
     }
 }
 
@@ -264,14 +261,14 @@ enum ContentBlock {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolCall {
-    tool_call_id: String,
+pub struct ToolCall {
+    pub tool_call_id: String,
     #[serde(default)]
-    title: Option<String>,
+    pub title: Option<String>,
     #[serde(default)]
-    raw_input: Value,
+    pub raw_input: Value,
     #[serde(rename = "_meta", default)]
-    meta: Value,
+    pub meta: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,39 +315,6 @@ struct UsageUpdate {
     size: Option<u64>,
     #[serde(rename = "_meta", default)]
     meta: Value,
-}
-
-/// The subagent a message's `_meta` says it's about, by its id; `None`
-/// for the session's own agent, whose id is "root".
-fn subagent_of(meta: &Value) -> Option<&str> {
-    extension(meta, "subagent_context")
-        .and_then(|c| c.get("parentAgentId"))
-        .and_then(Value::as_str)
-        .filter(|p| *p != "root")
-}
-
-/// The `cognition.ai/<key>` extension in a `_meta`.
-fn extension<'a>(meta: &'a Value, key: &str) -> Option<&'a Value> {
-    meta.get(format!("cognition.ai/{key}"))
-}
-
-/// The params of `_cognition.ai/agent_stopped`, which Devin sends when a
-/// turn's agent stops.
-#[derive(Debug, Default, Deserialize)]
-struct AgentStopped {
-    #[serde(default)]
-    stats: StopStats,
-    /// Says which subagent stopped, if it wasn't the root.
-    #[serde(rename = "_meta", default)]
-    meta: Value,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StopStats {
-    /// What the turn cost, in ACU, subagents included.
-    #[serde(default)]
-    acu_cost: Option<f64>,
 }
 
 /// The answer to `session/new`.
@@ -483,7 +447,7 @@ struct ElicitationProperty {
     description: Option<String>,
 }
 
-/// A `devin acp` process's stdin, shared by the turn and the tasks that
+/// An agent process's stdin, shared by the turn and the tasks that
 /// answer its requests.
 struct Acp {
     writer: mpsc::UnboundedSender<Value>,
@@ -529,9 +493,11 @@ impl Acp {
     }
 }
 
-/// A running `devin acp`: its stdin behind a writer task, its stdout as
+/// A running agent: its stdin behind a writer task, its stdout as
 /// parsed messages and its stderr's tail.
 struct Rpc {
+    /// What errors call the agent.
+    name: &'static str,
     child: tokio::process::Child,
     acp: Arc<Acp>,
     incoming: mpsc::UnboundedReceiver<Incoming>,
@@ -541,8 +507,9 @@ struct Rpc {
 }
 
 impl Rpc {
-    /// Starts `cmd`, a `devin acp`, with its stdio piped.
-    fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<Rpc> {
+    /// Starts `cmd`, the agent `name` as an ACP server, with its stdio
+    /// piped.
+    fn spawn(mut cmd: tokio::process::Command, name: &'static str) -> std::io::Result<Rpc> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -579,12 +546,13 @@ impl Rpc {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("devin wrote a line that isn't JSON-RPC ({e}): {line}")
+                        tracing::warn!("{name} wrote a line that isn't JSON-RPC ({e}): {line}")
                     }
                 }
             }
         });
         Ok(Rpc {
+            name,
             child,
             acp: Arc::new(Acp {
                 writer,
@@ -596,7 +564,7 @@ impl Rpc {
         })
     }
 
-    /// Sends `method` and returns its result. Requests devin makes
+    /// Sends `method` and returns its result. Requests the agent makes
     /// meanwhile are declined, and anything else is dropped.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.call_with(method, params, decline).await
@@ -623,22 +591,22 @@ impl Rpc {
                 m => other(&self.acp, m)?,
             }
         }
-        bail!("devin closed its stdout")
+        bail!("{} closed its stdout", self.name)
     }
 
-    /// The next message devin sends; `None` once its stdout closed.
+    /// The next message the agent sends; `None` once its stdout closed.
     async fn next(&mut self) -> Option<Incoming> {
         self.incoming.recv().await
     }
 
-    /// Kills devin; returns its stderr's tail.
+    /// Kills the agent; returns its stderr's tail.
     async fn kill(mut self) -> String {
         let _ = self.child.kill().await;
         self.stderr.await.unwrap_or_default()
     }
 
-    /// Closes stdin, which lets devin exit on its own, and kills it if it
-    /// doesn't in time; returns how it exited and its stderr's tail.
+    /// Closes stdin, which lets the agent exit on its own, and kills it
+    /// if it doesn't in time; returns how it exited and its stderr's tail.
     async fn close(mut self) -> Result<(std::process::ExitStatus, String)> {
         let _ = self.close.send(());
         let exit = tokio::select! {
@@ -660,8 +628,8 @@ fn decline(acp: &Arc<Acp>, m: Incoming) -> Result<()> {
     Ok(())
 }
 
-/// How long a turn with subagents waits for `agent_stopped` after the
-/// prompt's answer.
+/// How long a turn with subagents waits for the turn's whole cost after
+/// the prompt's answer.
 const STOPPED_WAIT: Duration = Duration::from_millis(500);
 
 /// How long listing the models may take.
@@ -670,21 +638,30 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a throwaway session gets to be deleted.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The models Devin offers, from a throwaway `devin acp` session's model
-/// config option; the session is deleted again so it doesn't stay in the
-/// user's Devin history.
-async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
-    list_models_within(exe, LIST_TIMEOUT).await
+/// The models the agent offers, from a throwaway session's model config
+/// option; the session is deleted again so it doesn't stay in the user's
+/// history.
+pub async fn list_models(dialect: &dyn Dialect, exe: &Path) -> Result<Vec<AgentModelInfo>> {
+    list_models_within(dialect, exe, LIST_TIMEOUT).await
 }
 
 /// `list_models`, giving up after `timeout`.
-async fn list_models_within(exe: &Path, timeout: Duration) -> Result<Vec<AgentModelInfo>> {
+async fn list_models_within(
+    dialect: &dyn Dialect,
+    exe: &Path,
+    timeout: Duration,
+) -> Result<Vec<AgentModelInfo>> {
     // It goes away with the listing, however that ends.
-    let dir = crate::agent::private_dir()
-        .context("can't create a directory for listing Devin's models")?;
+    let dir = crate::agent::private_dir().with_context(|| {
+        format!(
+            "can't create a directory for listing {}'s models",
+            dialect.backend().label()
+        )
+    })?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("acp").current_dir(dir.path());
-    let mut rpc = Rpc::spawn(cmd).with_context(|| format!("running {}", exe.display()))?;
+    let mut rpc =
+        Rpc::spawn(cmd, dialect.name()).with_context(|| format!("running {}", exe.display()))?;
     let mut session = None;
     let listed = tokio::time::timeout(timeout, async {
         rpc.call("initialize", initialize_params()).await?;
@@ -704,11 +681,12 @@ async fn list_models_within(exe: &Path, timeout: Duration) -> Result<Vec<AgentMo
         let _ = tokio::time::timeout(DELETE_TIMEOUT, delete).await;
     }
     let listed = listed
-        .map_err(|_| anyhow!("devin didn't list its models in time"))
+        .map_err(|_| anyhow!("{} didn't list its models in time", dialect.name()))
         .and_then(|r| r);
     match listed {
         Ok(models) => Ok(models),
-        // What devin said explains it, e.g. that the user isn't logged in.
+        // What the agent said explains it, e.g. that the user isn't logged
+        // in.
         Err(e) => {
             let stderr = rpc.kill().await;
             if stderr.is_empty() {
@@ -725,50 +703,10 @@ async fn list_models_within(exe: &Path, timeout: Duration) -> Result<Vec<AgentMo
 #[derive(Clone, Default)]
 struct Tool {
     name: String,
-    /// What Devin calls the call, e.g. "Ran echo".
+    /// What the agent calls the call, e.g. "Ran echo".
     title: Option<String>,
     input: Value,
     content: String,
-}
-
-/// The transcript names Devin's tool calls come under.
-fn tool_name(inference: &str) -> &str {
-    match inference {
-        "exec" => "Bash",
-        "read" => "Read",
-        "edit" => "Edit",
-        "write" => "Write",
-        "ask_user_question" => "AskUserQuestion",
-        "exit_plan_mode" => "ExitPlanMode",
-        "grep" => "Grep",
-        "glob" => "Glob",
-        other => other,
-    }
-}
-
-/// The plan an `exit_plan_mode` call carries: the plan file's contents
-/// without its front matter, or else the `plan` in its input.
-fn plan_input(call: &ToolCall) -> Value {
-    let mut input = call.raw_input.clone();
-    let body = extension(&call.meta, "planFilePath")
-        .and_then(Value::as_str)
-        .and_then(|p| std::fs::read_to_string(p).ok());
-    if let (Some(body), Some(fields)) = (body, input.as_object_mut()) {
-        fields.insert("plan".into(), strip_front_matter(&body).into());
-    }
-    input
-}
-
-/// The markdown after a plan file's `---`-framed front matter.
-fn strip_front_matter(text: &str) -> &str {
-    let text = text.trim_start();
-    let Some(rest) = text.strip_prefix("---") else {
-        return text;
-    };
-    match rest.find("\n---") {
-        Some(end) => rest[end + 4..].trim_start(),
-        None => text,
-    }
 }
 
 /// The turn's tool calls by their ids, shared with the tasks that answer
@@ -778,6 +716,7 @@ type Tools = Arc<Mutex<HashMap<String, Tool>>>;
 /// The events a `session/update` means for the transcript, tracked across
 /// a turn.
 struct Updates {
+    dialect: &'static dyn Dialect,
     /// The agent's answer so far, flushed as one Text when something else
     /// happens.
     text: String,
@@ -785,10 +724,10 @@ struct Updates {
     /// answer or something else follows it.
     thought: String,
     tools: Tools,
-    /// The turn process's running ACU total, from the root's latest
-    /// usage; it leaves out what subagents spent.
-    acu: Option<f64>,
-    /// The turn's ACU total from `agent_stopped`, which counts the
+    /// The turn process's running cost, from the root's latest usage; it
+    /// leaves out what subagents spent.
+    spent: Option<f64>,
+    /// The turn's whole cost as the agent reported it, which counts the
     /// subagents too.
     stopped: Option<f64>,
     /// Whether a subagent has reported anything.
@@ -796,21 +735,22 @@ struct Updates {
 }
 
 impl Updates {
-    fn new() -> Updates {
+    fn new(dialect: &'static dyn Dialect) -> Updates {
         Updates {
+            dialect,
             text: String::new(),
             thought: String::new(),
             tools: Tools::default(),
-            acu: None,
+            spent: None,
             stopped: None,
             subagents: false,
         }
     }
 
-    /// What the turn has cost so far, in ACU: `agent_stopped`'s total
+    /// What the turn has cost so far: the agent's total for the turn
     /// once it came, else the root's, and never less than the root's.
     fn total(&self) -> Option<f64> {
-        match (self.stopped, self.acu) {
+        match (self.stopped, self.spent) {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
         }
@@ -833,7 +773,7 @@ impl Updates {
     /// The events one `session/update` means; updates of subagents are
     /// skipped, except their tool calls, which name the subagent.
     fn update(&mut self, u: &SessionUpdate) -> Vec<AgentEventKind> {
-        let parent = u.subagent();
+        let parent = u.subagent(self.dialect);
         self.subagents |= parent.is_some();
         if parent.is_some() && !matches!(u, SessionUpdate::ToolCall(_)) {
             return Vec::new();
@@ -868,15 +808,8 @@ impl Updates {
                 events
             }
             SessionUpdate::ToolCall(call) => {
-                let inference = extension(&call.meta, "inferenceToolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let name = tool_name(inference).to_owned();
-                let input = if name == "ExitPlanMode" {
-                    plan_input(call)
-                } else {
-                    call.raw_input.clone()
-                };
+                let name = self.dialect.tool_name(call);
+                let input = self.dialect.tool_input(&name, &call.raw_input, &call.meta);
                 // A subagent's calls never get updates.
                 if parent.is_none() {
                     self.tools.lock().unwrap().insert(
@@ -910,8 +843,8 @@ impl Updates {
                 let Some(tool) = tools.get_mut(&update.tool_call_id) else {
                     return events;
                 };
-                // Devin repeats the full output across updates, so the
-                // latest non-empty text wins over accumulation.
+                // An agent may repeat the full output across updates, so
+                // the latest non-empty text wins over accumulation.
                 let text = update
                     .content
                     .iter()
@@ -940,7 +873,7 @@ impl Updates {
                 events
             }
             SessionUpdate::UsageUpdate(usage) => {
-                self.acu = extension(&usage.meta, "totalAcuCost").and_then(Value::as_f64);
+                self.spent = self.dialect.spent(&usage.meta);
                 vec![AgentEventKind::Usage {
                     tokens: usage.used,
                     window: usage.size,
@@ -954,8 +887,9 @@ impl Updates {
     }
 }
 
-/// What a turn tracks while it talks to devin.
+/// What a turn tracks while it talks to the agent.
 struct TurnCtx<'a, 'b> {
+    dialect: &'static dyn Dialect,
     state: &'b Arc<State>,
     id: &'b str,
     sink: &'b mut TurnSink<'a>,
@@ -967,12 +901,13 @@ struct TurnCtx<'a, 'b> {
     /// While a `session/load` replays the conversation, its updates are
     /// discarded.
     loading: bool,
-    /// Devin's session id, once session/new or session/load has answered.
+    /// The agent's session id, once session/new or session/load has
+    /// answered.
     session: Option<String>,
 }
 
 impl TurnCtx<'_, '_> {
-    /// Takes what devin sent while the turn waited for a response.
+    /// Takes what the agent sent while the turn waited for a response.
     fn handle(&mut self, acp: &Arc<Acp>, m: Incoming) -> Result<()> {
         match m {
             Incoming::Notification(n) if n.method == "session/update" => {
@@ -984,13 +919,13 @@ impl TurnCtx<'_, '_> {
                     }
                 };
                 // The commands count even while a load replays the
-                // conversation, which is when devin may send them.
+                // conversation, which is when the agent may send them.
                 if let SessionUpdate::AvailableCommandsUpdate { available_commands } = &n.update {
                     let mut names: Vec<String> =
                         available_commands.iter().map(|c| c.name.clone()).collect();
                     names.sort();
                     names.dedup();
-                    self.sink.commands(AgentBackend::Devin, &names)?;
+                    self.sink.commands(self.dialect.backend(), &names)?;
                 } else if !self.loading {
                     for e in self.updates.update(&n.update) {
                         self.sink.event(e)?;
@@ -998,27 +933,23 @@ impl TurnCtx<'_, '_> {
                     self.bill()?;
                 }
             }
-            Incoming::Notification(n) if n.method == "_cognition.ai/agent_stopped" => {
-                if !self.loading {
-                    let stopped = parse::<AgentStopped>(n.params).unwrap_or_default();
-                    // Only the root's counts the whole turn.
-                    if subagent_of(&stopped.meta).is_none()
-                        && let Some(acu) = stopped.stats.acu_cost
-                    {
-                        self.updates.stopped = Some(acu);
-                    }
+            Incoming::Notification(n) => {
+                if !self.loading
+                    && let Some(cost) = self.dialect.turn_cost(&n)
+                {
+                    self.updates.stopped = Some(cost);
                     self.bill()?;
                 }
             }
             Incoming::Request(r) => self.request(acp, r),
-            Incoming::Notification(_) | Incoming::Response(_) => {}
+            Incoming::Response(_) => {}
         }
         Ok(())
     }
 
-    /// Bills what the turn has cost so far. ACUs are billed as they're
-    /// spent, so a turn that never ends pays for what it used too, and
-    /// `agent_stopped`'s total only adds what the subagents spent.
+    /// Bills what the turn has cost so far. Costs are billed as they're
+    /// reported, so a turn that never ends pays for what it used too, and
+    /// the agent's total for the turn only adds what the subagents spent.
     fn bill(&mut self) -> Result<()> {
         match self.updates.total() {
             Some(total) => self.sink.bill(total),
@@ -1028,7 +959,8 @@ impl TurnCtx<'_, '_> {
 
     /// Answers the request `r` the agent made, on a task of its own.
     fn request(&mut self, acp: &Arc<Acp>, r: Request) {
-        let (acp, state, id, session, tools) = (
+        let (dialect, acp, state, id, session, tools) = (
+            self.dialect,
             acp.clone(),
             self.state.clone(),
             self.id.to_owned(),
@@ -1039,14 +971,14 @@ impl TurnCtx<'_, '_> {
             "session/request_permission" => match parse::<PermissionRequest>(r.params) {
                 Ok(p) => {
                     self.tasks
-                        .spawn(permission(acp, state, id, session, tools, r.id, p));
+                        .spawn(permission(dialect, acp, state, id, session, tools, r.id, p));
                 }
                 Err(e) => acp.respond_error(&r.id, -32602, &format!("{e}")),
             },
             "elicitation/create" => match parse::<Elicitation>(r.params) {
                 Ok(e) => {
                     self.tasks
-                        .spawn(elicitation(acp, state, id, tools, r.id, e));
+                        .spawn(elicitation(dialect, acp, state, id, tools, r.id, e));
                 }
                 Err(e) => acp.respond_error(&r.id, -32602, &format!("{e}")),
             },
@@ -1055,10 +987,11 @@ impl TurnCtx<'_, '_> {
     }
 }
 
-/// Runs `t` as a `devin acp` turn of `session` and returns the status the
-/// session ends up in; `sink` gets what the turn's output means for the
-/// transcript.
-async fn turn(
+/// Runs `t` as a turn of `session` on `exe`, an agent that speaks
+/// `dialect`, and returns the status the session ends up in; `sink` gets
+/// what the turn's output means for the transcript.
+pub async fn turn(
+    dialect: &'static dyn Dialect,
     exe: &Path,
     state: &Arc<State>,
     session: &AgentSession,
@@ -1067,13 +1000,15 @@ async fn turn(
 ) -> Result<AgentStatus> {
     let mut cmd = backend_command(state, session, exe);
     cmd.arg("acp");
-    let mut rpc = Rpc::spawn(cmd).with_context(|| format!("can't run {}", exe.display()))?;
-    let (result, acu) = {
+    let mut rpc =
+        Rpc::spawn(cmd, dialect.name()).with_context(|| format!("can't run {}", exe.display()))?;
+    let (result, cost) = {
         let mut ctx = TurnCtx {
+            dialect,
             state,
             id: &session.id,
             sink: &mut sink,
-            updates: Updates::new(),
+            updates: Updates::new(dialect),
             tasks: JoinSet::new(),
             loading: false,
             session: None,
@@ -1081,10 +1016,10 @@ async fn turn(
         let result = run_turn(&mut rpc, session, &t, &mut ctx).await;
         (result, ctx.updates.total())
     };
-    // The turn is over; stdin closing lets devin go on its own.
+    // The turn is over; stdin closing lets the agent go on its own.
     let (exit, stderr) = rpc.close().await?;
-    // What devin said on its way out explains why it went, e.g. that the
-    // user isn't logged in.
+    // What the agent said on its way out explains why it went, e.g. that
+    // the user isn't logged in.
     let explain = |message: String| {
         if stderr.is_empty() {
             format!("{message} ({exit})")
@@ -1099,18 +1034,18 @@ async fn turn(
         Prompted::Failed(e) => Some(Some(explain(format!("{e:#}")))),
     };
     if let Some(error) = error {
-        sink.event(AgentEventKind::TurnEnded { error, cost: acu })?;
+        sink.event(AgentEventKind::TurnEnded { error, cost })?;
     }
-    sink.finish(|| explain("devin didn't finish the turn".into()))
+    sink.finish(|| explain(format!("{} didn't finish the turn", dialect.name())))
 }
 
 /// How a turn's prompt went.
 enum Prompted {
     /// It didn't run, or it was cancelled; `TurnSink::finish` tells which.
     No,
-    /// Devin answered it with this stop reason.
+    /// The agent answered it with this stop reason.
     Stopped(String),
-    /// Devin went away, or answered with an error.
+    /// The agent went away, or answered with an error.
     Failed(anyhow::Error),
 }
 
@@ -1160,8 +1095,9 @@ async fn run_turn(
         (created.session_id, model)
     };
     ctx.session = Some(backend_session.clone());
-    // Interrupts and shutdown now stop the turn with session/cancel; Devin
-    // ignores one with nothing running, so stopping again is harmless.
+    // Interrupts and shutdown now stop the turn with session/cancel; an
+    // agent ignores one with nothing running, so stopping again is
+    // harmless.
     let stopper = {
         let (acp, backend_session) = (rpc.acp.clone(), backend_session.clone());
         Stopper::new(move || acp.notify("session/cancel", json!({"sessionId": backend_session})))
@@ -1231,8 +1167,8 @@ async fn run_turn(
             |acp, m| ctx.handle(acp, m),
         )
         .await;
-    // With subagents, only agent_stopped has the turn's whole cost, and it
-    // may come after the prompt's answer.
+    // With subagents, only the agent's total has the turn's whole cost,
+    // and it may come after the prompt's answer.
     if result.is_ok() && ctx.updates.subagents && ctx.updates.stopped.is_none() {
         let acp = rpc.acp.clone();
         let drained = tokio::time::timeout(STOPPED_WAIT, async {
@@ -1281,34 +1217,16 @@ fn first_option(options: &[ApprovalOption], kind: ApprovalKind) -> Option<String
         .map(|o| o.id.clone())
 }
 
-/// The `optionId` a plan approved to go on in `mode` picks, and a mode
-/// to switch to after the answer when Devin offers no option for it.
-/// Devin's exit_plan_mode options are plan_accept_edits, plan_bypass and
-/// the rejects — there is no plan_smart — so smart answers
-/// plan_accept_edits, which is never more permissive than smart, and a
-/// session/set_mode to smart follows.
-fn plan_option(
-    mode: &PermissionMode,
-    options: &[ApprovalOption],
-) -> Option<(String, Option<PermissionMode>)> {
-    let want = format!("plan_{}", mode.as_str().replace('-', "_"));
-    if options.iter().any(|o| o.id == want) {
-        return Some((want, None));
-    }
-    if mode.as_str() == "smart" && options.iter().any(|o| o.id == "plan_accept_edits") {
-        return Some((
-            "plan_accept_edits".into(),
-            Some(PermissionMode::from("smart")),
-        ));
-    }
-    None
-}
-
 /// The `optionId` the user's decision picks: their explicit choice, a
 /// plan approval's `plan_<mode>` option, or an allow or a reject as the
 /// decision says. With none of the decision's kind there's nothing to
 /// pick, since another kind would do the opposite.
-fn decide(d: &Decision, tool: &Tool, options: &[ApprovalOption]) -> Option<String> {
+fn decide(
+    dialect: &dyn Dialect,
+    d: &Decision,
+    tool: &Tool,
+    options: &[ApprovalOption],
+) -> Option<String> {
     if let Some(o) = &d.option {
         return Some(o.clone());
     }
@@ -1316,7 +1234,7 @@ fn decide(d: &Decision, tool: &Tool, options: &[ApprovalOption]) -> Option<Strin
     if d.allow {
         if tool.name == "ExitPlanMode"
             && let Some(m) = &d.mode
-            && let Some((option, _)) = plan_option(m, options)
+            && let Some((option, _)) = dialect.plan_option(m, options)
         {
             return Some(option);
         }
@@ -1326,7 +1244,7 @@ fn decide(d: &Decision, tool: &Tool, options: &[ApprovalOption]) -> Option<Strin
     }
 }
 
-/// The prefix of grenadine's MCP tools, as Devin names them.
+/// The prefix of grenadine's MCP tools in the transcript.
 const GRENADINE_TOOLS: &str = "mcp__grenadine__";
 
 /// Whether a permission request goes ahead without asking: one for
@@ -1339,8 +1257,8 @@ fn auto_allowed<'a>(rule: Option<&'a str>, names: impl Iterator<Item = &'a str> 
         .into_iter()
         .chain(names.clone())
         .any(|n| n.starts_with(GRENADINE_TOOLS));
-    // Devin may call a tool by its full name, its bare one, or something
-    // ending in either.
+    // An agent may call a tool by its full name, its bare one, or
+    // something ending in either.
     let tools = ALLOWED_TOOLS
         .iter()
         .map(|t| t.trim_start_matches(GRENADINE_TOOLS))
@@ -1368,7 +1286,9 @@ fn permission_outcome(option: Option<String>) -> Value {
 /// Answers a `session/request_permission` request. It runs on a task the
 /// turn owns, so a request still waiting when the turn ends is dropped,
 /// and with it the card's pending request.
+#[allow(clippy::too_many_arguments)]
 async fn permission(
+    dialect: &'static dyn Dialect,
     acp: Arc<Acp>,
     state: Arc<State>,
     id: String,
@@ -1385,7 +1305,7 @@ async fn permission(
         .get(tool_call)
         .cloned()
         .unwrap_or_default();
-    let rule = extension(&request.tool_call.meta, "permissionRule").and_then(Value::as_str);
+    let rule = dialect.permission_rule(&request.tool_call.meta);
     let names = [
         Some(tool.name.as_str()),
         tool.title.as_deref(),
@@ -1437,15 +1357,15 @@ async fn permission(
         if d.allow
             && tool.name == "ExitPlanMode"
             && let Some(m) = &d.mode
-            && let Some((_, mode)) = plan_option(m, &options)
+            && let Some((_, mode)) = dialect.plan_option(m, &options)
         {
             follow_up = mode;
         }
-        decide(&d, &tool, &options)
+        decide(dialect, &d, &tool, &options)
     });
     acp.respond(&rpc_id, permission_outcome(option));
-    // Devin applies the answered option first, so a follow-up set_mode
-    // sent now lands after it. Its response arrives under an id nothing
+    // The agent applies the answered option first, so a follow-up
+    // set_mode sent now lands after it. Its response arrives under an id nothing
     // waits on, which the turn ignores.
     if let (Some(mode), Some(session)) = (follow_up, session) {
         acp.request(
@@ -1459,6 +1379,7 @@ async fn permission(
 /// `ask_user_question` tool call. Like `permission`, it runs on a task
 /// the turn owns.
 async fn elicitation(
+    dialect: &'static dyn Dialect,
     acp: Arc<Acp>,
     state: Arc<State>,
     id: String,
@@ -1468,8 +1389,8 @@ async fn elicitation(
 ) {
     // The request names the tool call it asks for; without one, it gets
     // a card of its own.
-    let tool_call = extension(&request.meta, "toolCallId")
-        .and_then(Value::as_str)
+    let tool_call = dialect
+        .elicitation_tool_call(&request.meta)
         .map_or_else(|| crate::agent::approval_id("request"), str::to_owned);
     let input = tools
         .lock()
@@ -1578,19 +1499,27 @@ fn last_object(text: &str) -> Option<Value> {
     found
 }
 
-/// Runs `job` on `model` as a `devin acp` session in `cwd`, in ask mode, and returns
-/// its reply parsed as JSON; the schema is only in the prompt. The job's
+/// Runs `job` on `model` as a session of `exe`, an agent that speaks
+/// `dialect`, in `cwd` and in the dialect's mode for jobs, and returns its
+/// reply parsed as JSON; the schema is only in the prompt. The job's
 /// session is deleted, on every way out, so it doesn't stay in the user's
-/// Devin history.
-async fn structured(devin: &Path, model: &str, job: &JobSpec<'_>, cwd: &Path) -> Result<Value> {
-    let mut cmd = tokio::process::Command::new(devin);
+/// history.
+pub async fn structured(
+    dialect: &'static dyn Dialect,
+    exe: &Path,
+    model: &str,
+    job: &JobSpec<'_>,
+    cwd: &Path,
+) -> Result<Value> {
+    let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("acp").current_dir(cwd);
-    let mut rpc = Rpc::spawn(cmd).with_context(|| format!("can't run {}", devin.display()))?;
-    let (result, session, cancelled) = run_job(&mut rpc, model, job, cwd).await;
+    let mut rpc =
+        Rpc::spawn(cmd, dialect.name()).with_context(|| format!("can't run {}", exe.display()))?;
+    let (result, session, cancelled) = run_job(dialect, &mut rpc, model, job, cwd).await;
     if let Some(session) = session {
-        // A prompt may still be running, e.g. after a timeout, and Devin
-        // might not delete a session that's busy. It ignores a cancel with
-        // nothing running.
+        // A prompt may still be running, e.g. after a timeout, and an
+        // agent might not delete a session that's busy. It ignores a
+        // cancel with nothing running.
         if result.is_err() && !cancelled {
             rpc.acp
                 .notify("session/cancel", json!({"sessionId": session}));
@@ -1606,16 +1535,17 @@ async fn structured(devin: &Path, model: &str, job: &JobSpec<'_>, cwd: &Path) ->
 
 /// What a job tracks while its prompt runs.
 struct JobRun<'a, 'c> {
+    dialect: &'static dyn Dialect,
     job: &'a JobSpec<'a>,
     /// Set once the job has sent `session/cancel`.
     cancelled: &'c mut bool,
-    /// The root's `agent_stopped` total, which counts the subagents too.
+    /// The root's total for the turn, which counts the subagents too.
     stopped: Option<f64>,
-    /// Devin's session id.
+    /// The agent's session id.
     session: String,
     /// The root's text, reset when it starts a tool call.
     text: String,
-    /// What the root and each subagent have spent, in ACU, by agent id.
+    /// What the root and each subagent have spent, by agent id.
     /// Each reports its own running total; the root's leaves out the
     /// subagents'.
     spent: HashMap<String, f64>,
@@ -1626,13 +1556,21 @@ struct JobRun<'a, 'c> {
 
 /// The command in an exec's `rawInput`: `None` without an input, and an
 /// empty one, which no check passes, for an input without a command.
-fn exec_command(raw_input: &Value) -> Option<String> {
-    (!raw_input.is_null()).then(|| raw_input["command"].as_str().unwrap_or_default().to_owned())
+fn exec_command(dialect: &dyn Dialect, raw_input: &Value) -> Option<String> {
+    (!raw_input.is_null()).then(|| {
+        dialect.tool_input(EXEC, raw_input, &Value::Null)["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    })
 }
 
+/// The transcript's name for the tool that runs a command.
+const EXEC: &str = "Bash";
+
 impl JobRun<'_, '_> {
-    /// Takes what devin sent while the prompt ran; an error once the job
-    /// has gone over its budget.
+    /// Takes what the agent sent while the prompt ran; an error once the
+    /// job has gone over its budget.
     fn handle(&mut self, acp: &Arc<Acp>, m: Incoming) -> Result<()> {
         match m {
             Incoming::Notification(n) if n.method == "session/update" => {
@@ -1640,23 +1578,20 @@ impl JobRun<'_, '_> {
                     self.update(n.update);
                 }
             }
-            Incoming::Notification(n) if n.method == "_cognition.ai/agent_stopped" => {
-                let stopped = parse::<AgentStopped>(n.params).unwrap_or_default();
-                if subagent_of(&stopped.meta).is_none() {
-                    self.stopped = stopped.stats.acu_cost.or(self.stopped);
-                }
+            Incoming::Notification(n) => {
+                self.stopped = self.dialect.turn_cost(&n).or(self.stopped);
             }
             Incoming::Request(r) => self.request(acp, r),
-            Incoming::Notification(_) | Incoming::Response(_) => {}
+            Incoming::Response(_) => {}
         }
         let spent = self.spent.values().sum::<f64>();
-        if spent.max(self.stopped.unwrap_or_default()) > self.job.budget.acu {
+        let (budget, unit) = self.dialect.job_budget(&self.job.budget);
+        if spent.max(self.stopped.unwrap_or_default()) > budget {
             acp.notify("session/cancel", json!({"sessionId": self.session}));
             *self.cancelled = true;
             bail!(
-                "the {} went over its budget of {} ACU",
+                "the {} went over its budget of {budget} {unit}",
                 self.job.kind.name(),
-                self.job.budget.acu
             );
         }
         Ok(())
@@ -1664,14 +1599,14 @@ impl JobRun<'_, '_> {
 
     fn update(&mut self, u: SessionUpdate) {
         if let SessionUpdate::UsageUpdate(usage) = &u {
-            if let Some(total) = extension(&usage.meta, "totalAcuCost").and_then(Value::as_f64) {
-                let agent = u.subagent().unwrap_or("root").to_owned();
+            if let Some(total) = self.dialect.spent(&usage.meta) {
+                let agent = u.subagent(self.dialect).unwrap_or("root").to_owned();
                 let spent = self.spent.entry(agent).or_default();
                 *spent = spent.max(total);
             }
             return;
         }
-        if u.subagent().is_some() {
+        if u.subagent(self.dialect).is_some() {
             return;
         }
         match u {
@@ -1682,18 +1617,15 @@ impl JobRun<'_, '_> {
             SessionUpdate::ToolCall(call) => {
                 // Whatever came before wasn't the final answer.
                 self.text.clear();
-                if extension(&call.meta, "inferenceToolName").and_then(Value::as_str)
-                    == Some("exec")
-                {
-                    let command = call.raw_input["command"].as_str().unwrap_or_default();
-                    self.execs
-                        .insert(call.tool_call_id, vec![command.to_owned()]);
+                if self.dialect.tool_name(&call) == EXEC {
+                    let command = exec_command(self.dialect, &call.raw_input).unwrap_or_default();
+                    self.execs.insert(call.tool_call_id, vec![command]);
                 }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 if let (Some(commands), Some(command)) = (
                     self.execs.get_mut(&update.tool_call_id),
-                    exec_command(&update.raw_input),
+                    exec_command(self.dialect, &update.raw_input),
                 ) {
                     commands.push(command);
                 }
@@ -1715,12 +1647,11 @@ impl JobRun<'_, '_> {
                             .execs
                             .get(&p.tool_call.tool_call_id)
                             .is_some_and(|seen| {
-                                let editable = extension(&p.tool_call.meta, "editableCommand")
-                                    .map(|c| c.as_str().unwrap_or_default().to_owned());
+                                let editable = self.dialect.editable_command(&p.tool_call.meta);
                                 seen.iter()
                                     .cloned()
                                     .chain(editable)
-                                    .chain(exec_command(&p.tool_call.raw_input))
+                                    .chain(exec_command(self.dialect, &p.tool_call.raw_input))
                                     .all(|c| crate::cleanup::allowed_command(&c))
                             });
                     let kind = if allowed {
@@ -1742,6 +1673,7 @@ impl JobRun<'_, '_> {
 /// The job's outcome, beside the session id it got to and whether it
 /// cancelled its prompt already.
 async fn run_job(
+    dialect: &'static dyn Dialect,
     rpc: &mut Rpc,
     model: &str,
     job: &JobSpec<'_>,
@@ -1764,10 +1696,11 @@ async fn run_job(
         .await?;
         rpc.call(
             "session/set_mode",
-            json!({"sessionId": id, "modeId": "ask"}),
+            json!({"sessionId": id, "modeId": dialect.job_mode()}),
         )
         .await?;
         let mut run = JobRun {
+            dialect,
             job,
             cancelled: &mut cancelled,
             stopped: None,
@@ -1804,12 +1737,12 @@ async fn run_job(
     (result, session, cancelled)
 }
 
-/// The fake `devin acp` in //grenadine/testing, set up in `dir` to play
-/// `scenario` (see fake_devin.py); what the client sends goes to
+/// The fake ACP agent in //grenadine/testing, set up in `dir` to play
+/// `scenario` (see fake_acp.py); what the client sends goes to
 /// `dir/devin_log`. Returns the executable to run as devin.
 #[cfg(test)]
 pub fn fake(dir: &Path, mut scenario: Value) -> PathBuf {
-    let fake = std::path::absolute(std::env::var("FAKE_DEVIN").unwrap()).unwrap();
+    let fake = std::path::absolute(std::env::var("FAKE_ACP").unwrap()).unwrap();
     scenario["log"] = dir.join("devin_log").to_str().unwrap().into();
     let path = dir.join("scenario.json");
     std::fs::write(&path, scenario.to_string()).unwrap();
@@ -1838,9 +1771,30 @@ pub fn fake_log(dir: &Path) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use grenadine_core::api::{AgentBackend, PermissionMode};
+    use grenadine_core::api::PermissionMode;
 
     use super::*;
+    // The tests speak Devin's dialect, which is what the fake agent plays.
+    use crate::devin::DIALECT;
+
+    fn decide(d: &Decision, tool: &Tool, options: &[ApprovalOption]) -> Option<String> {
+        super::decide(&DIALECT, d, tool, options)
+    }
+
+    fn plan_option(
+        mode: &PermissionMode,
+        options: &[ApprovalOption],
+    ) -> Option<(String, Option<PermissionMode>)> {
+        DIALECT.plan_option(mode, options)
+    }
+
+    async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
+        super::list_models(&DIALECT, exe).await
+    }
+
+    async fn list_models_within(exe: &Path, timeout: Duration) -> Result<Vec<AgentModelInfo>> {
+        super::list_models_within(&DIALECT, exe, timeout).await
+    }
 
     /// An update as `devin acp` writes it inside a session/update's
     /// `update` field.
@@ -1850,7 +1804,7 @@ mod tests {
 
     /// The events a stream of updates yields, in order.
     fn events(updates: &[&str]) -> Vec<AgentEventKind> {
-        let mut u = Updates::new();
+        let mut u = Updates::new(&DIALECT);
         let mut events = Vec::new();
         for body in updates {
             events.extend(u.update(&update(body)));
@@ -2142,7 +2096,7 @@ mod tests {
             r#"{{"sessionUpdate":"tool_call","toolCallId":"exit_plan_mode:0#f","rawInput":{{"plan":"summary"}},"_meta":{{"cognition.ai/inferenceToolName":"exit_plan_mode","cognition.ai/planFilePath":"{}"}}}}"#,
             plan.display()
         ));
-        let mut updates = Updates::new();
+        let mut updates = Updates::new(&DIALECT);
         let events = updates.update(&u);
         assert_eq!(
             events.last().unwrap(),
@@ -2178,11 +2132,11 @@ mod tests {
             r#"{"sessionUpdate":"usage_update","used":100,"size":200,"_meta":{"cognition.ai/totalAcuCost":0.5,"cognition.ai/subagent_context":{"parentAgentId":"sub-1"}}}"#,
         ]);
         assert_eq!(events, []);
-        let mut u = Updates::new();
+        let mut u = Updates::new(&DIALECT);
         u.update(&update(
             r#"{"sessionUpdate":"usage_update","used":100,"size":200,"_meta":{"cognition.ai/totalAcuCost":0.5,"cognition.ai/subagent_context":{"parentAgentId":"root"}}}"#,
         ));
-        assert_eq!(u.acu, Some(0.5));
+        assert_eq!(u.spent, Some(0.5));
     }
 
     /// The decision picks the option the page chose, a plan's mode
@@ -2399,31 +2353,17 @@ mod tests {
         let cwd = cwd["params"]["cwd"].as_str().unwrap().to_owned();
         assert!(!Path::new(&cwd).exists(), "{cwd} is left");
     }
-
-    /// Devin's modes and cost unit.
-    #[test]
-    fn devin_modes() {
-        let devin = AgentBackend::Devin;
-        assert_eq!(
-            devin.modes(),
-            [
-                ("accept-edits", "Code"),
-                ("smart", "Smart"),
-                ("ask", "Ask"),
-                ("plan", "Plan first"),
-                ("bypass", "Bypass permissions"),
-            ]
-        );
-        assert_eq!(devin.default_mode(), "accept-edits");
-        assert_eq!(devin.after_plan(), ["accept-edits", "smart", "bypass"]);
-        assert_eq!(devin.plan_default_mode(), "smart");
-        assert_eq!(devin.cost_unit(), grenadine_core::api::CostUnit::Acu);
-    }
 }
 
 #[cfg(test)]
 mod job_tests {
     use super::*;
+    use crate::agent::JobKind;
+    use crate::devin::DIALECT;
+
+    async fn structured(exe: &Path, model: &str, job: &JobSpec<'_>, cwd: &Path) -> Result<Value> {
+        super::structured(&DIALECT, exe, model, job, cwd).await
+    }
 
     /// A session/update step with a chunk of the answer.
     fn chunk(text: &str) -> Value {
@@ -2729,7 +2669,7 @@ mod job_tests {
     /// remembered for results.
     #[test]
     fn a_subagents_call_names_its_parent() {
-        let mut u = Updates::new();
+        let mut u = Updates::new(&DIALECT);
         let events = u.update(&serde_json::from_str(
             r#"{"sessionUpdate":"tool_call","toolCallId":"exec:0#a6e9","rawInput":{"command":"ls"},"_meta":{"cognition.ai/inferenceToolName":"exec","cognition.ai/subagent_context":{"parentAgentId":"a6e974a3"}}}"#,
         ).unwrap());
@@ -2751,7 +2691,7 @@ mod job_tests {
     /// cut the answer in two.
     #[test]
     fn a_subagents_call_keeps_the_roots_text_whole() {
-        let mut u = Updates::new();
+        let mut u = Updates::new(&DIALECT);
         let mut events = Vec::new();
         for body in [
             r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half"}}"#,
