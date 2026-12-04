@@ -1554,11 +1554,12 @@ struct JobRun<'a, 'c> {
     execs: HashMap<String, Vec<String>>,
 }
 
-/// The command in an exec's `rawInput`: `None` without an input, and an
-/// empty one, which no check passes, for an input without a command.
-fn exec_command(dialect: &dyn Dialect, raw_input: &Value) -> Option<String> {
+/// The command in an exec's `rawInput` and `_meta`: `None` without an
+/// input, and an empty one, which no check passes, for an input without a
+/// command.
+fn exec_command(dialect: &dyn Dialect, raw_input: &Value, meta: &Value) -> Option<String> {
     (!raw_input.is_null()).then(|| {
-        dialect.tool_input(EXEC, raw_input, &Value::Null)["command"]
+        dialect.tool_input(EXEC, raw_input, meta)["command"]
             .as_str()
             .unwrap_or_default()
             .to_owned()
@@ -1618,14 +1619,15 @@ impl JobRun<'_, '_> {
                 // Whatever came before wasn't the final answer.
                 self.text.clear();
                 if self.dialect.tool_name(&call) == EXEC {
-                    let command = exec_command(self.dialect, &call.raw_input).unwrap_or_default();
+                    let command =
+                        exec_command(self.dialect, &call.raw_input, &call.meta).unwrap_or_default();
                     self.execs.insert(call.tool_call_id, vec![command]);
                 }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 if let (Some(commands), Some(command)) = (
                     self.execs.get_mut(&update.tool_call_id),
-                    exec_command(self.dialect, &update.raw_input),
+                    exec_command(self.dialect, &update.raw_input, &update.meta),
                 ) {
                     commands.push(command);
                 }
@@ -1651,7 +1653,11 @@ impl JobRun<'_, '_> {
                                 seen.iter()
                                     .cloned()
                                     .chain(editable)
-                                    .chain(exec_command(self.dialect, &p.tool_call.raw_input))
+                                    .chain(exec_command(
+                                        self.dialect,
+                                        &p.tool_call.raw_input,
+                                        &p.tool_call.meta,
+                                    ))
                                     .all(|c| crate::cleanup::allowed_command(&c))
                             });
                     let kind = if allowed {
@@ -1739,11 +1745,12 @@ async fn run_job(
 
 /// The fake ACP agent in //grenadine/testing, set up in `dir` to play
 /// `scenario` (see fake_acp.py); what the client sends goes to
-/// `dir/devin_log`. Returns the executable to run as devin.
+/// `dir/acp_log`. Returns the executable to run as the agent, `dir/devin`,
+/// which the tests that start a Devin session expect.
 #[cfg(test)]
 pub fn fake(dir: &Path, mut scenario: Value) -> PathBuf {
     let fake = std::path::absolute(std::env::var("FAKE_ACP").unwrap()).unwrap();
-    scenario["log"] = dir.join("devin_log").to_str().unwrap().into();
+    scenario["log"] = dir.join("acp_log").to_str().unwrap().into();
     let path = dir.join("scenario.json");
     std::fs::write(&path, scenario.to_string()).unwrap();
     let exe = dir.join("devin");
@@ -1762,7 +1769,7 @@ pub fn fake(dir: &Path, mut scenario: Value) -> PathBuf {
 /// line it's still writing.
 #[cfg(test)]
 pub fn fake_log(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("devin_log"))
+    std::fs::read_to_string(dir.join("acp_log"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -2348,7 +2355,7 @@ mod tests {
             .map(|m| m["method"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(methods, ["initialize", "session/new"]);
-        let cwd = std::fs::read_to_string(dir.path().join("devin_log")).unwrap();
+        let cwd = std::fs::read_to_string(dir.path().join("acp_log")).unwrap();
         let cwd = serde_json::from_str::<Value>(cwd.lines().nth(1).unwrap()).unwrap();
         let cwd = cwd["params"]["cwd"].as_str().unwrap().to_owned();
         assert!(!Path::new(&cwd).exists(), "{cwd} is left");
