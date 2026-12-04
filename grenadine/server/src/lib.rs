@@ -12,6 +12,8 @@ mod claude;
 mod claude_update;
 mod cleanup;
 mod db;
+// The file only moves here, so that the changes to it show up as such.
+#[path = "acp.rs"]
 mod devin;
 mod dictation;
 mod git;
