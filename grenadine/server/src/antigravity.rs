@@ -169,7 +169,12 @@ impl Dialect for AntigravityDialect {
     }
 
     fn tool_name(&self, call: &ToolCall) -> String {
-        let name = call.name.as_deref().unwrap_or_default();
+        // A call without a name is shown by its title.
+        let name = call
+            .name
+            .as_deref()
+            .or(call.title.as_deref())
+            .unwrap_or_default();
         match name {
             "run_command" => "Bash".to_owned(),
             "read_file" => "Read".to_owned(),
@@ -253,7 +258,8 @@ impl Dialect for AntigravityDialect {
     /// The schema's questions are keyed q1, q2, ...; each one's text is
     /// its title, which the answers are keyed by, and its options are
     /// numbered constants titled with their text. An answer that is none
-    /// of the options goes in the question's `_other` property.
+    /// of the options goes in the question's `_other` property, where it
+    /// has one.
     fn elicitation_content(
         &self,
         schema: &Value,
@@ -287,12 +293,20 @@ impl Dialect for AntigravityDialect {
                 .map(String::as_str)
                 .collect();
             if multi {
-                content.insert(key.clone(), json!(picked));
+                // Too few picks, e.g. none besides an answer of the user's
+                // own, would fail the form's `minItems`.
+                let min_items = property["minItems"].as_u64().unwrap_or_default();
+                if picked.len() as u64 >= min_items {
+                    content.insert(key.clone(), json!(picked));
+                }
             } else if let Some(first) = picked.into_iter().next() {
                 content.insert(key.clone(), first);
             }
-            if !other.is_empty() {
-                content.insert(format!("{key}_other"), json!(other.join(", ")));
+            // A question without an `_other` property takes no answer of
+            // the user's own.
+            let other_key = format!("{key}_other");
+            if !other.is_empty() && schema["properties"].get(&other_key).is_some() {
+                content.insert(other_key, json!(other.join(", ")));
             }
         }
         content
@@ -483,6 +497,10 @@ mod tests {
             ("invoke_subagent".to_owned(), json!({"Name": "x"}))
         );
         assert_eq!(tool("manage_task", Value::Null).1, Value::Null);
+        // A call without a name goes by its title.
+        let mut nameless = call("x", Value::Null);
+        nameless.name = None;
+        assert_eq!(DIALECT.tool_name(&nameless), "a title");
     }
 
     /// An artifact that asks for feedback is a plan; the walkthrough
@@ -572,6 +590,13 @@ mod tests {
                     "title": "Sugar?",
                     "oneOf": [{"const": "1", "title": "Yes"}],
                 },
+                "q5": {
+                    "type": "array",
+                    "title": "Which jams?",
+                    "minItems": 1,
+                    "items": {"anyOf": [{"const": "1", "title": "Plum"}]},
+                },
+                "q5_other": {"type": "string", "title": "Other"},
             },
         });
         let answers = |pairs: &[(&str, &[&str])]| {
@@ -588,6 +613,10 @@ mod tests {
                     ("Which cakes?", &["Carrot", "Lemon", "Plum"]),
                     // An answer of the user's own.
                     ("Milk?", &["Oat"]),
+                    // One where the form has no place for it.
+                    ("Sugar?", &["Honey"]),
+                    // Only one of the user's own, where one pick is due.
+                    ("Which jams?", &["Fig"]),
                 ]),
             )),
             json!({
@@ -595,6 +624,7 @@ mod tests {
                 "q2": ["2", "1"],
                 "q2_other": "Plum",
                 "q3_other": "Oat",
+                "q5_other": "Fig",
             })
         );
     }

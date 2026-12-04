@@ -773,7 +773,8 @@ struct Updates {
     /// prompt's answer.
     prompted: Option<f64>,
     /// The latest plan of an agent that ends its prompt to have it
-    /// approved, until the turn has asked the user about it.
+    /// approved, until the turn has asked the user about it or the agent
+    /// has called another tool.
     plan: Option<Plan>,
 }
 
@@ -868,8 +869,10 @@ impl Updates {
                 let input = self.dialect.tool_input(&name, &call.raw_input, &call.meta);
                 // A subagent's calls never get updates.
                 if parent.is_none() {
-                    if name == PLAN && self.dialect.plans_end_prompts() {
-                        self.plan = Some(Plan {
+                    // A plan the agent goes on past isn't waiting for
+                    // approval anymore.
+                    if self.dialect.plans_end_prompts() {
+                        self.plan = (name == PLAN).then(|| Plan {
                             tool_call: call.tool_call_id.clone(),
                             input: input.clone(),
                         });
@@ -2825,6 +2828,20 @@ mod job_tests {
         assert!(u.update(&serde_json::from_str(
             r#"{"sessionUpdate":"tool_call_update","toolCallId":"exec:0#a6e9","status":"completed","content":[{"type":"content","content":{"type":"text","text":"x"}}],"_meta":{"cognition.ai/subagent_context":{"parentAgentId":"a6e974a3"}}}"#,
         ).unwrap()).is_empty());
+    }
+
+    /// A plan the agent goes on past in the same prompt isn't left to be
+    /// approved.
+    #[test]
+    fn a_plan_followed_by_another_call_is_dropped() {
+        let mut u = Updates::new(&crate::antigravity::DIALECT);
+        let plan = r#"{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"write_file","title":"Plan","rawInput":{"ArtifactMetadata":{"RequestFeedback":true},"Content":"Do it.","Path":"/b/implementation_plan.md"}}"#;
+        u.update(&serde_json::from_str(plan).unwrap());
+        assert_eq!(u.plan.as_ref().unwrap().tool_call, "call_1");
+        u.update(&serde_json::from_str(
+            r#"{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"run_command","title":"ls","rawInput":{"CommandLine":"ls"}}"#,
+        ).unwrap());
+        assert!(u.plan.is_none());
     }
 
     /// A subagent's tool call while the root writes its answer doesn't
