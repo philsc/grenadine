@@ -381,6 +381,9 @@ async fn turn(
                 Parsed::Replayed { uuid } => {
                     if let Some(i) = sent.iter().position(|u| *u == uuid) {
                         sent.remove(i);
+                        // A hint Claude gets after its answer starts a
+                        // turn of its own, which has to end in turn.
+                        sink.resumed();
                         sink.event(AgentEventKind::HintDelivered { id: uuid })?;
                     }
                 }
@@ -400,17 +403,25 @@ async fn turn(
                             .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
                             .filter(|_| sent.is_empty());
                     }
-                    let answered = events
-                        .iter()
-                        .any(|e| matches!(e, AgentEventKind::TurnEnded { .. }));
+                    let answered = events.iter().find_map(|e| match e {
+                        AgentEventKind::TurnEnded { error, .. } => Some(error.is_none()),
+                        _ => None,
+                    });
                     for kind in events {
                         sink.event(kind)?;
                     }
                     // Once the agent has answered and has every hint, the
                     // turn takes no more: closing stdin lets Claude Code exit,
                     // or go on with only its background tasks. Hints sent
-                    // meanwhile wait for the next turn.
-                    if answered && sent.is_empty() && taking_hints {
+                    // meanwhile wait for the next turn. After a failed
+                    // answer Claude may not go on to the hints it hasn't
+                    // got, so stdin closes then too: Claude Code takes
+                    // them or exits, and those it doesn't take are dropped.
+                    let done = match answered {
+                        Some(ok) => sent.is_empty() || !ok,
+                        None => false,
+                    };
+                    if done && taking_hints {
                         taking_hints = false;
                         crate::agent::close_hints(state, id, &mut hints);
                         stdin = None;

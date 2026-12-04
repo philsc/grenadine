@@ -13,7 +13,7 @@ use grenadine_core::api::{
     AgentSession, AgentStatus, AnswerHandoff, Approval, ApprovalKind, ApprovalOption, CiStatus,
     CleanupState, CostUnit, GENERAL, Landed, NewAgent, NewCleanupSession, PatchHunk,
     PermissionMode, PrKey, RepoSettings, SessionKind, TaskStatus, WorktreeFile, WrapUp,
-    WrapUpTarget, WriteHandoff, with_skill,
+    WrapUpTarget, WriteHandoff, leading_command, with_skill,
 };
 use grenadine_core::edit::{self, Fragment};
 use leptos::prelude::*;
@@ -5366,7 +5366,8 @@ fn Composer(
     };
 
     // Whether a prompt sent now goes into the running turn as a hint;
-    // the server queues it if the turn has ended by then.
+    // the server queues it if the turn has ended by then. One starting
+    // with a command is queued, to run as a command.
     let steers = move || {
         session.with(|s| {
             s.backend.takes_hints()
@@ -5374,7 +5375,7 @@ fn Composer(
                     s.status,
                     AgentStatus::Running | AgentStatus::AwaitingApproval
                 )
-        })
+        }) && prompt.with(|p| leading_command(p).is_none())
     };
 
     // `queue` sends the prompt as a turn of its own, even while a turn
