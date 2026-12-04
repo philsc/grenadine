@@ -4330,10 +4330,12 @@ class VersionsTest(ServerTestCase):
 
     def test_diff_against_the_base(self) -> None:
         self.open(scenarios.GROW)
-        expect(self.page.locator(".diff-summary")).to_have_text("1 files changed")
         file = self.file(scenarios.STEPS_PY)
         expect(file.locator(".status")).to_have_text("added")
         added = scenarios.steps(6, doubled=6).count("\n")
+        expect(self.page.locator(".diff-summary")).to_have_text(
+            f"1 files changed +{added}"
+        )
         expect(file.locator(".stats")).to_have_text(f"+{added} −0")
 
     def test_diff_between_versions(self) -> None:
@@ -4574,8 +4576,10 @@ class VersionsTest(ServerTestCase):
     def test_rebase_with_an_edit_shows_the_edit(self) -> None:
         self.open(scenarios.REBASE_AND_EDIT)
         self.choose(1, 2)
-        expect(self.page.locator(".diff-summary")).to_contain_text(
-            "1 files changed · 2 files changed only by the rebase are hidden"
+        summary = self.page.locator(".diff-summary")
+        expect(summary.locator(".diff-count")).to_contain_text("1 files changed")
+        expect(summary).to_contain_text(
+            "· 2 files changed only by the rebase are hidden"
         )
         file = self.file("rebase_and_edit/shared.py")
         # The PR's own edit is a plain change; the upstream one is marked.
@@ -4680,17 +4684,19 @@ class VersionsTest(ServerTestCase):
         # Against its own merge-base, the rebased version shows only the
         # PR's changes.
         self.open(scenarios.REBASE)
-        expect(self.page.locator(".diff-summary")).to_have_text("1 files changed")
+        expect(self.page.locator(".diff-summary")).to_have_text("1 files changed +3 −3")
         file = self.file("rebase/shared.py")
         expect(file.locator(".stats")).to_have_text("+3 −3")
         expect(file.locator("tr.line.upstream")).to_have_count(0)
 
     def test_file_kinds(self) -> None:
         self.open(scenarios.FILE_KINDS)
-        expect(self.page.locator(".diff-summary")).to_have_text("4 files changed")
+        # The binary file's lines aren't counted.
+        expect(self.page.locator(".diff-summary")).to_have_text("5 files changed +2 −2")
         for path, status in [
             ("kinds/added.txt", "added"),
             ("kinds/deleted.txt", "deleted"),
+            ("kinds/image.bin", "added"),
             ("kinds/modified.txt", "modified"),
             ("kinds/old_name.txt → kinds/new_name.txt", "renamed"),
         ]:
@@ -4701,10 +4707,70 @@ class VersionsTest(ServerTestCase):
             self.file("kinds/old_name.txt → kinds/new_name.txt").locator(".stats")
         ).to_have_text("+0 −0")
 
+    def test_file_index_stats(self) -> None:
+        self.open(scenarios.FILE_KINDS)
+        summary = self.page.locator(".diff-summary")
+        # 2 of 4 lines added: the blocks split evenly, rounding up.
+        expect(summary.locator(".block.added")).to_have_count(3)
+        expect(summary.locator(".block.removed")).to_have_count(2)
+
+        rows = self.page.locator(".file-index li")
+        expect(rows.locator("a")).to_have_text(
+            [
+                "kinds/added.txt",
+                "kinds/deleted.txt",
+                "kinds/image.bin",
+                "kinds/modified.txt",
+                "kinds/new_name.txt",
+            ]
+        )
+        # Counts of 0 are left out, and a binary file has none.
+        expect(rows.locator(".counts")).to_have_text(
+            ["+1", "−1", "binary", "+1 −1", ""]
+        )
+        expect(rows.nth(2).locator(".bar > span")).to_have_count(0)
+        expect(rows.nth(4).locator(".bar-added, .bar-removed")).to_have_count(0)
+
+        # One scale for all files: the biggest addition fills the bar left
+        # of the axis and the biggest deletion the right, with the axis at
+        # the same place in every row.
+        def offsets(row) -> dict[str, float]:
+            return row.locator(".bar").evaluate(
+                """bar => {
+                    const left = bar.getBoundingClientRect().left;
+                    const width = bar.getBoundingClientRect().width;
+                    const at = sel => {
+                        const el = bar.querySelector(sel);
+                        if (!el) return null;
+                        const r = el.getBoundingClientRect();
+                        return [(r.left - left) / width, (r.right - left) / width];
+                    };
+                    return {
+                        axis: at(".axis")[0],
+                        added: at(".bar-added"),
+                        removed: at(".bar-removed"),
+                    };
+                }"""
+            )
+
+        added = offsets(rows.nth(0))
+        deleted = offsets(rows.nth(1))
+        modified = offsets(rows.nth(3))
+        renamed = offsets(rows.nth(4))
+        for o in [added, deleted, modified, renamed]:
+            self.assertAlmostEqual(o["axis"], 0.5, places=2)
+        self.assertAlmostEqual(added["added"][0], 0.0, places=2)
+        self.assertAlmostEqual(added["added"][1], 0.5, places=2)
+        self.assertIsNone(added["removed"])
+        self.assertAlmostEqual(deleted["removed"][0], 0.5, places=2)
+        self.assertAlmostEqual(deleted["removed"][1], 1.0, places=2)
+        self.assertEqual(modified["added"], added["added"])
+        self.assertEqual(modified["removed"], deleted["removed"])
+
     def test_big_diff_renders_every_file_highlighted(self) -> None:
         self.open(scenarios.BIG_DIFF)
         expect(self.page.locator(".diff-summary")).to_have_text(
-            f"{len(scenarios.BIG_FILES)} files changed"
+            f"{len(scenarios.BIG_FILES)} files changed +{300 * len(scenarios.BIG_FILES)}"
         )
         # The later files render after the first ones, plain at first and
         # highlighted once the background highlighter gets to them.
@@ -4748,8 +4814,8 @@ class VersionsTest(ServerTestCase):
 
     def test_scrolling_to_the_bottom_keeps_a_steady_scrollbar(self) -> None:
         self.open(scenarios.SCROLLBAR)
-        expect(self.page.locator(".diff-summary")).to_have_text(
-            f"{len(scenarios.SCROLLBAR_FILES)} files changed"
+        expect(self.page.locator(".diff-summary")).to_contain_text(
+            f"{len(scenarios.SCROLLBAR_FILES)} files changed +"
         )
         expect(self.page.locator(".diff-placeholder")).to_have_count(0)
         main = self.page.locator(".pr-page .main")
@@ -7808,6 +7874,8 @@ class AgentTest(ServerTestCase):
         files = pane.locator("section.file")
         expect(files.locator(".path")).to_have_text(["notes.txt"])
         expect(files.locator(".status")).to_have_text(["added"])
+        expect(pane.locator(".diff-count")).to_have_text("1 files changed +1")
+        expect(pane.locator(".diff-count .block.added")).to_have_count(5)
         expect(pane.locator("table.diff.unified tr.add .code")).to_have_text(
             ["write a note"]
         )
@@ -7836,6 +7904,7 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-end")).to_have_count(2)
         expect(files.locator(".path")).to_have_text(["README", "notes.txt"])
         expect(files.locator(".status")).to_have_text(["modified", "added"])
+        expect(pane.locator(".diff-count")).to_have_text("2 files changed +2")
         expect(count).to_have_text("2")
         expect(count).to_have_attribute("title", "2 files with unstaged changes")
         # The pane kept its element, and notes.txt its fold even though

@@ -663,6 +663,7 @@ def versions_cases(gh: FakeGitHub) -> Versions:
             FILE_KINDS,
             {
                 "kinds/added.txt": "brand new\n",
+                "kinds/image.bin": b"\x89PNG\x00\x01\x02\xff",
                 "kinds/deleted.txt": None,
                 "kinds/modified.txt": "one\n2\nthree\n",
                 "kinds/old_name.txt": None,

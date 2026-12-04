@@ -228,6 +228,8 @@ struct Stats {
     /// block's taller side.
     split_rows: usize,
     all_rebase: bool,
+    /// Either side is binary, so no lines are counted.
+    binary: bool,
 }
 
 struct FileData {
@@ -427,10 +429,20 @@ pub fn DiffView(
             // mode — join the files the rebase alone changed.
             view! {
                 <div class="diff-summary muted">
-                    {{
-                        let files = files.clone();
-                        move || format!("{} files changed", files.len() - hidden_by_rebase(&files, rebase_older.get()))
-                    }}
+                    <span class="diff-count">
+                        {{
+                            let files = files.clone();
+                            move || format!("{} files changed", files.len() - hidden_by_rebase(&files, rebase_older.get()))
+                        }}
+                        " "
+                        {{
+                            let files = files.clone();
+                            move || {
+                                let (added, removed) = totals(files.iter().map(|f| &**f), rebase_older.get());
+                                line_totals(added, removed)
+                            }
+                        }}
+                    </span>
                     {{
                         let files = files.clone();
                         move || {
@@ -461,14 +473,28 @@ pub fn DiffView(
                 <ul class="file-index">
                     {{
                         let files = files.clone();
-                        move || files
-                            .iter()
-                            .filter(|f| !f.stats(rebase_older.get()).all_rebase)
-                            .map(|f| {
-                                let path = f.change.path().to_owned();
-                                view! { <li><a href="#" on:click=move |ev| { ev.prevent_default(); scroll_to(&path) }>{f.change.path().to_owned()}</a></li> }
-                            })
-                            .collect_view()
+                        move || {
+                            let mode = rebase_older.get();
+                            let shown: Vec<&FileData> = files
+                                .iter()
+                                .map(|f| &**f)
+                                .filter(|f| !f.stats(mode).all_rebase)
+                                .collect();
+                            let max_added = shown.iter().map(|f| f.stats(mode).added).max().unwrap_or(0);
+                            let max_removed = shown.iter().map(|f| f.stats(mode).removed).max().unwrap_or(0);
+                            shown
+                                .into_iter()
+                                .map(|f| {
+                                    let path = f.change.path().to_owned();
+                                    view! {
+                                        <li>
+                                            <a href="#" on:click=move |ev| { ev.prevent_default(); scroll_to(&path) }>{f.change.path().to_owned()}</a>
+                                            {file_index_stats(f.stats(mode), max_added, max_removed)}
+                                        </li>
+                                    }
+                                })
+                                .collect_view()
+                        }
                     }}
                 </ul>
                 {files.iter().map(|f| {
@@ -515,6 +541,112 @@ pub fn DiffView(
 fn changed_lines(file: &FileData, rebase_older: bool) -> usize {
     let s = file.stats(rebase_older);
     s.added + s.removed
+}
+
+/// The number of blocks in the bar after a diff's totals.
+const SUMMARY_BLOCKS: usize = 5;
+
+/// How many of the totals' `SUMMARY_BLOCKS` blocks are added and how
+/// many removed, split by the ratio of the lines; none when no line
+/// changed. When lines were both added and removed, each kind gets at
+/// least one block.
+fn summary_blocks(added: usize, removed: usize) -> (usize, usize) {
+    let total = added + removed;
+    if total == 0 {
+        return (0, 0);
+    }
+    // Rounds to the nearest block.
+    let mut green = (2 * added * SUMMARY_BLOCKS + total) / (2 * total);
+    if added > 0 && removed > 0 {
+        green = green.clamp(1, SUMMARY_BLOCKS - 1);
+    }
+    (green, SUMMARY_BLOCKS - green)
+}
+
+/// A file's bar in the file list, in percent of the bar's width: where
+/// the axis is, and the lengths of the added part, which grows left from
+/// the axis, and of the removed part, which grows right. Every file of a
+/// diff shares one scale, with the axis where the most lines any file
+/// added just fill the left side and the most it removed the right.
+fn bar_parts(
+    max_added: usize,
+    max_removed: usize,
+    added: usize,
+    removed: usize,
+) -> (f64, f64, f64) {
+    let total = (max_added + max_removed).max(1) as f64;
+    let percent = |n: usize| n as f64 * 100.0 / total;
+    (percent(max_added), percent(added), percent(removed))
+}
+
+/// "+N −M", leaving out a count of 0.
+fn line_counts(added: usize, removed: usize) -> impl IntoView {
+    view! {
+        <span class="counts">
+            {(added > 0).then(|| view! { <span class="plus">{format!("+{added}")}</span> })}
+            {(added > 0 && removed > 0).then_some(" ")}
+            {(removed > 0).then(|| view! { <span class="minus">{format!("−{removed}")}</span> })}
+        </span>
+    }
+}
+
+/// A diff's added and removed lines, then a bar of `SUMMARY_BLOCKS`
+/// blocks split by their ratio.
+fn line_totals(added: usize, removed: usize) -> impl IntoView {
+    let (green, red) = summary_blocks(added, removed);
+    view! {
+        <span class="totals">
+            {line_counts(added, removed)}
+            <span class="blocks">
+                {(0..SUMMARY_BLOCKS).map(|i| {
+                    let class = if i < green {
+                        "block added"
+                    } else if i < green + red {
+                        "block removed"
+                    } else {
+                        "block"
+                    };
+                    view! { <span class=class></span> }
+                }).collect_view()}
+            </span>
+        </span>
+    }
+}
+
+/// A file's counts and bar in the file list; see `bar_parts`. A binary
+/// file has no counts, and an empty bar to keep the rows aligned.
+fn file_index_stats(stats: &Stats, max_added: usize, max_removed: usize) -> impl IntoView + use<> {
+    if stats.binary {
+        return view! {
+            <span class="counts muted">"binary"</span>
+            <span class="bar"></span>
+        }
+        .into_any();
+    }
+    let (added, removed) = (stats.added, stats.removed);
+    let (axis, green, red) = bar_parts(max_added, max_removed, added, removed);
+    view! {
+        {line_counts(added, removed)}
+        <span class="bar">
+            <span class="axis" style=format!("left: {axis}%")></span>
+            {(added > 0).then(|| view! {
+                <span class="bar-added" style=format!("right: {}%; width: {green}%", 100.0 - axis)></span>
+            })}
+            {(removed > 0).then(|| view! {
+                <span class="bar-removed" style=format!("left: {axis}%; width: {red}%")></span>
+            })}
+        </span>
+    }
+    .into_any()
+}
+
+/// The added and removed lines of the files `rebase_older` mode shows.
+fn totals<'a>(files: impl IntoIterator<Item = &'a FileData>, rebase_older: bool) -> (usize, usize) {
+    files
+        .into_iter()
+        .map(|f| f.stats(rebase_older))
+        .filter(|s| !s.all_rebase)
+        .fold((0, 0), |(a, r), s| (a + s.added, r + s.removed))
 }
 
 /// The change an agent's worktree shows, as the `FileData` the diff view
@@ -1154,6 +1286,7 @@ fn stats(file: &FileData, rebase_older: bool) -> Stats {
             blocks: 0,
             split_rows: 0,
             all_rebase: false,
+            binary: true,
         };
     }
     let o = rebase::lines(old_text(file, rebase_older));
@@ -1174,6 +1307,7 @@ fn stats(file: &FileData, rebase_older: bool) -> Stats {
         blocks: blocks.len(),
         split_rows: blocks.iter().map(|b| b.old.len().max(b.new.len())).sum(),
         all_rebase,
+        binary: false,
     }
 }
 
@@ -1643,6 +1777,20 @@ pub fn WorktreeDiff(files: Signal<Vec<WorktreeFile>>, session: String) -> impl I
         });
     });
     view! {
+        {move || {
+            keyed.with(|files| {
+                (!files.is_empty()).then(|| {
+                    let (added, removed) = totals(files.iter().map(|(_, f)| &**f), false);
+                    view! {
+                        <p class="diff-count muted">
+                            {format!("{} files changed", files.len())}
+                            " "
+                            {line_totals(added, removed)}
+                        </p>
+                    }
+                })
+            })
+        }}
         <For each=move || keyed.get() key=|entry| entry.0 let:entry>
             {
                 let file = entry.1;
@@ -2501,6 +2649,32 @@ mod tests {
     use crate::pr::Thread;
 
     use super::*;
+
+    #[test]
+    fn summary_blocks_split_by_the_ratio() {
+        assert_eq!(summary_blocks(0, 0), (0, 0));
+        assert_eq!(summary_blocks(10, 0), (5, 0));
+        assert_eq!(summary_blocks(0, 3), (0, 5));
+        assert_eq!(summary_blocks(30, 20), (3, 2));
+        // 2.5 green blocks round up.
+        assert_eq!(summary_blocks(1, 1), (3, 2));
+        // Each kind that changed keeps a block.
+        assert_eq!(summary_blocks(1000, 1), (4, 1));
+        assert_eq!(summary_blocks(1, 1000), (1, 4));
+    }
+
+    #[test]
+    fn bars_share_one_scale_and_axis() {
+        // The most added lines fill the left of the axis, the most
+        // removed the right.
+        assert_eq!(bar_parts(300, 100, 300, 0), (75.0, 75.0, 0.0));
+        assert_eq!(bar_parts(300, 100, 0, 100), (75.0, 0.0, 25.0));
+        assert_eq!(bar_parts(300, 100, 30, 10), (75.0, 7.5, 2.5));
+        // A diff that only adds puts the axis at the right edge.
+        assert_eq!(bar_parts(8, 0, 2, 0), (100.0, 25.0, 0.0));
+        // Nothing changed anywhere: no division by zero.
+        assert_eq!(bar_parts(0, 0, 0, 0), (0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn the_shape_cache_reports_its_entries() {
