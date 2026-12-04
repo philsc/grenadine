@@ -82,8 +82,10 @@ pub fn cost(amount: f64, unit: CostUnit) -> String {
     match unit {
         CostUnit::Usd => format!("${amount:.2}"),
         CostUnit::Acu => format!("{amount:.3} ACU"),
-        CostUnit::Tokens if amount < 1e3 => format!("{amount:.0} tokens"),
-        CostUnit::Tokens if amount < 1e6 => format!("{:.1}k tokens", amount / 1e3),
+        // The cut-offs are of the rounded amounts, so 999.6 shows as 1.0k
+        // rather than 1000.
+        CostUnit::Tokens if amount < 999.5 => format!("{amount:.0} tokens"),
+        CostUnit::Tokens if amount < 999_950.0 => format!("{:.1}k tokens", amount / 1e3),
         CostUnit::Tokens => format!("{:.1}M tokens", amount / 1e6),
     }
 }
@@ -5819,6 +5821,8 @@ mod tests {
         assert_eq!(cost(950.0, CostUnit::Tokens), "950 tokens");
         assert_eq!(cost(42_283.0, CostUnit::Tokens), "42.3k tokens");
         assert_eq!(cost(1_250_000.0, CostUnit::Tokens), "1.2M tokens");
+        assert_eq!(cost(999.6, CostUnit::Tokens), "1.0k tokens");
+        assert_eq!(cost(999_960.0, CostUnit::Tokens), "1.0M tokens");
     }
 
     #[test]

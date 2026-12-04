@@ -110,12 +110,13 @@ pub trait Dialect: Send + Sync {
 
     /// An elicitation's `content`: the user's `answers`, which are keyed
     /// by each question's text, in the shape its `requestedSchema` asks
-    /// for.
+    /// for. None when the form has no place for one of them; the request
+    /// is then declined, so the agent asks again in text.
     fn elicitation_content(
         &self,
         schema: &Value,
         answers: &BTreeMap<String, Vec<String>>,
-    ) -> serde_json::Map<String, Value>;
+    ) -> Option<serde_json::Map<String, Value>>;
 
     /// The `_meta` of `session/new` and `session/load` that tells the
     /// agent the turn's `notes`. Without one, the notes are the prompt's
@@ -1563,8 +1564,10 @@ async fn elicitation(
     let answer = match decision {
         Some(d) if d.allow => {
             let answers = d.answers.unwrap_or_default();
-            let content = dialect.elicitation_content(&request.requested_schema, &answers);
-            json!({"action": "accept", "content": content})
+            match dialect.elicitation_content(&request.requested_schema, &answers) {
+                Some(content) => json!({"action": "accept", "content": content}),
+                None => json!({"action": "decline"}),
+            }
         }
         _ => json!({"action": "decline"}),
     };

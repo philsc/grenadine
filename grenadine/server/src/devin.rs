@@ -183,9 +183,9 @@ impl Dialect for DevinDialect {
         &self,
         schema: &Value,
         answers: &BTreeMap<String, Vec<String>>,
-    ) -> serde_json::Map<String, Value> {
+    ) -> Option<serde_json::Map<String, Value>> {
         let schema = ElicitationSchema::deserialize(schema).unwrap_or_default();
-        schema
+        let content = schema
             .properties
             .iter()
             .filter_map(|(qid, prop)| {
@@ -196,7 +196,8 @@ impl Dialect for DevinDialect {
                 };
                 Some((qid.clone(), value))
             })
-            .collect()
+            .collect();
+        Some(content)
     }
 
     /// The model is the session's `model` config option.
@@ -372,10 +373,10 @@ mod tests {
         ]);
         assert_eq!(
             DIALECT.elicitation_content(&schema, &answers),
-            serde_json::Map::from_iter([
+            Some(serde_json::Map::from_iter([
                 ("q0".to_owned(), json!(["Tea", "Coffee"])),
                 ("q1".to_owned(), json!("Tea")),
-            ])
+            ]))
         );
     }
 }

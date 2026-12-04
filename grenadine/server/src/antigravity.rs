@@ -207,8 +207,9 @@ impl Dialect for AntigravityDialect {
                         ("Edit", "Target") => "old_string",
                         ("Edit", "Replacement") => "new_string",
                         ("Write", "Content") => "content",
-                        // What the call is for, in the agent's words.
-                        (_, "toolSummary") => "description",
+                        // What the call is for, in the agent's words,
+                        // unless the input has a description of its own.
+                        (_, "toolSummary") if !raw.contains_key("description") => "description",
                         (_, key) => key,
                     };
                     (key.to_owned(), value.clone())
@@ -258,13 +259,13 @@ impl Dialect for AntigravityDialect {
     /// The schema's questions are keyed q1, q2, ...; each one's text is
     /// its title, which the answers are keyed by, and its options are
     /// numbered constants titled with their text. An answer that is none
-    /// of the options goes in the question's `_other` property, where it
-    /// has one.
+    /// of the options goes in the question's `_other` property; a question
+    /// without one has no place for it.
     fn elicitation_content(
         &self,
         schema: &Value,
         answers: &BTreeMap<String, Vec<String>>,
-    ) -> Map<String, Value> {
+    ) -> Option<Map<String, Value>> {
         let mut content = Map::new();
         let properties = schema["properties"].as_object();
         for (key, property) in properties.into_iter().flatten() {
@@ -302,14 +303,13 @@ impl Dialect for AntigravityDialect {
             } else if let Some(first) = picked.into_iter().next() {
                 content.insert(key.clone(), first);
             }
-            // A question without an `_other` property takes no answer of
-            // the user's own.
-            let other_key = format!("{key}_other");
-            if !other.is_empty() && schema["properties"].get(&other_key).is_some() {
+            if !other.is_empty() {
+                let other_key = format!("{key}_other");
+                schema["properties"].get(&other_key)?;
                 content.insert(other_key, json!(other.join(", ")));
             }
         }
-        content
+        Some(content)
     }
 
     /// The notes go on the system prompt. Each turn's replace the last
@@ -486,6 +486,17 @@ mod tests {
                 json!({"path": "a.png", "description": "Show it"}),
             )
         );
+        // An input's own description is kept over the summary.
+        assert_eq!(
+            tool(
+                "mcp_other_tool",
+                json!({"description": "real", "toolSummary": "Do it"}),
+            ),
+            (
+                "mcp_other_tool".to_owned(),
+                json!({"description": "real", "toolSummary": "Do it"}),
+            )
+        );
         // The web search's input is the transcript's as it comes.
         assert_eq!(
             tool("search_web", json!({"query": "rust"})),
@@ -606,26 +617,33 @@ mod tests {
                 .collect::<BTreeMap<String, Vec<String>>>()
         };
         assert_eq!(
-            Value::Object(DIALECT.elicitation_content(
-                &schema,
-                &answers(&[
-                    ("Tea or coffee?", &["Coffee"]),
-                    ("Which cakes?", &["Carrot", "Lemon", "Plum"]),
-                    // An answer of the user's own.
-                    ("Milk?", &["Oat"]),
-                    // One where the form has no place for it.
-                    ("Sugar?", &["Honey"]),
-                    // Only one of the user's own, where one pick is due.
-                    ("Which jams?", &["Fig"]),
-                ]),
-            )),
-            json!({
+            DIALECT
+                .elicitation_content(
+                    &schema,
+                    &answers(&[
+                        ("Tea or coffee?", &["Coffee"]),
+                        ("Which cakes?", &["Carrot", "Lemon", "Plum"]),
+                        // An answer of the user's own.
+                        ("Milk?", &["Oat"]),
+                        ("Sugar?", &["Yes"]),
+                        // Only one of the user's own, where one pick is due.
+                        ("Which jams?", &["Fig"]),
+                    ]),
+                )
+                .map(Value::Object),
+            Some(json!({
                 "q1": "2",
                 "q2": ["2", "1"],
                 "q2_other": "Plum",
                 "q3_other": "Oat",
+                "q4": "1",
                 "q5_other": "Fig",
-            })
+            }))
+        );
+        // An answer of the user's own where the form has no place for it.
+        assert_eq!(
+            DIALECT.elicitation_content(&schema, &answers(&[("Sugar?", &["Honey"])])),
+            None
         );
     }
 
