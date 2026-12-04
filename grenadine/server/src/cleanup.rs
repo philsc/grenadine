@@ -103,14 +103,17 @@ pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
 
 /// What a scan on `backend` is asked to do.
 fn instructions(backend: AgentBackend) -> String {
-    // Devin keeps its sessions where a scan can't read them.
+    // Devin and Antigravity keep their sessions where a scan can't read
+    // them.
     let tools = match backend {
         AgentBackend::Claude => {
             "Use tools only to read the full transcript, when the digest is cut short \
              or leaves out what subagents did, or to check whether something still \
              exists."
         }
-        AgentBackend::Devin => "Use tools only to check whether something still exists.",
+        AgentBackend::Devin | AgentBackend::Antigravity => {
+            "Use tools only to check whether something still exists."
+        }
     };
     let agent = backend.label();
     format!(
@@ -543,7 +546,8 @@ fn failed_scan(session: &AgentSession, e: &anyhow::Error) -> Vec<(String, String
         None => {
             let mut detail =
                 format!("Looking for what the session left behind failed:\n\n```\n{e:#}\n```\n");
-            // Devin keeps its transcripts where only Devin reads them.
+            // The others keep their transcripts where only they read
+            // them.
             if session.backend == AgentBackend::Claude {
                 detail += &format!(
                     "\nIts full transcript may still be at `{}`.",

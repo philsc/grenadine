@@ -5,6 +5,7 @@
 
 mod acp;
 mod agent;
+mod antigravity;
 mod api;
 pub mod assets;
 mod attachments;
@@ -149,6 +150,21 @@ struct Args {
     /// the handoffs written from Devin sessions' transcripts.
     #[arg(long, default_value = "claude-sonnet-5-5-medium")]
     devin_prune_model: String,
+
+    /// The Antigravity executable that agent sessions run. It has to be
+    /// one that speaks ACP (`agy acp`), which the 1.5 releases do.
+    #[arg(long, default_value = "agy")]
+    antigravity: PathBuf,
+
+    /// The model an Antigravity session's summary and its cleanup scan run
+    /// on.
+    #[arg(long, default_value = "gemini-4-hydrogen-low")]
+    antigravity_job_model: String,
+
+    /// The model the checks of Antigravity sessions' cleanup items run on,
+    /// and the handoffs written from Antigravity sessions' transcripts.
+    #[arg(long, default_value = "gemini-4-carbon-medium")]
+    antigravity_prune_model: String,
 
     /// The shell that terminals in agent sessions run, as a login shell.
     /// Defaults to the user's login shell.
@@ -334,6 +350,11 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
             exe: args.devin,
             job_model: args.devin_job_model,
             prune_model: args.devin_prune_model,
+        },
+        antigravity::AntigravityConfig {
+            exe: args.antigravity,
+            job_model: args.antigravity_job_model,
+            prune_model: args.antigravity_prune_model,
         },
         worktrees,
         local_url(addr),

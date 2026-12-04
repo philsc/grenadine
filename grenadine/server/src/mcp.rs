@@ -45,6 +45,11 @@ const MAX_WAIT: Duration = Duration::from_secs(3600);
 /// Progress notifications don't extend that.
 const DEVIN_MAX_WAIT: Duration = Duration::from_secs(100);
 
+/// The longest a wait for a terminal lasts in an Antigravity session.
+/// Antigravity gives an MCP tool call 3 minutes, then cancels it and
+/// tells the agent it timed out.
+const ANTIGRAVITY_MAX_WAIT: Duration = Duration::from_secs(150);
+
 /// How long a terminal at its prompt has to be quiet for a wait without
 /// `until` to end, unless Claude says otherwise.
 const IDLE: Duration = Duration::from_secs(3);
@@ -478,6 +483,7 @@ fn max_wait(backend: AgentBackend) -> Duration {
     match backend {
         AgentBackend::Claude => MAX_WAIT,
         AgentBackend::Devin => DEVIN_MAX_WAIT,
+        AgentBackend::Antigravity => ANTIGRAVITY_MAX_WAIT,
     }
 }
 
@@ -496,10 +502,10 @@ fn timeout_description(backend: AgentBackend) -> String {
             WAIT.as_secs(),
             MAX_WAIT.as_secs()
         ),
-        AgentBackend::Devin => format!(
+        AgentBackend::Devin | AgentBackend::Antigravity => format!(
             "Defaults to {}, at most {}. Call the tool again to keep waiting.",
-            DEVIN_MAX_WAIT.as_secs(),
-            DEVIN_MAX_WAIT.as_secs()
+            max_wait(backend).as_secs(),
+            max_wait(backend).as_secs()
         ),
     }
 }
@@ -1042,6 +1048,10 @@ mod tests {
                 AgentBackend::Devin,
                 "Defaults to 100, at most 100. Call the tool again to keep waiting.",
             ),
+            (
+                AgentBackend::Antigravity,
+                "Defaults to 150, at most 150. Call the tool again to keep waiting.",
+            ),
         ] {
             let state = state_with(|s| s.backend = backend);
             let secret = state.agents.secret(ID);
@@ -1075,6 +1085,10 @@ mod tests {
             (
                 AgentBackend::Devin,
                 [(None, 100), (Some(900), 100), (Some(30), 30)],
+            ),
+            (
+                AgentBackend::Antigravity,
+                [(None, 150), (Some(900), 150), (Some(30), 30)],
             ),
         ] {
             for (value, expected) in cases {

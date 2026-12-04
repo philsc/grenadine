@@ -6,6 +6,9 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
 - `session_id`: what session/new answers with.
 - `model`, `models`: the model config option's current value and its
   options, as `{"value", "name"}`.
+- `model_id`: the session's `models.currentModelId`, for an agent like
+  Antigravity that has its models there. session/set_model is answered
+  either way.
 - `load`: the updates session/load replays before it answers.
 - `gate`: session/new waits until this file exists, for up to 10 s.
 - `ask_on_new`: a request method that session/new sends before it
@@ -19,8 +22,8 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
   - `{"request": METHOD, "params": P}` sends a request and waits for the
     client's reply; with `"wait": false`, the steps go on without it and
     the reply is only logged.
-  - `{"end": REASON}` answers the prompt with that stop reason; the
-    steps after it still run.
+  - `{"end": REASON}` answers the prompt with that stop reason, and with
+    `"usage": U` its usage; the steps after it still run.
   - `{"stderr": TEXT}` writes TEXT to stderr.
   - `{"exit": true}` exits without answering.
 
@@ -28,6 +31,12 @@ Steps that run out without an `end` leave the prompt running.
 
 session/cancel answers the running prompt with `cancelled`. In every
 string of a step, `{turn}` becomes an ID unique to the prompt.
+
+Run with a command other than `acp`, it stands in for `agy`'s other
+commands: the command's words are logged as `{"command": [...]}`,
+`models` prints the scenario's `models` the way `agy models` does, or
+fails with `models_error` if there is one, and anything else, like
+`conversations clean`, does nothing.
 """
 
 import argparse
@@ -38,7 +47,7 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--scenario", required=True)
-parser.add_argument("command", nargs="?")
+parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
 with open(args.scenario) as f:
     scenario = json.load(f)
@@ -47,6 +56,17 @@ with open(args.scenario) as f:
 def log(line):
     with open(scenario["log"], "a") as f:
         f.write(line)
+
+
+if args.command[:1] not in ([], ["acp"]):
+    log(json.dumps({"command": args.command}) + "\n")
+    if args.command == ["models"]:
+        if "models_error" in scenario:
+            sys.exit(f"Error: {scenario['models_error']}")
+        print("Fetching available models...")
+        for model in scenario.get("models", []):
+            print(f"{model['value']}\t{model['name']}")
+    sys.exit(0)
 
 
 if "plan_file" in scenario:
@@ -79,6 +99,13 @@ def config_options(listed):
     if listed:
         model["options"] = scenario.get("models", [])
     return [model]
+
+
+def session(result):
+    """`result` with the session's `models`, if the scenario has them."""
+    if "model_id" in scenario:
+        result["models"] = {"currentModelId": scenario["model_id"]}
+    return result
 
 
 def substitute(value, turn):
@@ -118,7 +145,10 @@ def run_steps():
             if step.get("wait", True):
                 waiting = id
         elif "end" in step:
-            answer(prompt, {"stopReason": step["end"]})
+            result = {"stopReason": step["end"]}
+            if "usage" in step:
+                result["usage"] = step["usage"]
+            answer(prompt, result)
             prompt = None
         elif "stderr" in step:
             sys.stderr.write(step["stderr"] + "\n")
@@ -163,21 +193,23 @@ for line in sys.stdin:
                     break
         answer(
             id,
-            {
-                "sessionId": scenario.get("session_id", "fake-session"),
-                "configOptions": config_options(True),
-            },
+            session(
+                {
+                    "sessionId": scenario.get("session_id", "fake-session"),
+                    "configOptions": config_options(True),
+                }
+            ),
         )
     elif method == "session/load":
         for u in scenario.get("load", []):
             update(u)
-        answer(id, {"configOptions": config_options(False)})
+        answer(id, session({"configOptions": config_options(False)}))
     elif method == "session/set_mode":
         mode = params.get("modeId")
         answer(id, {})
     elif method == "session/set_config_option":
         answer(id, {"configOptions": config_options(False)})
-    elif method == "session/delete":
+    elif method in ("session/delete", "session/set_model"):
         answer(id, {})
     elif method == "session/prompt":
         prompts += 1

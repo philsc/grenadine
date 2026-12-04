@@ -82,6 +82,9 @@ pub fn cost(amount: f64, unit: CostUnit) -> String {
     match unit {
         CostUnit::Usd => format!("${amount:.2}"),
         CostUnit::Acu => format!("{amount:.3} ACU"),
+        CostUnit::Tokens if amount < 1e3 => format!("{amount:.0} tokens"),
+        CostUnit::Tokens if amount < 1e6 => format!("{:.1}k tokens", amount / 1e3),
+        CostUnit::Tokens => format!("{:.1}M tokens", amount / 1e6),
     }
 }
 
@@ -5806,6 +5809,16 @@ mod tests {
         );
         assert_eq!(question_parts("Tea?   \n\nMilk?"), ("Tea?", Some("Milk?")));
         assert_eq!(question_parts("Title\n   \n"), ("Title", None));
+    }
+
+    #[test]
+    fn costs_are_shown_in_their_units() {
+        assert_eq!(cost(0.126, CostUnit::Usd), "$0.13");
+        assert_eq!(cost(0.0037, CostUnit::Acu), "0.004 ACU");
+        assert_eq!(cost(0.0, CostUnit::Tokens), "0 tokens");
+        assert_eq!(cost(950.0, CostUnit::Tokens), "950 tokens");
+        assert_eq!(cost(42_283.0, CostUnit::Tokens), "42.3k tokens");
+        assert_eq!(cost(1_250_000.0, CostUnit::Tokens), "1.2M tokens");
     }
 
     #[test]
