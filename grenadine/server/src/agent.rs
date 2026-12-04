@@ -7460,6 +7460,60 @@ echo '{"type":"user","message":{"role":"user","content":"x"},"isReplay":true,"uu
         );
     }
 
+    /// A hint bigger than a pipe holds is written while Claude's output is
+    /// still read: Claude writing more than a pipe holds before it reads
+    /// the hint mustn't leave both sides waiting on each other.
+    #[tokio::test]
+    async fn a_large_hint_doesn_t_block_claude_s_output() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+while [ ! -e {go} ]; do sleep 0.02; done
+i=0
+while [ $i -lt 4000 ]; do
+  echo '{{"type":"stream_event","event":{{"type":"ping"}},"parent_tool_use_id":null,"padding":"................................"}}'
+  i=$((i+1))
+done
+read -r hint
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+"#,
+            go = go.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        // Several times what a pipe holds, as is Claude's output above.
+        let big = "x".repeat(400_000);
+        hint(&state, &session.id, &big);
+        // The hint's write is under way, filling Claude's stdin, before
+        // Claude starts filling its stdout.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::write(&go, "").unwrap();
+        let transcript = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            wait_for_turns(&state, &session.id, 1),
+        )
+        .await
+        .expect("the turn never ended");
+        let id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, prompt, .. } if *prompt == big => Some(id.clone()),
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDelivered { id }),
+            "the hint wasn't delivered"
+        );
+    }
+
     /// A hint Claude can't be sent, here because it closed its stdin, is
     /// queued as the next turn rather than lost.
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! Background jobs like summaries and cleanup scans run `claude -p` with
 //! `--output-format json --json-schema` instead.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -15,9 +16,10 @@ use grenadine_core::api::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::agent::{
-    Backend, JobKind, JobSpec, JobTools, ModelList, OutputLines, Stopper, Turn, TurnSink,
+    Backend, Hint, JobKind, JobSpec, JobTools, ModelList, OutputLines, Stopper, Turn, TurnSink,
 };
 use crate::sync::State;
 
@@ -297,8 +299,24 @@ async fn turn(
     if !taking_hints {
         crate::agent::close_hints(state, id, &mut hints);
     }
-    // The hints written to Claude that it hasn't got yet, by uuid.
+    // Hints are written by a task of their own, so that the loop below
+    // keeps reading Claude's output meanwhile: a hint with images can be
+    // more than a pipe holds, and Claude writing to a full stdout would
+    // stop reading its stdin. Dropping `writer` closes stdin once the
+    // writes before it are done.
+    let (mut writer, mut written) = match stdin {
+        Some(pipe) => {
+            let (writer, written) = hint_writer(pipe);
+            (Some(writer), written)
+        }
+        None => (None, mpsc::unbounded_channel().1),
+    };
+    // The hints written to Claude, or being written, that it hasn't got
+    // yet, by uuid.
     let mut sent: Vec<String> = Vec::new();
+    // Hints of `sent` not in the transcript yet: a hint shows once it's
+    // written, so one that can't be is queued without ever showing.
+    let mut unshown: HashMap<String, Hint> = HashMap::new();
 
     let stderr = crate::agent::stderr_tail(child.stderr.take().unwrap());
     let mut lines = OutputLines::new(child.stdout.take().unwrap(), stopper);
@@ -324,7 +342,7 @@ async fn turn(
                     let Some(hint) = hint else {
                         // The user stopped the turn.
                         taking_hints = false;
-                        stdin = None;
+                        writer = None;
                         continue;
                     };
                     let uuid = crate::agent::uuid();
@@ -341,30 +359,32 @@ async fn turn(
                         Some(&uuid),
                     )
                     .await;
-                    let written = match (message, &mut stdin) {
-                        (Ok(message), Some(pipe)) => {
-                            pipe.write_all(message.as_bytes()).await.is_ok()
+                    let message = message.inspect_err(|e| {
+                        tracing::warn!("agent {id}: hint: {e:#}");
+                    });
+                    let queued = match (message, &writer) {
+                        (Ok(message), Some(writer)) => {
+                            writer.send((uuid.clone(), message)).is_ok()
                         }
-                        (Err(e), _) => {
-                            tracing::warn!("agent {id}: hint: {e:#}");
-                            false
-                        }
-                        (_, None) => false,
+                        _ => false,
                     };
-                    if !written {
+                    if queued {
+                        sent.push(uuid.clone());
+                        unshown.insert(uuid, hint);
+                    } else {
                         // Claude can't take it: it runs as the next turn
                         // instead, so the user's text isn't lost.
                         crate::agent::requeue_hint(state, id, hint);
-                        continue;
                     }
-                    // Claude's replay of the hint is read only after this.
-                    sink.event(AgentEventKind::Hint {
-                        id: uuid.clone(),
-                        prompt: hint.prompt,
-                        images: hint.images,
-                        attachments: hint.attachments,
-                    })?;
-                    sent.push(uuid);
+                    continue;
+                }
+                Some((uuid, ok)) = written.recv(), if !unshown.is_empty() => {
+                    if ok {
+                        show(&mut sink, &mut unshown, &uuid)?;
+                    } else if let Some(hint) = unshown.remove(&uuid) {
+                        sent.retain(|u| *u != uuid);
+                        crate::agent::requeue_hint(state, id, hint);
+                    }
                     continue;
                 }
             };
@@ -383,6 +403,9 @@ async fn turn(
                 Parsed::Replayed { uuid } => {
                     if let Some(i) = sent.iter().position(|u| *u == uuid) {
                         sent.remove(i);
+                        // Claude can echo it before the writer says it
+                        // wrote it.
+                        show(&mut sink, &mut unshown, &uuid)?;
                         // A hint Claude gets after its answer starts a
                         // turn of its own, which has to end in turn.
                         sink.resumed();
@@ -426,7 +449,7 @@ async fn turn(
                     if done && taking_hints {
                         taking_hints = false;
                         crate::agent::close_hints(state, id, &mut hints);
-                        stdin = None;
+                        writer = None;
                     }
                 }
             }
@@ -437,9 +460,13 @@ async fn turn(
     if taking_hints {
         crate::agent::close_hints(state, id, &mut hints);
     }
-    drop(stdin);
+    drop(writer);
     for uuid in sent {
-        if let Err(e) = sink.event(AgentEventKind::HintDropped { id: uuid }) {
+        // One that never showed may not even have been written: it runs
+        // as the next turn.
+        if let Some(hint) = unshown.remove(&uuid) {
+            crate::agent::requeue_hint(state, id, hint);
+        } else if let Err(e) = sink.event(AgentEventKind::HintDropped { id: uuid }) {
             tracing::warn!("agent {id}: {e:#}");
         }
     }
@@ -453,6 +480,45 @@ async fn turn(
         }
         message
     })
+}
+
+/// A hint's uuid and the stream-json message that carries it.
+type HintWrite = (String, String);
+
+/// A hint's uuid and whether it was written.
+type HintWritten = (String, bool);
+
+/// Starts the task that writes hints to Claude's stdin, in the order
+/// they're sent. It answers each with its uuid and whether it was
+/// written, and closes stdin once the sender is dropped.
+fn hint_writer(
+    mut pipe: tokio::process::ChildStdin,
+) -> (
+    mpsc::UnboundedSender<HintWrite>,
+    mpsc::UnboundedReceiver<HintWritten>,
+) {
+    let (writer, mut messages) = mpsc::unbounded_channel::<HintWrite>();
+    let (results, written) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some((uuid, message)) = messages.recv().await {
+            let ok = pipe.write_all(message.as_bytes()).await.is_ok();
+            let _ = results.send((uuid, ok));
+        }
+    });
+    (writer, written)
+}
+
+/// Puts a hint that has been written into the transcript, once.
+fn show(sink: &mut TurnSink<'_>, unshown: &mut HashMap<String, Hint>, uuid: &str) -> Result<()> {
+    if let Some(hint) = unshown.remove(uuid) {
+        sink.event(AgentEventKind::Hint {
+            id: uuid.to_owned(),
+            prompt: hint.prompt,
+            images: hint.images,
+            attachments: hint.attachments,
+        })?;
+    }
+    Ok(())
 }
 
 /// Claude Code's config directory: `$CLAUDE_CONFIG_DIR`, or `~/.claude`.
