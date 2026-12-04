@@ -65,6 +65,7 @@ fn review_mode(backend: AgentBackend) -> PermissionMode {
     match backend {
         AgentBackend::Claude => PermissionMode::new("auto"),
         AgentBackend::Devin => PermissionMode::new("smart"),
+        AgentBackend::Antigravity => PermissionMode::new("auto"),
     }
 }
 
@@ -1449,7 +1450,7 @@ sleep 30
     ) {
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
-        let devin = crate::devin::fake(
+        let devin = crate::acp::fake(
             dir.path(),
             serde_json::json!({
                 "session_id": "review-devin",
@@ -1515,7 +1516,7 @@ sleep 30
         assert_eq!(review.cost_unit, CostUnit::Acu);
         let session = state.db.agent(&id).unwrap().unwrap();
         assert_eq!(session.backend, AgentBackend::Devin);
-        let mode = crate::devin::fake_log(dir.path())
+        let mode = crate::acp::fake_log(dir.path())
             .into_iter()
             .find(|m| m["method"] == "session/set_mode")
             .expect("the review's mode was set");
@@ -1549,7 +1550,7 @@ sleep 30
         let (_fx, dir, state, _id) = devin_review_session(steps).await;
         let review = ended(&state).await;
         assert_eq!(review.state, AutoReviewState::Unposted);
-        let prompts: Vec<_> = crate::devin::fake_log(dir.path())
+        let prompts: Vec<_> = crate::acp::fake_log(dir.path())
             .into_iter()
             .filter(|m| m["method"] == "session/prompt")
             .collect();

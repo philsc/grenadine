@@ -33,3 +33,25 @@ Check against a real two-turn `devin acp` run whether
 turn's cost comes from, are per-process or session-wide totals.
 `TurnSink` bills from 0 each turn, so a session-wide total would bill
 earlier turns again after `session/load`.
+
+## Antigravity gives an MCP tool call three minutes
+
+`agy acp` (1.5.23) cancels an MCP tool call after 3 minutes and tells the
+agent it timed out. A `timeout` on the session's MCP server entry doesn't
+change that. `wait_for_terminal` is capped below it, but the tools that
+wait for the user, like `update_prs` asking before a push or `handoff`,
+fail for the agent when the answer takes longer. Devin has the same limit
+at 2 minutes. Such a tool could answer "still waiting, call again" before
+the limit and take the user's answer on the next call.
+
+## Antigravity isn't kept up to date
+
+Grenadine runs `claude update` every few hours, since Claude Code doesn't
+update itself in print mode. Whether `agy acp` updates itself isn't known;
+`agy update` exists. `agy` needs a version that has `agy acp`.
+
+## Antigravity's plan limits aren't shown
+
+An Antigravity session's cost is the tokens its prompts took. The account
+has a weekly and a five-hour limit per model group instead of a bill;
+`agy usage --json` reports what's left of each.

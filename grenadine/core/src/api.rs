@@ -1697,17 +1697,24 @@ pub enum AgentBackend {
     Claude,
     /// Devin.
     Devin,
+    /// Antigravity.
+    Antigravity,
 }
 
 impl AgentBackend {
     /// Every backend, in picker order.
-    pub const ALL: [AgentBackend; 2] = [AgentBackend::Claude, AgentBackend::Devin];
+    pub const ALL: [AgentBackend; 3] = [
+        AgentBackend::Claude,
+        AgentBackend::Devin,
+        AgentBackend::Antigravity,
+    ];
 
     /// The value requests and the database name it with.
     pub fn as_str(self) -> &'static str {
         match self {
             AgentBackend::Claude => "claude",
             AgentBackend::Devin => "devin",
+            AgentBackend::Antigravity => "antigravity",
         }
     }
 
@@ -1721,6 +1728,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "Claude Code",
             AgentBackend::Devin => "Devin",
+            AgentBackend::Antigravity => "Antigravity",
         }
     }
 
@@ -1729,15 +1737,17 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "Claude",
             AgentBackend::Devin => "Devin",
+            AgentBackend::Antigravity => "Antigravity",
         }
     }
 
     /// Whether a prompt can go into a running turn as a hint, which
-    /// Claude Code takes at its next step. Devin's ACP can't take one.
+    /// Claude Code takes at its next step. ACP, which Devin and
+    /// Antigravity speak, can't take one.
     pub fn takes_hints(self) -> bool {
         match self {
             AgentBackend::Claude => true,
-            AgentBackend::Devin => false,
+            AgentBackend::Devin | AgentBackend::Antigravity => false,
         }
     }
 
@@ -1746,6 +1756,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => CostUnit::Usd,
             AgentBackend::Devin => CostUnit::Acu,
+            AgentBackend::Antigravity => CostUnit::Tokens,
         }
     }
 
@@ -1780,6 +1791,19 @@ impl AgentBackend {
                 // Auto-approve all tool calls.
                 ("bypass", "Bypass permissions"),
             ],
+            AgentBackend::Antigravity => &[
+                // Ask before edits and commands.
+                ("default", "Ask for everything"),
+                // Allow file edits in the workspace, ask for the rest.
+                ("accept-edits", "Accept edits"),
+                // Allow edits and safe commands, ask before irreversible
+                // actions.
+                ("auto", "Auto"),
+                // Plan changes before implementing, then ask the user to
+                // approve; the turn goes on in the mode picked with the
+                // approval.
+                ("plan", "Plan first"),
+            ],
         }
     }
 
@@ -1788,6 +1812,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "auto",
             AgentBackend::Devin => "accept-edits",
+            AgentBackend::Antigravity => "auto",
         }
     }
 
@@ -1797,6 +1822,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => &["manual", "acceptEdits", "auto"],
             AgentBackend::Devin => &["accept-edits", "smart", "bypass"],
+            AgentBackend::Antigravity => &["default", "accept-edits", "auto"],
         }
     }
 
@@ -1805,6 +1831,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "auto",
             AgentBackend::Devin => "smart",
+            AgentBackend::Antigravity => "auto",
         }
     }
 
@@ -1846,6 +1873,8 @@ pub enum CostUnit {
     Usd,
     /// ACUs, Devin's usage unit.
     Acu,
+    /// Tokens, which Antigravity reports in place of a cost.
+    Tokens,
 }
 
 impl CostUnit {
@@ -1854,6 +1883,7 @@ impl CostUnit {
         match self {
             CostUnit::Usd => "usd",
             CostUnit::Acu => "acu",
+            CostUnit::Tokens => "tokens",
         }
     }
 
@@ -1862,6 +1892,7 @@ impl CostUnit {
         match s {
             "usd" => Some(CostUnit::Usd),
             "acu" => Some(CostUnit::Acu),
+            "tokens" => Some(CostUnit::Tokens),
             _ => None,
         }
     }
@@ -1887,6 +1918,23 @@ pub struct AgentBackendInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PermissionMode(String);
+
+/// The prompt that answers an agent's plan when no permission request
+/// asks about it: an approval, with the user's notes, or their feedback,
+/// which without any keeps the agent planning. The page answers a plan
+/// that no turn waits for with it, and a turn whose agent ended its prompt
+/// at a plan sends it as the next prompt, so both tell the agent the same.
+pub fn plan_answer(allow: bool, message: Option<&str>) -> String {
+    match (allow, message) {
+        (true, Some(m)) => format!(
+            "I approve the plan. Carry it out, keeping the following in mind:\n\n{}",
+            m.trim()
+        ),
+        (true, None) => "I approve the plan. Carry it out.".to_owned(),
+        (false, Some(m)) => m.to_owned(),
+        (false, None) => "Keep planning.".to_owned(),
+    }
+}
 
 impl PermissionMode {
     pub fn new(mode: impl Into<String>) -> PermissionMode {

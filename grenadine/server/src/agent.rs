@@ -517,6 +517,7 @@ pub struct Agents {
     claude: claude::Claude,
     /// The Devin backend.
     devin: devin::Devin,
+    antigravity: crate::antigravity::Antigravity,
     /// Worktrees go to `<dir>/<owner>/<name>/<id>`.
     worktrees: PathBuf,
     /// The images sent with prompts go to `<dir>/<id>/<name>`, where `dir`
@@ -1112,6 +1113,7 @@ impl Agents {
         db: &crate::db::Db,
         claude: PathBuf,
         devin: devin::DevinConfig,
+        antigravity: crate::antigravity::AntigravityConfig,
         worktrees: PathBuf,
         base_url: String,
         slices: bool,
@@ -1126,6 +1128,7 @@ impl Agents {
         Ok(Agents {
             claude: claude::Claude::new(claude),
             devin: devin::Devin::new(devin),
+            antigravity: crate::antigravity::Antigravity::new(antigravity),
             images: worktrees.with_file_name("images"),
             uploads: worktrees.with_file_name("uploads"),
             attachments: worktrees.with_file_name("attachments"),
@@ -1164,6 +1167,7 @@ impl Agents {
         match backend {
             AgentBackend::Claude => &self.claude,
             AgentBackend::Devin => &self.devin,
+            AgentBackend::Antigravity => &self.antigravity,
         }
     }
 
@@ -10407,7 +10411,7 @@ pub(crate) mod devin_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::devin::{fake, fake_log};
+    use crate::acp::{fake, fake_log};
 
     /// A state whose agents run `devin` as devin.
     pub(crate) fn state_with_devin(
@@ -10527,7 +10531,7 @@ pub(crate) mod devin_tests {
     }
 
     /// Waits until the session's status is `AwaitingApproval`.
-    async fn wait_for_approval(state: &State, id: &str) {
+    pub(crate) async fn wait_for_approval(state: &State, id: &str) {
         for _ in 0..1500 {
             if state.db.agent(id).unwrap().unwrap().status == AgentStatus::AwaitingApproval {
                 return;
@@ -10538,7 +10542,7 @@ pub(crate) mod devin_tests {
     }
 
     /// Waits until the fake devin in `dir` was sent `method`.
-    async fn wait_for_method(dir: &Path, method: &str) {
+    pub(crate) async fn wait_for_method(dir: &Path, method: &str) {
         for _ in 0..1500 {
             if fake_log(dir).iter().any(|m| m["method"] == method) {
                 return;
@@ -10642,7 +10646,7 @@ pub(crate) mod devin_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = tests::state_with_claude(&fx, dir.path(), "#!/bin/sh\nexit 1\n");
         let backends = state.agents.backends().await;
-        // Only Claude is there: devin's executable isn't.
+        // Only Claude is there: devin's and agy's executables aren't.
         assert_eq!(backends.len(), 1);
         assert_eq!(backends[0].backend, AgentBackend::Claude);
         assert!(backends[0].models.is_empty());
@@ -10968,7 +10972,7 @@ pub(crate) mod devin_tests {
 mod devin_job_tests {
     use super::devin_tests::{state_with_devin, wait_for_turns};
     use super::*;
-    use crate::devin::{fake, fake_log};
+    use crate::acp::{fake, fake_log};
     use serde_json::json;
 
     /// A fake devin whose prompts that contain `matching` reply with
@@ -11446,5 +11450,395 @@ esac
         until(&|| busy_sessions(&state).is_empty()).await;
         state.agents.terminals.close_all(&session.id).await;
         assert_eq!(state.agents.terminals.count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use grenadine_core::api::CostUnit;
+    use serde_json::json;
+
+    use super::devin_tests::{wait_for_approval, wait_for_method, wait_for_turns};
+    use super::*;
+    use crate::acp::{fake, fake_log};
+
+    /// A state whose agents run `agy` as Antigravity.
+    fn state_with_antigravity(
+        fx: &crate::git::tests::Fixture,
+        dir: &Path,
+        agy: PathBuf,
+    ) -> Arc<State> {
+        let cloned = Arc::new(crate::sync::ClonedRepo {
+            repo: fx.clone.clone(),
+            git_lock: tokio::sync::Mutex::new(()),
+        });
+        crate::sync::test_state_with_backends(
+            [(fx.clone.slug.clone(), cloned)].into_iter().collect(),
+            "claude".into(),
+            "devin".into(),
+            agy,
+            dir.join("worktrees"),
+        )
+    }
+
+    /// A session/update with a chunk of the answer.
+    fn chunk(text: &str) -> Value {
+        json!({"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        }})
+    }
+
+    /// The updates of a tool call as `agy acp` sends them: the call, then
+    /// its completion.
+    fn tool(id: &str, name: &str, raw_input: Value) -> [Value; 2] {
+        let call = json!({
+            "toolCallId": id,
+            "name": name,
+            "kind": "other",
+            "title": "a title",
+            "rawInput": raw_input,
+        });
+        let update = |kind: &str, status: &str| {
+            let mut u = call.clone();
+            u["sessionUpdate"] = kind.into();
+            u["status"] = status.into();
+            json!({"update": u})
+        };
+        [
+            update("tool_call", "in_progress"),
+            update("tool_call_update", "completed"),
+        ]
+    }
+
+    /// The updates of a plan: an artifact that asks for feedback.
+    fn plan(id: &str, text: &str) -> [Value; 2] {
+        tool(
+            id,
+            "write_file",
+            json!({
+                "ArtifactMetadata": {"RequestFeedback": true, "UserFacing": true},
+                "Content": text,
+                "Overwrite": true,
+                "Path": "/home/u/.gemini/antigravity-cli/brain/s/implementation_plan.md",
+            }),
+        )
+    }
+
+    /// The prompt's answer, which says what the prompt took.
+    fn end(tokens: u64) -> Value {
+        json!({"end": "end_turn", "usage": {"totalTokens": tokens}})
+    }
+
+    /// An Antigravity session that starts on "hi" in `mode`.
+    async fn start(
+        state: &Arc<State>,
+        fx: &crate::git::tests::Fixture,
+        mode: &str,
+        model: Option<&str>,
+    ) -> AgentSession {
+        create(
+            state,
+            NewAgent {
+                terminal_only: false,
+                backend: AgentBackend::Antigravity,
+                repo: fx.clone.slug.clone(),
+                pr: None,
+                prompt: "hi".into(),
+                permission_mode: mode.into(),
+                model: model.map(str::to_owned),
+                images: Vec::new(),
+                attachments: Vec::new(),
+                draft: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The requests the fake agy in `dir` was sent, as method and params.
+    fn requests(dir: &Path) -> Vec<(String, Value)> {
+        fake_log(dir)
+            .into_iter()
+            .filter_map(|m| Some((m["method"].as_str()?.to_owned(), m["params"].clone())))
+            .collect()
+    }
+
+    /// The texts of the prompts the fake agy in `dir` was sent.
+    fn prompts(dir: &Path) -> Vec<String> {
+        requests(dir)
+            .into_iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .map(|(_, params)| {
+                let blocks = params["prompt"].as_array().unwrap();
+                let texts: Vec<_> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+                texts.join("|")
+            })
+            .collect()
+    }
+
+    /// The plans the session's transcript asks the user about, as each
+    /// request's id and plan.
+    fn plans_asked(state: &State, id: &str) -> Vec<(String, String)> {
+        let events = state.db.agent_events(id).unwrap();
+        events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ApprovalRequested {
+                    id,
+                    tool_name,
+                    input,
+                    ..
+                } if tool_name == "ExitPlanMode" => {
+                    let input: Value = serde_json::from_str(&input).unwrap();
+                    Some((id, input["plan"].as_str().unwrap().to_owned()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the session asks about its `n`th plan.
+    async fn wait_for_plan(state: &State, id: &str, n: usize) {
+        for _ in 0..1500 {
+            let waiting =
+                state.db.agent(id).unwrap().unwrap().status == AgentStatus::AwaitingApproval;
+            if waiting && plans_asked(state, id).len() >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{id} never asked about plan {n}");
+    }
+
+    /// The costs the session's turns ended with.
+    fn turn_costs(state: &State, id: &str) -> Vec<Option<f64>> {
+        let events = state.db.agent_events(id).unwrap();
+        events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::TurnEnded { cost, .. } => Some(cost),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A turn: the models come from `agy models`, the model is set with
+    /// its thinking level, the notes go with the session rather than in
+    /// the prompt, the command asks under the transcript's name, and the
+    /// turn costs the tokens its prompt took.
+    #[tokio::test]
+    async fn an_antigravity_turn_runs_and_counts_tokens() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let [call, done] = tool(
+            "call_1",
+            "run_command",
+            json!({"CommandLine": "touch f", "toolSummary": "Make f"}),
+        );
+        let ask = json!({
+            "request": "session/request_permission",
+            "params": {
+                "sessionId": "agy-turn",
+                "toolCall": {"toolCallId": "call_1", "name": "run_command"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        });
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-turn",
+                "model_id": "gemini-4-neon-high",
+                "models": [
+                    {"value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                    {"value": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+                ],
+                "prompts": [{"steps": [call, ask, done, chunk("done"), end(42283)]}],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let backends = state.agents.backends().await;
+        let listed: Vec<_> = backends
+            .iter()
+            .filter(|b| b.backend == AgentBackend::Antigravity)
+            .flat_map(|b| b.models.iter().map(|m| m.value.as_str()))
+            .collect();
+        assert_eq!(listed, ["gemini-4-neon-high", "gemini-4-carbon-low"]);
+
+        let session = start(&state, &fx, "default", Some("gemini-4-carbon-low")).await;
+        wait_for_approval(&state, &session.id).await;
+        let asked = state.db.agent_events(&session.id).unwrap();
+        let asked = asked.iter().find_map(|e| match &e.kind {
+            AgentEventKind::ApprovalRequested {
+                tool_name, input, ..
+            } => Some((tool_name.as_str(), input.as_str())),
+            _ => None,
+        });
+        let (tool_name, input) = asked.unwrap();
+        assert_eq!(tool_name, "Bash");
+        assert_eq!(
+            serde_json::from_str::<Value>(input).unwrap(),
+            json!({"command": "touch f", "description": "Make f"})
+        );
+        let decision = Decision {
+            allow: true,
+            option: Some("allow".into()),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "call_1", decision).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+
+        let sent = requests(dir.path());
+        let methods: Vec<_> = sent.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "session/new",
+                "session/set_mode",
+                "session/set_model",
+                "session/prompt",
+            ]
+        );
+        assert!(
+            sent[1].1["_meta"]["antigravity"]["systemPrompt"]["append"].is_string(),
+            "{}",
+            sent[1].1
+        );
+        assert_eq!(sent[2].1["modeId"], "default");
+        assert_eq!(
+            sent[3].1,
+            json!({"sessionId": "agy-turn", "modelId": "gemini-4-carbon-low"})
+        );
+        assert_eq!(prompts(dir.path()), ["hi"]);
+
+        assert_eq!(turn_costs(&state, &session.id), [Some(42283.0)]);
+        let stored = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(stored.cost, 42283.0);
+        assert_eq!(stored.cost_unit, CostUnit::Tokens);
+        assert_eq!(stored.model.as_deref(), Some("gemini-4-carbon-low"));
+        assert_eq!(stored.status, AgentStatus::Idle);
+    }
+
+    /// The scenario of a session that plans: a plan in plan mode, another
+    /// one for the feedback "Use tabs", and the work once it's approved.
+    fn planning() -> Value {
+        let [plan_call, plan_done] = plan("call_plan", "# Plan\n\nUse spaces.");
+        let [again_call, again_done] = plan("call_again", "# Plan\n\nUse tabs.");
+        json!({
+            "session_id": "agy-plan",
+            "model_id": "gemini-4-neon-high",
+            "prompts": [
+                {"match": "Use tabs", "steps": [again_call, again_done, end(30)]},
+                {"match": "I approve the plan", "steps": [chunk("did it"), end(50)]},
+                {"mode": "plan", "steps": [
+                    plan_call,
+                    plan_done,
+                    chunk("Please reply to approve."),
+                    end(100),
+                ]},
+            ],
+        })
+    }
+
+    /// Antigravity ends its prompt once it has written a plan. The turn
+    /// asks the user about it and goes on with their answer as its next
+    /// prompt: feedback keeps it planning, and an approval switches to the
+    /// mode picked with it. It all counts as one turn.
+    #[tokio::test]
+    async fn an_antigravity_plan_is_answered_within_the_turn() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_antigravity(&fx, dir.path(), fake(dir.path(), planning()));
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_plan(&state, &session.id, 1).await;
+        assert_eq!(
+            plans_asked(&state, &session.id),
+            [("call_plan".to_owned(), "# Plan\n\nUse spaces.".to_owned())]
+        );
+        // The turn isn't over while the plan waits.
+        assert!(turn_costs(&state, &session.id).is_empty());
+
+        let feedback = Decision {
+            allow: false,
+            message: Some("Use tabs".into()),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "call_plan", feedback).unwrap());
+        wait_for_plan(&state, &session.id, 2).await;
+        assert_eq!(
+            plans_asked(&state, &session.id)[1],
+            ("call_again".to_owned(), "# Plan\n\nUse tabs.".to_owned())
+        );
+
+        let approval = Decision {
+            allow: true,
+            mode: Some(PermissionMode::from("accept-edits")),
+            message: Some("And no trailing spaces. ".into()),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "call_again", approval).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+
+        assert_eq!(
+            prompts(dir.path()),
+            [
+                "hi",
+                "Use tabs",
+                "I approve the plan. Carry it out, keeping the following in mind:\n\n\
+                 And no trailing spaces.",
+            ]
+        );
+        // The mode changes between the plan's approval and its prompt.
+        let modes: Vec<_> = requests(dir.path())
+            .into_iter()
+            .filter(|(method, _)| method == "session/set_mode" || method == "session/prompt")
+            .map(|(method, params)| match params["modeId"].as_str() {
+                Some(mode) => mode.to_owned(),
+                None => method,
+            })
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                "plan",
+                "session/prompt",
+                "session/prompt",
+                "accept-edits",
+                "session/prompt",
+            ]
+        );
+        assert_eq!(turn_costs(&state, &session.id), [Some(180.0)]);
+        let stored = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(stored.cost, 180.0);
+        assert_eq!(stored.status, AgentStatus::Idle);
+    }
+
+    /// An interrupt while a plan waits ends the turn. It declines the plan
+    /// like every request that waits, and the agent isn't told so in a
+    /// prompt nobody asked for.
+    #[tokio::test]
+    async fn an_interrupt_ends_a_turn_whose_plan_waits() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_antigravity(&fx, dir.path(), fake(dir.path(), planning()));
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_plan(&state, &session.id, 1).await;
+        interrupt(&state, &session.id);
+        wait_for_turns(&state, &session.id, 1).await;
+        let events = state.db.agent_events(&session.id).unwrap();
+        let declined = events.iter().any(|e| {
+            matches!(
+                &e.kind,
+                AgentEventKind::ApprovalResolved { id, allow: false, .. } if id == "call_plan"
+            )
+        });
+        assert!(declined);
+        assert_eq!(turn_costs(&state, &session.id), [Some(100.0)]);
+        assert_eq!(prompts(dir.path()), ["hi"]);
+        wait_for_method(dir.path(), "session/cancel").await;
     }
 }

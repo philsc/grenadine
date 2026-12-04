@@ -90,7 +90,7 @@ rust_test(
     name = "server_test",
     size = "small",
     crate = ":server_lib",
-    data = ["//grenadine/testing:fake_devin"],
-    env = {"FAKE_DEVIN": "$(rootpath //grenadine/testing:fake_devin)"},
+    data = ["//grenadine/testing:fake_acp"],
+    env = {"FAKE_ACP": "$(rootpath //grenadine/testing:fake_acp)"},
     deps = all_crate_deps(normal_dev = True),
 )
