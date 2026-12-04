@@ -2761,6 +2761,7 @@ pub fn AgentView(
                                 });
                                 let active_model = reported;
                                 let writing_handoff = Memo::new(move |_| events.with(|e| writes_handoff(e)));
+                                let answered = Memo::new(move |_| events.with(|e| answered(e)));
                                 view! {
                                     {if compact {
                                         view! {
@@ -2791,7 +2792,7 @@ pub fn AgentView(
                                             view! { <ReviewActions session=session /> }.into_any()
                                         } else {
                                             view! {
-                                                <Composer session=session usage=usage active_model=active_model mode=mode model=model writing_handoff=writing_handoff.into() />
+                                                <Composer session=session usage=usage active_model=active_model mode=mode model=model writing_handoff=writing_handoff.into() answered=answered.into() />
                                                 <AgentActions session=session mode=mode model=model show_thinking=show_thinking compact=compact writing_handoff=writing_handoff.into() />
                                             }.into_any()
                                         }}
@@ -5299,6 +5300,40 @@ fn writes_handoff(events: &[Arc<AgentEvent>]) -> bool {
     !writing.is_empty()
 }
 
+/// Whether the running turn has answered and takes no more hints, as
+/// the server decides it: its last answer came after its prompt, and
+/// either every hint sent into it has been settled or the answer failed.
+/// A hint Claude gets after the answer makes the turn go on.
+fn answered(events: &[Arc<AgentEvent>]) -> bool {
+    let mut answered = false;
+    let mut failed = false;
+    let mut outstanding = HashSet::new();
+    for e in events {
+        match &e.kind {
+            AgentEventKind::Prompt(_) => {
+                answered = false;
+                outstanding.clear();
+            }
+            AgentEventKind::Hint { id, .. } => {
+                outstanding.insert(id.as_str());
+            }
+            AgentEventKind::HintDelivered { id } => {
+                outstanding.remove(id.as_str());
+                answered = false;
+            }
+            AgentEventKind::HintDropped { id } => {
+                outstanding.remove(id.as_str());
+            }
+            AgentEventKind::TurnEnded { error, .. } => {
+                answered = true;
+                failed = error.is_some();
+            }
+            _ => {}
+        }
+    }
+    answered && (outstanding.is_empty() || failed)
+}
+
 thread_local! {
     /// The follow-up box on the page for each session that has one, so
     /// that a send that outlives its box can empty the one that took its
@@ -5317,6 +5352,8 @@ fn Composer(
     /// Whether a handoff the user asked for is being written; follow-ups
     /// wait until it is.
     writing_handoff: Signal<bool>,
+    /// Whether the running turn has answered; see `answered`.
+    answered: Signal<bool>,
 ) -> impl IntoView {
     let id = StoredValue::new(session.with_untracked(|s| s.id.clone()));
     let backend = Signal::derive(move || session.with(|s| s.backend));
@@ -5367,7 +5404,8 @@ fn Composer(
 
     // Whether a prompt sent now goes into the running turn as a hint;
     // the server queues it if the turn has ended by then. One starting
-    // with a command is queued, to run as a command.
+    // with a command is queued, to run as a command. So is one sent after
+    // the answer, e.g. while a background subagent asks for approval.
     let steers = move || {
         session.with(|s| {
             s.backend.takes_hints()
@@ -5375,7 +5413,8 @@ fn Composer(
                     s.status,
                     AgentStatus::Running | AgentStatus::AwaitingApproval
                 )
-        }) && prompt.with(|p| leading_command(p).is_none())
+        }) && !answered.get()
+            && prompt.with(|p| leading_command(p).is_none())
     };
 
     // `queue` sends the prompt as a turn of its own, even while a turn
@@ -5647,6 +5686,49 @@ mod tests {
         let seqs: Vec<_> = shown(&events).iter().filter_map(|e| e.seq).collect();
         assert_eq!(seqs, [1, 5, 6, 7, 8, 3]);
         assert_eq!(hints(&events).len(), 3);
+    }
+
+    /// A turn takes hints until its answer, unless a hint it hasn't got
+    /// yet keeps it going, and again once a late hint resumes it.
+    #[test]
+    fn answered_follows_the_turn_and_its_hints() {
+        let event = |kind| {
+            Arc::new(AgentEvent {
+                seq: None,
+                at: None,
+                kind,
+            })
+        };
+        let ended = |error: Option<&str>| {
+            event(AgentEventKind::TurnEnded {
+                error: error.map(Into::into),
+                cost: None,
+            })
+        };
+        let hint = |id: &str| {
+            event(AgentEventKind::Hint {
+                id: id.into(),
+                prompt: "p".into(),
+                images: Vec::new(),
+                attachments: Vec::new(),
+            })
+        };
+        let mut events = vec![event(AgentEventKind::Prompt("go".into()))];
+        assert!(!answered(&events));
+        events.push(hint("h"));
+        events.push(ended(None));
+        // Claude hasn't got the hint yet, so the turn goes on.
+        assert!(!answered(&events));
+        events.push(event(AgentEventKind::HintDelivered { id: "h".into() }));
+        assert!(!answered(&events));
+        events.push(ended(None));
+        assert!(answered(&events));
+        events.push(event(AgentEventKind::Prompt("next".into())));
+        assert!(!answered(&events));
+        events.push(hint("i"));
+        events.push(ended(Some("boom")));
+        // A failed answer closes the turn even with a hint outstanding.
+        assert!(answered(&events));
     }
 
     #[test]
