@@ -506,7 +506,7 @@ case " $* " in
   echo '{{"type":"control_response","response":{{"request_id":"models","response":{{"models":[{{"value":"claude-test","displayName":"Test","description":""}}]}}}}}}'
   ;;
 *)
-  cat > /dev/null
+  head -n 1 > /dev/null
   echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"The cache is the culprit."}}]}},"parent_tool_use_id":null}}'
   echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
   ;;

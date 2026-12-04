@@ -2472,6 +2472,25 @@ impl Db {
         .collect()
     }
 
+    /// The events of the hints the user steered turns with, in every
+    /// session's transcript, by session id and in order: sent, then
+    /// delivered or dropped.
+    pub fn hint_events(&self) -> Result<Vec<(String, AgentEventKind)>> {
+        let conn = self.conn();
+        // As in `approval_events`.
+        let mut stmt = conn.prepare(
+            r#"SELECT agent_id, event FROM agent_events
+             WHERE event LIKE '{"hint%'
+             ORDER BY agent_id, seq"#,
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, json) = row?;
+            Ok((id, serde_json::from_str(&json)?))
+        })
+        .collect()
+    }
+
     /// The events of the handoffs the user asked for, in every session's
     /// transcript, by session id and in order: requested, proposed and
     /// failed.

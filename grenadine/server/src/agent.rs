@@ -24,7 +24,7 @@ use grenadine_core::api::{
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::claude;
 use crate::devin;
@@ -570,6 +570,9 @@ struct Live {
     running: bool,
     /// Stops the current turn.
     stopper: Option<Stopper>,
+    /// Takes hints into the current turn, while its backend can take
+    /// them; see `Agents::open_hints`.
+    hints: Option<mpsc::UnboundedSender<Hint>>,
     /// The user stopped the current turn.
     interrupted: bool,
     /// The agent has answered, and its process goes on for a background
@@ -595,6 +598,20 @@ struct Live {
     answered_handoffs: HashSet<String>,
 }
 
+/// What the user sent to steer a running turn: a prompt with the names
+/// of its images and its attached files, and the mode and model it would
+/// have gone with as a turn of its own.
+#[derive(Debug)]
+pub struct Hint {
+    pub prompt: String,
+    pub images: Vec<String>,
+    pub attachments: Vec<Attachment>,
+    /// The turn it steers can't change its mode or model, but a hint
+    /// that comes too late for it is queued with these.
+    pub mode: PermissionMode,
+    pub model: Option<String>,
+}
+
 /// A prompt with the names of its images and its attached files, and the
 /// mode and model its turn goes with.
 struct Queued {
@@ -612,6 +629,23 @@ struct Queued {
 }
 
 impl Live {
+    /// Queues `hint` with the mode and model the user sent it with,
+    /// unless the user stopped the turn.
+    fn requeue(&mut self, hint: Hint) {
+        if self.interrupted {
+            return;
+        }
+        self.queue.push_back(Queued {
+            prompt: hint.prompt,
+            images: hint.images,
+            attachments: hint.attachments,
+            mode: hint.mode,
+            model: hint.model,
+            prepare: false,
+            from_user: true,
+        });
+    }
+
     fn new() -> Live {
         Live {
             events: broadcast::channel(1024).0,
@@ -619,6 +653,7 @@ impl Live {
             queue: VecDeque::new(),
             running: false,
             stopper: None,
+            hints: None,
             interrupted: false,
             background: false,
             pending: HashMap::new(),
@@ -1181,6 +1216,14 @@ impl Agents {
         }
     }
 
+    /// Lets the user's prompts go into the current turn as hints, which
+    /// the receiver gets, until `close_hints`.
+    pub fn open_hints(&self, id: &str) -> mpsc::UnboundedReceiver<Hint> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.with_live(id, |l| l.hints = Some(tx));
+        rx
+    }
+
     /// Whether the user stopped the current turn.
     pub fn interrupted(&self, id: &str) -> bool {
         self.with_live(id, |l| l.interrupted)
@@ -1433,6 +1476,7 @@ pub async fn create_session(
         attachments,
         req.permission_mode,
         req.model,
+        true,
     );
     Ok(session)
 }
@@ -1659,9 +1703,12 @@ pub fn is_busy(state: &State, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Queues a prompt the user wrote, with the images `save_images` saved
-/// for it and the files `attachments::claim` claimed for it. While a
-/// handoff is being written, it waits for the handoff.
+/// Sends a prompt the user wrote, with the images `save_images` saved
+/// for it and the files `attachments::claim` claimed for it. Unless
+/// `queue` is set or it starts with a command, it goes into the running
+/// turn as a hint, if the turn takes hints. Otherwise it's queued, and while a handoff is being
+/// written, it waits for the handoff.
+#[allow(clippy::too_many_arguments)]
 pub fn send_with_files(
     state: &Arc<State>,
     id: &str,
@@ -1670,7 +1717,37 @@ pub fn send_with_files(
     attachments: Vec<Attachment>,
     mode: PermissionMode,
     model: Option<String>,
+    queue: bool,
 ) {
+    let hint = Hint {
+        prompt,
+        images,
+        attachments,
+        mode,
+        model,
+    };
+    // A command runs only as a prompt of its own: in a hint, the agent
+    // would take it for text.
+    let hint = if queue || leading_command(&hint.prompt).is_some() {
+        hint
+    } else {
+        // The turn's backend takes it from here, or the hint is back.
+        let refused = state.agents.with_live(id, |l| match &l.hints {
+            Some(tx) if !l.interrupted => tx.send(hint).err().map(|e| e.0),
+            _ => Some(hint),
+        });
+        let Some(hint) = refused else {
+            return;
+        };
+        hint
+    };
+    let Hint {
+        prompt,
+        images,
+        attachments,
+        mode,
+        model,
+    } = hint;
     enqueue(
         state,
         id,
@@ -1788,10 +1865,31 @@ pub fn remove_orphaned_session_dirs(db: &crate::db::Db, dir: &Path) -> Result<()
     Ok(())
 }
 
+/// Takes the session's running turn's hints away from the user, and
+/// returns the ones `hints` hasn't got yet to the queue, as prompts of
+/// their own, with the mode and model the user sent them with. Those of
+/// a turn the user stopped go with the queue.
+pub fn close_hints(state: &State, id: &str, hints: &mut mpsc::UnboundedReceiver<Hint>) {
+    state.agents.with_live(id, |l| {
+        l.hints = None;
+        while let Ok(hint) = hints.try_recv() {
+            l.requeue(hint);
+        }
+    });
+    hints.close();
+}
+
+/// Queues a hint the current turn couldn't take, so that it runs as the
+/// next turn instead of being lost.
+pub fn requeue_hint(state: &State, id: &str, hint: Hint) {
+    state.agents.with_live(id, |l| l.requeue(hint));
+}
+
 /// Stops the current turn and drops the queued prompts.
 pub fn interrupt(state: &State, id: &str) {
     let (stopper, pending) = state.agents.with_live(id, |l| {
         l.queue.clear();
+        l.hints = None;
         l.interrupted = l.running;
         (l.stopper.clone(), std::mem::take(&mut l.pending))
     });
@@ -1989,6 +2087,27 @@ pub fn expire_orphaned_approvals(state: &State) -> Result<()> {
     }
     for (session, tool_use) in open {
         expire_approval(state, &session, &tool_use);
+    }
+    Ok(())
+}
+
+/// Drops the hints the transcripts still show as on their way to the
+/// agent: the turns they were sent into ended with the server.
+pub fn drop_orphaned_hints(state: &State) -> Result<()> {
+    let mut open: Vec<(String, String)> = Vec::new();
+    for (session, kind) in state.db.hint_events()? {
+        match kind {
+            AgentEventKind::Hint { id, .. } => open.push((session, id)),
+            AgentEventKind::HintDelivered { id } | AgentEventKind::HintDropped { id } => {
+                open.retain(|(s, o)| !(*s == session && *o == id));
+            }
+            _ => {}
+        }
+    }
+    for (session, hint) in open {
+        if let Err(e) = emit(state, &session, AgentEventKind::HintDropped { id: hint }) {
+            tracing::warn!("agent {session}: {e:#}");
+        }
     }
     Ok(())
 }
@@ -2356,6 +2475,7 @@ async fn run(state: Arc<State>, id: String) {
         };
         let interrupted = state.agents.with_live(&id, |l| {
             l.stopper = None;
+            l.hints = None;
             l.turn = None;
             l.background = false;
             l.interrupted
@@ -4687,6 +4807,12 @@ impl<'a> TurnSink<'a> {
         }
     }
 
+    /// The agent got a hint and works on: whether the turn ended is up
+    /// to its next result, even when it answered already.
+    pub fn resumed(&mut self) {
+        self.ended = None;
+    }
+
     /// Adds what the turn's process has cost since it was last billed to
     /// the session's cost; `total` is the process's total so far. A total
     /// below what's billed already takes nothing back.
@@ -5379,7 +5505,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         let script = format!(
             r#"#!/bin/sh
 echo "$*" >> {log}
-cat >> {log}
+head -n 1 >> {log}
 echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
 "#,
@@ -5409,6 +5535,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             Vec::new(),
             PermissionMode::from("auto"),
             None,
+            false,
         );
         let events = wait_for_turns(&state, id, 2).await;
         assert!(
@@ -5453,7 +5580,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let script = format!(
             r#"#!/bin/sh
 echo "$*" >> {log}
-cat >> {log}
+head -n 1 >> {log}
 echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
 "#,
@@ -5463,9 +5590,15 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let session = start(&state, "plain text").await;
         let id = &session.id;
         let first = std::fs::read_to_string(&log).unwrap();
-        // Without attachments, claude may read nothing beyond its own
-        // directory.
-        assert!(!first.contains("Read(/"), "{first}");
+        // Without attachments yet, claude may still read the session's
+        // own attachments, which a hint can bring mid-turn, and nothing
+        // else beyond its own directory.
+        let rule = format!(
+            "--allowedTools Read(/{}/**)",
+            state.agents.attachments().join(id).display()
+        );
+        assert!(first.contains(&rule), "{first}");
+        assert_eq!(first.matches("Read(/").count(), 1, "{first}");
         std::fs::remove_file(&log).unwrap();
 
         let bytes = futures::stream::iter([Ok::<_, std::io::Error>(
@@ -5491,6 +5624,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             files.clone(),
             PermissionMode::from("auto"),
             None,
+            false,
         );
         let events = wait_for_turns(&state, id, 2).await;
         assert!(
@@ -5529,8 +5663,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
     /// Reads the prompt's text from the stream-json message on stdin into
     /// `$prompt`, for fake claudes in shell. Escaped quotes are
     /// unescaped; newlines stay escaped, so match single-line text.
-    const READ_PROMPT: &str =
-        r#"prompt=$(sed -n 's/.*"text":"\(\(\\.\|[^\\"]\)*\)".*/\1/p' | sed 's/\\"/"/g')"#;
+    const READ_PROMPT: &str = r#"prompt=$(head -n 1 | sed -n 's/.*"text":"\(\(\\.\|[^\\"]\)*\)".*/\1/p' | sed 's/\\"/"/g')"#;
 
     /// A terminal-only session gets its worktree and a terminal but no
     /// turn. Its first prompt titles it and starts the agent there, told
@@ -5610,6 +5743,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
                 Vec::new(),
                 PermissionMode::from("auto"),
                 None,
+                false,
             )
         };
         user("Fix the build\nIt's red.");
@@ -5912,7 +6046,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Hi there"
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let script = r#"#!/bin/sh
-cat > /dev/null
+head -n 1 > /dev/null
 echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"First"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.25}'
@@ -5969,7 +6103,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let script = r#"#!/bin/sh
-cat > /dev/null
+head -n 1 > /dev/null
 echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test","slash_commands":["foo","doctor"],"skills":["foo","bar"],"terminal_slash_commands":["doctor"]}'
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.25}'
 "#;
@@ -6220,7 +6354,7 @@ sleep 3
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let script = r#"#!/bin/sh
-cat > /dev/null
+head -n 1 > /dev/null
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Started"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.25}'
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -6266,7 +6400,7 @@ done
         let log = dir.path().join("log");
         let script = format!(
             r#"#!/bin/sh
-cat > /dev/null
+head -n 1 > /dev/null
 echo "$(pwd) $(ls -A | wc -l) $(git rev-parse --is-inside-work-tree 2>/dev/null || echo none)" >> {log}
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"","total_cost_usd":0.25}}'
 "#,
@@ -6363,7 +6497,7 @@ case " $* " in
   echo '{{"type":"control_response","response":{{"request_id":"models","response":{{"models":[{{"value":"claude-test","displayName":"Test","description":""}}]}}}}}}'
   ;;
 *)
-  cat > /dev/null
+  head -n 1 > /dev/null
   echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
   ;;
 esac
@@ -6447,7 +6581,7 @@ case " $* " in
   echo '{{"type":"control_response","response":{{"request_id":"models","response":{{"models":[{{"value":"claude-test","displayName":"Test","description":""}}]}}}}}}'
   ;;
 *)
-  cat > /dev/null
+  head -n 1 > /dev/null
   echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
   ;;
 esac
@@ -6505,7 +6639,7 @@ case " $* " in
   ;;
 *)
   echo "$*" >> {dir}/turn_args
-  cat > /dev/null
+  head -n 1 > /dev/null
   echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"docker run -d --name e2e pg"}}}}]}},"parent_tool_use_id":null}}'
   echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
   ;;
@@ -6777,7 +6911,7 @@ esac
         let pid_file = dir.path().join("pid");
         let script = format!(
             r#"#!/bin/sh
-cat > /dev/null
+head -n 1 > /dev/null
 setsid sleep 1000 < /dev/null > /dev/null 2>&1 &
 echo $! > {pid}
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
@@ -7008,7 +7142,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let state = state_with_claude(
             &fx,
             dir.path(),
-            "#!/bin/sh\ntrap 'echo stopped >&2; exit 0' INT\ncat >/dev/null\nwhile :; do sleep 0.05; done\n",
+            "#!/bin/sh\ntrap 'echo stopped >&2; exit 0' INT\nhead -n 1 >/dev/null\nwhile :; do sleep 0.05; done\n",
         );
         let session = create(
             &state,
@@ -7054,6 +7188,432 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(session.status, AgentStatus::Interrupted);
     }
 
+    /// Starts a Claude session in `owner/name` with the prompt "go".
+    async fn hinted_session(state: &Arc<State>) -> AgentSession {
+        create(
+            state,
+            NewAgent {
+                terminal_only: false,
+                backend: AgentBackend::Claude,
+                repo: "owner/name".into(),
+                pr: None,
+                prompt: "go".into(),
+                permission_mode: PermissionMode::from("auto"),
+                model: None,
+                images: Vec::new(),
+                attachments: Vec::new(),
+                draft: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Waits until `ready` holds for the session's live state.
+    async fn wait_for_live(state: &State, id: &str, ready: impl Fn(&Live) -> bool) {
+        for _ in 0..750 {
+            if state.agents.with_live(id, |l| ready(l)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the session never got there");
+    }
+
+    fn hint(state: &Arc<State>, id: &str, prompt: &str) {
+        send_with_files(
+            state,
+            id,
+            prompt.into(),
+            Vec::new(),
+            Vec::new(),
+            PermissionMode::from("auto"),
+            None,
+            false,
+        );
+    }
+
+    /// A prompt sent while a Claude turn runs goes into it: Claude gets it
+    /// on its stdin, with a uuid that it echoes once it has it.
+    #[tokio::test]
+    async fn steers_a_running_turn_with_a_hint() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{{}}}}]}},"parent_tool_use_id":null}}'
+read -r hint
+echo "$hint" > {log}
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":"done","is_error":false}}]}},"parent_tool_use_id":null}}'
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+"#,
+            log = log.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        hint(&state, &session.id, "use the other file");
+        let transcript = wait_for_turns(&state, &session.id, 1).await;
+
+        let id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, prompt, .. } if prompt == "use the other file" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        // It shows where Claude got it, after the tool's result.
+        let delivered = transcript
+            .iter()
+            .position(|e| *e == AgentEventKind::HintDelivered { id: id.clone() })
+            .expect("the hint wasn't delivered");
+        let result = transcript
+            .iter()
+            .position(|e| matches!(e, AgentEventKind::ToolResult { .. }))
+            .unwrap();
+        assert!(result < delivered, "{transcript:?}");
+        // One turn, and the hint didn't make another.
+        let prompts = transcript
+            .iter()
+            .filter(|e| matches!(e, AgentEventKind::Prompt(_)))
+            .count();
+        assert_eq!(prompts, 1);
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(sent.contains(&format!(r#""uuid":"{id}""#)), "{sent}");
+        assert!(sent.contains("use the other file"), "{sent}");
+        let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Idle);
+    }
+
+    /// Once the agent has answered, its turn takes no more hints, even
+    /// while its process goes on: a prompt sent then is a turn of its own.
+    #[tokio::test]
+    async fn a_prompt_after_the_answer_is_queued() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo "$prompt" >> {log}
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+# Its stdin closes after the answer.
+read -r more && echo "more: $more" >> {log}
+sleep 0.5
+"#,
+            log = log.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        for _ in 0..750 {
+            let answered = state
+                .db
+                .agent_events(&session.id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, AgentEventKind::TurnEnded { .. }));
+            if answered {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        hint(&state, &session.id, "and then");
+        let transcript = wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            transcript.contains(&AgentEventKind::Prompt("and then".into())),
+            "{transcript:?}"
+        );
+        assert!(
+            !transcript
+                .iter()
+                .any(|e| matches!(e, AgentEventKind::Hint { .. })),
+            "{transcript:?}"
+        );
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(!sent.contains("more:"), "{sent}");
+    }
+
+    /// A prompt that starts with a command is queued even while a turn
+    /// takes hints: in a hint, the agent would take it for text.
+    #[tokio::test]
+    async fn a_command_sent_mid_turn_is_queued() {
+        let state = crate::sync::test_state();
+        let id = "s";
+        let mut hints = state.agents.open_hints(id);
+        state.agents.with_live(id, |l| l.running = true);
+        hint(&state, id, "/compact now");
+        assert!(hints.try_recv().is_err());
+        let queued = state.agents.with_live(id, |l| {
+            l.queue.iter().map(|q| q.prompt.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(queued, ["/compact now"]);
+    }
+
+    /// After a failed answer, Claude may not go on to a hint it hasn't
+    /// got: its stdin closes, so it exits rather than waiting, and the
+    /// hint is dropped.
+    #[tokio::test]
+    async fn a_failed_answer_drops_a_hint_claude_never_got() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},"parent_tool_use_id":null}'
+read -r hint
+echo '{"type":"result","subtype":"error_max_turns","is_error":true}'
+# Only exits once its stdin closes.
+while read -r more; do :; done
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        hint(&state, &session.id, "use the other file");
+        let transcript = wait_for_turns(&state, &session.id, 1).await;
+        let id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDropped { id }),
+            "{transcript:?}"
+        );
+        let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Failed);
+    }
+
+    /// A hint Claude gets after its answer starts a turn of its own: a
+    /// process that exits before that turn's answer failed it.
+    #[tokio::test]
+    async fn a_late_hint_s_turn_must_end() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},"parent_tool_use_id":null}'
+read -r hint
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+echo '{"type":"user","message":{"role":"user","content":"x"},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}'
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        hint(&state, &session.id, "use the other file");
+        let transcript = wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            transcript
+                .iter()
+                .any(|e| matches!(e, AgentEventKind::HintDelivered { .. })),
+            "{transcript:?}"
+        );
+        assert!(
+            matches!(transcript.last(), Some(AgentEventKind::Error(_))),
+            "{transcript:?}"
+        );
+        let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Failed);
+    }
+
+    /// A hint that comes too late for its turn is queued with the mode
+    /// and model the user sent it with, not the turn's.
+    #[tokio::test]
+    async fn a_closed_hint_keeps_its_mode_and_model() {
+        let state = crate::sync::test_state();
+        let id = "s";
+        let mut hints = state.agents.open_hints(id);
+        state.agents.with_live(id, |l| {
+            l.turn = Some((PermissionMode::from("auto"), Some("turn-model".into())));
+        });
+        send_with_files(
+            &state,
+            id,
+            "later".into(),
+            Vec::new(),
+            Vec::new(),
+            PermissionMode::plan(),
+            Some("hint-model".into()),
+            false,
+        );
+        close_hints(&state, id, &mut hints);
+        let queued = state.agents.with_live(id, |l| {
+            l.queue
+                .iter()
+                .map(|q| (q.prompt.clone(), q.mode.clone(), q.model.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            queued,
+            [(
+                "later".to_owned(),
+                PermissionMode::plan(),
+                Some("hint-model".to_owned())
+            )]
+        );
+    }
+
+    /// A hint bigger than a pipe holds is written while Claude's output is
+    /// still read: Claude writing more than a pipe holds before it reads
+    /// the hint mustn't leave both sides waiting on each other.
+    #[tokio::test]
+    async fn a_large_hint_doesn_t_block_claude_s_output() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+while [ ! -e {go} ]; do sleep 0.02; done
+i=0
+while [ $i -lt 4000 ]; do
+  echo '{{"type":"stream_event","event":{{"type":"ping"}},"parent_tool_use_id":null,"padding":"................................"}}'
+  i=$((i+1))
+done
+read -r hint
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+"#,
+            go = go.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        // Several times what a pipe holds, as is Claude's output above.
+        let big = "x".repeat(400_000);
+        hint(&state, &session.id, &big);
+        // The hint's write is under way, filling Claude's stdin, before
+        // Claude starts filling its stdout.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::write(&go, "").unwrap();
+        let transcript = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            wait_for_turns(&state, &session.id, 1),
+        )
+        .await
+        .expect("the turn never ended");
+        let id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, prompt, .. } if *prompt == big => Some(id.clone()),
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDelivered { id }),
+            "the hint wasn't delivered"
+        );
+    }
+
+    /// A hint Claude can't be sent, here because it closed its stdin, is
+    /// queued as the next turn rather than lost.
+    #[tokio::test]
+    async fn a_hint_that_can_t_be_written_is_queued() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+trap 'exit 0' INT
+read -r prompt
+exec 0<&-
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+while :; do sleep 0.05; done
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        send_with_files(
+            &state,
+            &session.id,
+            "keep me".into(),
+            Vec::new(),
+            Vec::new(),
+            PermissionMode::plan(),
+            Some("hint-model".into()),
+            false,
+        );
+        wait_for_live(&state, &session.id, |l| !l.queue.is_empty()).await;
+        let queued = state.agents.with_live(&session.id, |l| {
+            l.queue
+                .iter()
+                .map(|q| (q.prompt.clone(), q.mode.clone(), q.model.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            queued,
+            [(
+                "keep me".to_owned(),
+                PermissionMode::plan(),
+                Some("hint-model".to_owned())
+            )]
+        );
+        interrupt(&state, &session.id);
+        let transcript = wait_for_turns(&state, &session.id, 1).await;
+        // It was never shown as a hint.
+        assert!(
+            !transcript
+                .iter()
+                .any(|e| matches!(e, AgentEventKind::Hint { .. })),
+            "{transcript:?}"
+        );
+    }
+
+    /// Stopping a turn drops the hints Claude hasn't got yet.
+    #[tokio::test]
+    async fn stopping_drops_an_undelivered_hint() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+trap 'exit 0' INT
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+read -r hint
+echo got > "$0.hint"
+while :; do sleep 0.05; done
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_live(&state, &session.id, |l| l.hints.is_some()).await;
+        hint(&state, &session.id, "too late");
+        let marker = dir.path().join("claude.hint");
+        for _ in 0..750 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        interrupt(&state, &session.id);
+        let transcript = wait_for_turns(&state, &session.id, 1).await;
+        let id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDropped { id }),
+            "{transcript:?}"
+        );
+        // Nor does it come back as a turn of its own.
+        assert!(
+            !transcript.contains(&AgentEventKind::Prompt("too late".into())),
+            "{transcript:?}"
+        );
+    }
+
     /// Shutting down stops the running turns, which then count as
     /// interrupted rather than failed, and starts none of the queued ones.
     #[tokio::test]
@@ -7064,7 +7624,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let state = state_with_claude(
             &fx,
             dir.path(),
-            "#!/bin/sh\ntrap 'exit 1' INT\ncat >/dev/null\nwhile :; do sleep 0.05; done\n",
+            "#!/bin/sh\ntrap 'exit 1' INT\nhead -n 1 >/dev/null\nwhile :; do sleep 0.05; done\n",
         );
         let session = create(
             &state,

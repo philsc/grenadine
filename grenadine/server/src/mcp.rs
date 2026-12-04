@@ -1924,6 +1924,45 @@ mod tests {
         assert_eq!(state.db.agent_events(ID).unwrap().len(), 8);
     }
 
+    /// After a restart, the hints the transcript leaves on their way to
+    /// the agent are dropped: their turns ended with the server.
+    #[tokio::test]
+    async fn a_restart_drops_the_hints_left_undelivered() {
+        let state = state();
+        let hint = |id: &str| AgentEventKind::Hint {
+            id: id.into(),
+            prompt: "p".into(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+        };
+        for kind in [
+            hint("delivered"),
+            AgentEventKind::HintDelivered {
+                id: "delivered".into(),
+            },
+            hint("dropped"),
+            AgentEventKind::HintDropped {
+                id: "dropped".into(),
+            },
+            hint("open"),
+        ] {
+            state.db.append_agent_event(ID, &kind, 0).unwrap();
+        }
+        agent::drop_orphaned_hints(&state).unwrap();
+        let after: Vec<_> = state
+            .db
+            .agent_events(ID)
+            .unwrap()
+            .into_iter()
+            .skip(5)
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(after, [AgentEventKind::HintDropped { id: "open".into() }]);
+        // A second restart finds nothing left to drop.
+        agent::drop_orphaned_hints(&state).unwrap();
+        assert_eq!(state.db.agent_events(ID).unwrap().len(), 6);
+    }
+
     /// Mapping a commit to the session's source PR asks to replace that
     /// PR's commits rather than to stack on it.
     #[tokio::test]

@@ -1741,6 +1741,16 @@ impl AgentBackend {
         }
     }
 
+    /// Whether a prompt can go into a running turn as a hint, which
+    /// Claude Code takes at its next step. ACP, which Devin and
+    /// Antigravity speak, can't take one.
+    pub fn takes_hints(self) -> bool {
+        match self {
+            AgentBackend::Claude => true,
+            AgentBackend::Devin | AgentBackend::Antigravity => false,
+        }
+    }
+
     /// The unit the backend reports costs in.
     pub fn cost_unit(self) -> CostUnit {
         match self {
@@ -2041,6 +2051,11 @@ pub struct AgentMessage {
     /// files the agent reads from disk.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// Queue the prompt as a turn of its own. Otherwise, a prompt sent
+    /// while a turn runs goes into that turn as a hint where the backend
+    /// can take one, and is queued where it can't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue: bool,
 }
 
 /// An image sent with a prompt.
@@ -2444,6 +2459,24 @@ pub enum AgentEventKind {
     /// terminal for the user to work in. Its first prompt starts the
     /// agent.
     TerminalOnly,
+    /// The user steered the running turn: the agent gets this prompt
+    /// while it works, at its next step. A `HintDelivered` or
+    /// `HintDropped` with the same id follows.
+    Hint {
+        id: String,
+        prompt: String,
+        /// The images sent with it, by their names under
+        /// `/api/agents/{id}/images/`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+        /// The files sent with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+    },
+    /// The agent got the hint `id`; it goes on from here with it.
+    HintDelivered { id: String },
+    /// The turn ended before the agent got the hint `id`.
+    HintDropped { id: String },
 }
 
 /// How a task that a tool call started went.
