@@ -1365,8 +1365,8 @@ async fn permission(
     });
     acp.respond(&rpc_id, permission_outcome(option));
     // The agent applies the answered option first, so a follow-up
-    // set_mode sent now lands after it. Its response arrives under an id nothing
-    // waits on, which the turn ignores.
+    // set_mode sent now lands after it. Its response arrives under an id
+    // nothing waits on, which the turn ignores.
     if let (Some(mode), Some(session)) = (follow_up, session) {
         acp.request(
             "session/set_mode",
