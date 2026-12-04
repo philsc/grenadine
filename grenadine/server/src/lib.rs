@@ -3,6 +3,7 @@
 //! The binary in main.rs embeds the web UI's files and calls [`run`]. They
 //! live apart so that this crate compiles while the UI's WebAssembly does.
 
+mod acp;
 mod agent;
 mod api;
 pub mod assets;

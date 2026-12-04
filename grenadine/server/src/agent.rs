@@ -9847,7 +9847,7 @@ pub(crate) mod devin_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::devin::{fake, fake_log};
+    use crate::acp::{fake, fake_log};
 
     /// A state whose agents run `devin` as devin.
     pub(crate) fn state_with_devin(
@@ -10408,7 +10408,7 @@ pub(crate) mod devin_tests {
 mod devin_job_tests {
     use super::devin_tests::{state_with_devin, wait_for_turns};
     use super::*;
-    use crate::devin::{fake, fake_log};
+    use crate::acp::{fake, fake_log};
     use serde_json::json;
 
     /// A fake devin whose prompts that contain `matching` reply with

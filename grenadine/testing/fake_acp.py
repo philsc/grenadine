@@ -1,6 +1,6 @@
-"""Stands in for `devin acp` in tests: it speaks the Agent Client
-Protocol (JSON-RPC 2.0, one message per line) over stdio the way Devin
-does, and plays the scenario `--scenario` names, a JSON file:
+"""Stands in for an agent that speaks the Agent Client Protocol, like
+`devin acp`, in tests: it speaks ACP (JSON-RPC 2.0, one message per line)
+over stdio, and plays the scenario `--scenario` names, a JSON file:
 
 - `log`: where every line the client sends is appended.
 - `session_id`: what session/new answers with.
@@ -50,7 +50,7 @@ def log(line):
 
 
 if "plan_file" in scenario:
-    # Another fake Devin, e.g. the one the server starts to list models,
+    # Another fake agent, e.g. the one the server starts to list models,
     # can write the file while the server reads it for a session's plan.
     # Replacing it in one step means it's never read empty.
     path = scenario["plan_file"]["path"]

@@ -63,7 +63,7 @@ expect.set_options(timeout=15_000)
 
 
 def devin_scenario(tmp: Path) -> dict:
-    """What the fake `devin acp` (//grenadine/testing:fake_devin) plays: a
+    """What the fake `devin acp` (//grenadine/testing:fake_acp) plays: a
     turn that asks to run a command with Devin's options, a question when
     the prompt asks for one, and in plan mode a plan from a plan file with
     front matter. Resuming a session replays an answer, which the
@@ -780,8 +780,8 @@ class ServerTestCase(unittest.TestCase):
         scenario = tmp / "devin_scenario.json"
         scenario.write_text(json.dumps(devin_scenario(tmp)))
         devin = bin_dir / "devin"
-        fake_devin = Path(os.environ["FAKE_DEVIN"]).absolute()
-        devin.write_text(f'#!/bin/sh\nexec {fake_devin} --scenario={scenario} "$@"\n')
+        fake_acp = Path(os.environ["FAKE_ACP"]).absolute()
+        devin.write_text(f'#!/bin/sh\nexec {fake_acp} --scenario={scenario} "$@"\n')
         devin.chmod(0o755)
 
         # The skills a prompt is offered before any session listed its
