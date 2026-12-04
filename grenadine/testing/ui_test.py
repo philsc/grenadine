@@ -9300,7 +9300,7 @@ class AgentTest(ServerTestCase):
         self.page.emulate_media(color_scheme="dark")
         expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
         answer.hover()
-        expect(answer).to_have_css("background-color", "rgb(83, 155, 245)")
+        expect(answer).to_have_css("background-color", "rgb(49, 109, 202)")
         expect(answer).to_have_css("color", "rgb(255, 255, 255)")
 
     def test_question_times(self) -> None:
