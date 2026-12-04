@@ -1909,6 +1909,23 @@ pub struct AgentBackendInfo {
 #[serde(transparent)]
 pub struct PermissionMode(String);
 
+/// The prompt that answers an agent's plan when no permission request
+/// asks about it: an approval, with the user's notes, or their feedback,
+/// which without any keeps the agent planning. The page answers a plan
+/// that no turn waits for with it, and a turn whose agent ended its prompt
+/// at a plan sends it as the next prompt, so both tell the agent the same.
+pub fn plan_answer(allow: bool, message: Option<&str>) -> String {
+    match (allow, message) {
+        (true, Some(m)) => format!(
+            "I approve the plan. Carry it out, keeping the following in mind:\n\n{}",
+            m.trim()
+        ),
+        (true, None) => "I approve the plan. Carry it out.".to_owned(),
+        (false, Some(m)) => m.to_owned(),
+        (false, None) => "Keep planning.".to_owned(),
+    }
+}
+
 impl PermissionMode {
     pub fn new(mode: impl Into<String>) -> PermissionMode {
         PermissionMode(mode.into())

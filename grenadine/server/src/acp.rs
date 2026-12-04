@@ -1321,20 +1321,12 @@ struct PlanAnswer {
 /// to answer its plan: the approval, with the mode to go on in and the
 /// user's notes, or their feedback, which keeps the agent planning. `None`
 /// for an unattended review, whose denial as a prompt would only have the
-/// agent ask again. The wording is the one the page answers a plan with
-/// that no turn waits for.
+/// agent ask again.
 fn plan_answer(state: &State, id: &str, d: Decision) -> Option<PlanAnswer> {
     let message = d.message.filter(|m| !m.trim().is_empty());
     if d.allow {
-        let prompt = match message {
-            Some(m) => format!(
-                "I approve the plan. Carry it out, keeping the following in mind:\n\n{}",
-                m.trim()
-            ),
-            None => "I approve the plan. Carry it out.".to_owned(),
-        };
         return Some(PlanAnswer {
-            prompt,
+            prompt: grenadine_core::api::plan_answer(true, message.as_deref()),
             mode: d.mode,
         });
     }
@@ -1343,7 +1335,7 @@ fn plan_answer(state: &State, id: &str, d: Decision) -> Option<PlanAnswer> {
         Ok(Some(s)) if s.kind == SessionKind::AutoReview
     );
     (!review).then(|| PlanAnswer {
-        prompt: message.unwrap_or_else(|| "Keep planning.".to_owned()),
+        prompt: grenadine_core::api::plan_answer(false, message.as_deref()),
         mode: None,
     })
 }

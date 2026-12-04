@@ -92,13 +92,18 @@ impl Backend for Antigravity {
 /// How long listing the models may take.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The first agy release with `acp`.
+const FIRST_ACP: (u64, u64) = (1, 5);
+
 /// The models Antigravity offers, from `agy models`, which prints each as
 /// its id, a tab and its name. They come with their thinking level, e.g.
-/// `gemini-4-neon-high`.
+/// `gemini-4-neon-high`. An agy from before `acp` offers none, though its
+/// `models` works all the same.
 async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
     // It runs where nothing of anyone else's is loaded from.
     let dir = crate::agent::private_dir()
         .context("can't create a directory for listing Antigravity's models")?;
+    check_version(exe, dir.path()).await?;
     let output = tokio::process::Command::new(exe)
         .arg("models")
         .current_dir(dir.path())
@@ -122,6 +127,40 @@ async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
         bail!("agy models listed no models ({}):\n{said}", output.status);
     }
     Ok(models)
+}
+
+/// Fails for an agy from before `acp`, as `agy --version` says, e.g.
+/// `1.2.15`. A version it doesn't say, or that can't be read, is let
+/// through, and `models` or `acp` says what's wrong instead.
+async fn check_version(exe: &Path, dir: &Path) -> Result<()> {
+    let output = tokio::process::Command::new(exe)
+        .arg("--version")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(output)) = tokio::time::timeout(LIST_TIMEOUT, output).await else {
+        return Ok(());
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout.trim();
+    if output.status.success()
+        && let Some(v) = parse_version(version)
+        && v < FIRST_ACP
+    {
+        bail!(
+            "agy {version} has no `acp`; Antigravity needs agy {}.{} or newer",
+            FIRST_ACP.0,
+            FIRST_ACP.1
+        );
+    }
+    Ok(())
+}
+
+/// The major and minor version in `agy --version`'s output, its last word.
+fn parse_version(output: &str) -> Option<(u64, u64)> {
+    let mut parts = output.split_whitespace().last()?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// The models in what `agy models` printed; lines that aren't an id, a
@@ -780,6 +819,25 @@ mod tests {
             commands,
             [&json!({"command": ["conversations", "clean", "--yes", "agy-job"]})]
         );
+    }
+
+    /// An agy from before `acp` isn't offered, though its `models` works.
+    #[tokio::test]
+    async fn an_agy_without_acp_offers_no_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = acp::fake(
+            dir.path(),
+            json!({"version": "1.2.15", "models": [{"value": "m", "name": "M"}]}),
+        );
+        let error = list_models(&exe).await.unwrap_err().to_string();
+        assert!(error.contains("agy 1.2.15 has no `acp`"), "{error}");
+    }
+
+    #[test]
+    fn reads_the_version() {
+        assert_eq!(parse_version("1.2.15\n"), Some((1, 2)));
+        assert_eq!(parse_version("agy 1.5.23"), Some((1, 5)));
+        assert_eq!(parse_version("dev"), None);
     }
 
     /// A listing that fails says what agy printed, e.g. that nobody is

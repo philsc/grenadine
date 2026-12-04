@@ -32,6 +32,9 @@ Steps that run out without an `end` leave the prompt running.
 session/cancel answers the running prompt with `cancelled`. In every
 string of a step, `{turn}` becomes an ID unique to the prompt.
 
+With `--version`, it prints the scenario's `version`, else 1.5.23, the
+way `agy --version` does.
+
 Run with a command other than `acp`, it stands in for `agy`'s other
 commands: the command's words are logged as `{"command": [...]}`,
 `models` prints the scenario's `models` the way `agy models` does, or
@@ -48,7 +51,10 @@ import time
 parser = argparse.ArgumentParser()
 parser.add_argument("--scenario", required=True)
 parser.add_argument("command", nargs=argparse.REMAINDER)
-args = parser.parse_args()
+# argparse takes `--version` for an option, not the start of the command.
+args, unknown = parser.parse_known_args()
+if unknown not in ([], ["--version"]):
+    parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 with open(args.scenario) as f:
     scenario = json.load(f)
 
@@ -57,6 +63,10 @@ def log(line):
     with open(scenario["log"], "a") as f:
         f.write(line)
 
+
+if unknown == ["--version"]:
+    print(scenario.get("version", "1.5.23"))
+    sys.exit(0)
 
 if args.command[:1] not in ([], ["acp"]):
     log(json.dumps({"command": args.command}) + "\n")
