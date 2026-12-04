@@ -4767,6 +4767,24 @@ class VersionsTest(ServerTestCase):
         self.assertEqual(modified["added"], added["added"])
         self.assertEqual(modified["removed"], deleted["removed"])
 
+    def test_file_index_cuts_long_paths_at_the_start(self) -> None:
+        self.open(scenarios.FILE_KINDS)
+        link = self.page.locator(".file-index li a").filter(
+            has_text="kinds/modified.txt"
+        )
+        expect(link).to_have_attribute("title", "kinds/modified.txt")
+        # Squeezed into a narrow column, the path is cut at its start, so
+        # its end, the file name, shows.
+        cut = link.evaluate(
+            """a => {
+                a.closest("li").style.gridTemplateColumns = "60px 1fr 120px";
+                const box = a.getBoundingClientRect();
+                const text = a.querySelector("bdi").getBoundingClientRect();
+                return [text.left < box.left, text.right <= box.right + 0.5];
+            }"""
+        )
+        self.assertEqual(cut, [True, True])
+
     def test_file_index_fits_large_counts(self) -> None:
         self.open(scenarios.BIG_COUNTS)
         n = scenarios.BIG_COUNTS_LINES

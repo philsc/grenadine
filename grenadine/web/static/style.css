@@ -1081,10 +1081,13 @@ input[type="text"] {
   gap: 8px;
   align-items: center;
 }
+/* A long path is cut at its start, keeping the file name in view. */
 .file-index a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  direction: rtl;
+  text-align: left;
 }
 .file-index .counts {
   text-align: right;

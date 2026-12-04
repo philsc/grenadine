@@ -501,9 +501,14 @@ pub fn DiffView(
                                 .into_iter()
                                 .map(|f| {
                                     let path = f.change.path().to_owned();
+                                    // The `bdi` keeps the path left to right
+                                    // in the link's right-to-left direction,
+                                    // which cuts a long path at its start.
                                     view! {
                                         <li>
-                                            <a href="#" on:click=move |ev| { ev.prevent_default(); scroll_to(&path) }>{f.change.path().to_owned()}</a>
+                                            <a href="#" title=path.clone() on:click=move |ev| { ev.prevent_default(); scroll_to(&path) }>
+                                                <bdi>{f.change.path().to_owned()}</bdi>
+                                            </a>
                                             {file_index_stats(f.stats(mode), max_added, max_removed)}
                                         </li>
                                     }
