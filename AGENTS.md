@@ -58,7 +58,7 @@ This is the only permitted use of cargo, and only through the Bazel wrapper abov
 
 Reformatting a `Cargo.toml` changes the manifest digest in `cargo-bazel-lock.json`, so rerun `CARGO_BAZEL_REPIN=1 bazel mod tidy` afterwards.
 
-Python packages: edit `requirements.in`, then run `bazel run //:requirements`. `bazel test //:requirements_test` checks that the lock is up to date.
+Python packages: edit `requirements.in`, then run `bazel run //:requirements`. `bazel test //:requirements_test` checks that the lock is up to date. It's tagged `manual` because it needs the network, so `bazel test //...` skips it; run it by hand after changing `requirements.in`.
 
 npm packages: edit `package.json`, then run:
 
