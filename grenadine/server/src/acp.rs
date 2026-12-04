@@ -630,7 +630,7 @@ fn decline(acp: &Arc<Acp>, m: Incoming) -> Result<()> {
 
 /// How long a turn with subagents waits for the turn's whole cost after
 /// the prompt's answer.
-const STOPPED_WAIT: Duration = Duration::from_millis(500);
+const TURN_COST_WAIT: Duration = Duration::from_millis(500);
 
 /// How long listing the models may take.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -729,7 +729,7 @@ struct Updates {
     spent: Option<f64>,
     /// The turn's whole cost as the agent reported it, which counts the
     /// subagents too.
-    stopped: Option<f64>,
+    turn_cost: Option<f64>,
     /// Whether a subagent has reported anything.
     subagents: bool,
 }
@@ -742,7 +742,7 @@ impl Updates {
             thought: String::new(),
             tools: Tools::default(),
             spent: None,
-            stopped: None,
+            turn_cost: None,
             subagents: false,
         }
     }
@@ -750,7 +750,7 @@ impl Updates {
     /// What the turn has cost so far: the agent's total for the turn
     /// once it came, else the root's, and never less than the root's.
     fn total(&self) -> Option<f64> {
-        match (self.stopped, self.spent) {
+        match (self.turn_cost, self.spent) {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
         }
@@ -937,7 +937,7 @@ impl TurnCtx<'_, '_> {
                 if !self.loading
                     && let Some(cost) = self.dialect.turn_cost(&n)
                 {
-                    self.updates.stopped = Some(cost);
+                    self.updates.turn_cost = Some(cost);
                     self.bill()?;
                 }
             }
@@ -1169,10 +1169,10 @@ async fn run_turn(
         .await;
     // With subagents, only the agent's total has the turn's whole cost,
     // and it may come after the prompt's answer.
-    if result.is_ok() && ctx.updates.subagents && ctx.updates.stopped.is_none() {
+    if result.is_ok() && ctx.updates.subagents && ctx.updates.turn_cost.is_none() {
         let acp = rpc.acp.clone();
-        let drained = tokio::time::timeout(STOPPED_WAIT, async {
-            while ctx.updates.stopped.is_none() {
+        let drained = tokio::time::timeout(TURN_COST_WAIT, async {
+            while ctx.updates.turn_cost.is_none() {
                 match rpc.next().await {
                     Some(m) => ctx.handle(&acp, m)?,
                     None => break,
@@ -1540,7 +1540,7 @@ struct JobRun<'a, 'c> {
     /// Set once the job has sent `session/cancel`.
     cancelled: &'c mut bool,
     /// The root's total for the turn, which counts the subagents too.
-    stopped: Option<f64>,
+    turn_cost: Option<f64>,
     /// The agent's session id.
     session: String,
     /// The root's text, reset when it starts a tool call.
@@ -1580,14 +1580,14 @@ impl JobRun<'_, '_> {
                 }
             }
             Incoming::Notification(n) => {
-                self.stopped = self.dialect.turn_cost(&n).or(self.stopped);
+                self.turn_cost = self.dialect.turn_cost(&n).or(self.turn_cost);
             }
             Incoming::Request(r) => self.request(acp, r),
             Incoming::Response(_) => {}
         }
         let spent = self.spent.values().sum::<f64>();
         let (budget, unit) = self.dialect.job_budget(&self.job.budget);
-        if spent.max(self.stopped.unwrap_or_default()) > budget {
+        if spent.max(self.turn_cost.unwrap_or_default()) > budget {
             acp.notify("session/cancel", json!({"sessionId": self.session}));
             *self.cancelled = true;
             bail!(
@@ -1709,7 +1709,7 @@ async fn run_job(
             dialect,
             job,
             cancelled: &mut cancelled,
-            stopped: None,
+            turn_cost: None,
             session: id.clone(),
             text: String::new(),
             spent: HashMap::new(),
