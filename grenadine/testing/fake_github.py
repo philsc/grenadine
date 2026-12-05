@@ -364,7 +364,7 @@ class FakeRepo:
     def commit(
         self,
         message: str,
-        files: dict[str, str | None],
+        files: dict[str, str | bytes | None],
         *,
         author: str = VIEWER,
         amend: bool = False,
@@ -376,7 +376,10 @@ class FakeRepo:
                 self.git("rm", "--quiet", path)
                 continue
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content)
+            if isinstance(content, bytes):
+                p.write_bytes(content)
+            else:
+                p.write_text(content)
             self.git("add", path)
         args = ["commit", "--quiet", "--allow-empty", "-m", message]
         if amend:

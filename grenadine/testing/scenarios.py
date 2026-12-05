@@ -448,6 +448,11 @@ BIG_DIFF = "Add more files than render at once"
 BIG_FILES = [f"big/module_{i}.py" for i in range(6)]
 
 SCROLLBAR = "Add files small, large, and huge"
+# A rewrite with four-digit counts on both sides, next to a small file.
+BIG_COUNTS = "Rewrite a long file"
+BIG_COUNTS_LINES = 1200
+# A diff without a changed line.
+ONLY_BINARY = "Add only a binary file"
 
 
 def big_module(i: int) -> str:
@@ -663,6 +668,7 @@ def versions_cases(gh: FakeGitHub) -> Versions:
             FILE_KINDS,
             {
                 "kinds/added.txt": "brand new\n",
+                "kinds/image.bin": b"\x89PNG\x00\x01\x02\xff",
                 "kinds/deleted.txt": None,
                 "kinds/modified.txt": "one\n2\nthree\n",
                 "kinds/old_name.txt": None,
@@ -702,6 +708,34 @@ def versions_cases(gh: FakeGitHub) -> Versions:
     repo.push("case/scrollbar")
     prs[SCROLLBAR] = repo.open_pr(SCROLLBAR, head="case/scrollbar")
     shas[SCROLLBAR] = v
+
+    repo.checkout("main")
+    repo.commit(
+        "Add a long file",
+        {"counts/long.txt": "".join(f"old {n}\n" for n in range(BIG_COUNTS_LINES))},
+    )
+    repo.push("main")
+    repo.checkout("case/big-counts", "main")
+    v = [
+        repo.commit(
+            BIG_COUNTS,
+            {
+                "counts/long.txt": "".join(
+                    f"new {n}\n" for n in range(BIG_COUNTS_LINES)
+                ),
+                "counts/small.txt": "small\n",
+            },
+        )
+    ]
+    repo.push("case/big-counts")
+    prs[BIG_COUNTS] = repo.open_pr(BIG_COUNTS, head="case/big-counts")
+    shas[BIG_COUNTS] = v
+
+    repo.checkout("case/only-binary", "main")
+    v = [repo.commit(ONLY_BINARY, {"binary/logo.bin": b"\x89PNG\x00\x03\xfe"})]
+    repo.push("case/only-binary")
+    prs[ONLY_BINARY] = repo.open_pr(ONLY_BINARY, head="case/only-binary")
+    shas[ONLY_BINARY] = v
 
     return Versions(prs, shas)
 

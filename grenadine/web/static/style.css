@@ -1037,12 +1037,84 @@ input[type="text"] {
   );
 }
 
+.diff-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.totals {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.blocks {
+  display: inline-flex;
+  gap: 2px;
+}
+.block {
+  width: 8px;
+  height: 8px;
+  background: var(--border);
+}
+.block.added {
+  background: var(--add-fg);
+}
+.block.removed {
+  background: var(--del-fg);
+}
+
 .file-index {
   columns: 2;
+  column-gap: 32px;
   font-size: 12px;
   font-family: var(--mono);
   margin: 0 0 16px;
-  padding-left: 20px;
+  padding-left: 0;
+  list-style: none;
+}
+/* Path, counts and bar; the counts' width, the widest counts of the
+   list, and the bar's fixed width line the bars' axes up across the rows
+   and both columns. */
+.file-index li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--counts-width, 10ch) 120px;
+  gap: 8px;
+  align-items: center;
+}
+/* A long path is cut at its start, keeping the file name in view. */
+.file-index a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.file-index .counts {
+  text-align: right;
+  white-space: nowrap;
+}
+.file-index .bar {
+  position: relative;
+  height: 8px;
+}
+.file-index .bar > span {
+  position: absolute;
+  top: 0;
+  height: 100%;
+}
+.file-index .axis {
+  width: 1px;
+  background: var(--border);
+}
+.bar-added,
+.bar-removed {
+  min-width: 1px;
+}
+.bar-added {
+  background: var(--add-fg);
+}
+.bar-removed {
+  background: var(--del-fg);
 }
 
 .file {

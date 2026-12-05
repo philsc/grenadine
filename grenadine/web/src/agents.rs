@@ -2914,9 +2914,8 @@ fn ChangesPane(
                 Some(Ok(f)) if f.is_empty() => {
                     view! { <p class="muted">"No unstaged changes."</p> }.into_any()
                 }
-                Some(Ok(f)) => view! {
-                    <p class="muted">{format!("{} files changed", f.len())}</p>
-                }.into_any(),
+                // WorktreeDiff shows the count and the totals.
+                Some(Ok(_)) => ().into_any(),
             }
         }}
         {move || {
