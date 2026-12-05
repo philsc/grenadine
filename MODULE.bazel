@@ -64,10 +64,18 @@ single_version_override(
 # reproducible, so every fresh output base evaluated these two again: the
 # crate extension materialized the host's cargo and rustc (~800MB), and the
 # npm extension fetched coreutils. The patches have the lockfile keep them.
+#
+# The second rules_rust patch maps the exec root out of what cc-rs compiles
+# in build scripts (ring, libsqlite3-sys). Its debug info otherwise records
+# each remote worker's sandbox path, so the objects, and everything linked
+# with them, differ from one run to the next.
 single_version_override(
     module_name = "rules_rust",
     patch_strip = 1,
-    patches = ["//third_party/rules_rust:0001-Keep-the-crate-extension-in-the-lockfile.patch"],
+    patches = [
+        "//third_party/rules_rust:0001-Keep-the-crate-extension-in-the-lockfile.patch",
+        "//third_party/rules_rust:0002-Keep-the-exec-root-out-of-C-objects-from-build-scripts.patch",
+    ],
 )
 
 single_version_override(
@@ -211,6 +219,15 @@ crate.from_cargo(
 crate.annotation(
     crate = "wasm_split_helpers",
     rustc_env = {"CARGO_MANIFEST_PATH": "wasm_split_helpers/Cargo.toml"},
+)
+
+# libsqlite3-sys's build script prints env!("CARGO_MANIFEST_DIR"), which
+# rules_rust sets to an absolute path in the sandbox that compiles it, so the
+# build script binary would differ on every worker. Nothing here reads the
+# `cargo:include` it prints, so any fixed value will do.
+crate.annotation(
+    build_script_rustc_env = {"CARGO_MANIFEST_DIR": "."},
+    crate = "libsqlite3-sys",
 )
 use_repo(crate, "crates")
 

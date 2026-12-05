@@ -1,0 +1,17 @@
+--- a/cargo/private/cargo_build_script.bzl
++++ b/cargo/private/cargo_build_script.bzl
+@@ -555,8 +555,12 @@
+         # Populate CFLAGS and CXXFLAGS that cc-rs relies on when building from source, in particular
+         # to determine the deployment target when building for apple platforms (`macosx-version-min`
+         # for example, itself derived from the `macos_minimum_os` Bazel argument).
+-        env["CFLAGS"] = " ".join(_pwd_flags(cc_c_args))
+-        env["CXXFLAGS"] = " ".join(_pwd_flags(cc_cxx_args))
++        # cc-rs passes absolute source paths, so keep the exec root, which
++        # differs between sandboxes and remote workers, out of debug info and
++        # __FILE__, the same way CARGO_ENCODED_RUSTFLAGS does for rustc.
++        prefix_map = ["-ffile-prefix-map=${pwd}=."]
++        env["CFLAGS"] = " ".join(_pwd_flags(cc_c_args) + prefix_map)
++        env["CXXFLAGS"] = " ".join(_pwd_flags(cc_cxx_args) + prefix_map)
+         # It may be tempting to forward ARFLAGS, but cc-rs is opinionated enough
+         # that doing so is more likely to hurt than help. If you need to change
+         # ARFLAGS, make changes to cc-rs.
