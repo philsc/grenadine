@@ -1112,6 +1112,10 @@ pub struct SyncStatus {
     /// GitHub's rate limit; `None` when nothing is paused.
     #[serde(default)]
     pub paused_until: Option<i64>,
+    /// Unix seconds until which the reviews the server starts by itself
+    /// wait to stay within GitHub's rate limit; `None` when they don't.
+    #[serde(default)]
+    pub reviews_paused_until: Option<i64>,
 }
 
 /// How urgently a GitHub request is needed. Less urgent requests pause

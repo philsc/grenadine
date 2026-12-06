@@ -2395,6 +2395,20 @@ impl Db {
             .optional()?)
     }
 
+    /// `author`'s PRs in `repo` that were open at their last sync, as
+    /// (number, is_draft, head_oid), lowest number first.
+    pub fn open_prs_by(&self, repo: &str, author: &str) -> Result<Vec<(u64, bool, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT number, is_draft, head_oid FROM prs
+             WHERE repo = ? AND author = ? AND state = 'OPEN' ORDER BY number",
+        )?;
+        let rows = stmt.query_map(params![repo, author], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Appends an event to a session's transcript and returns its `seq`.
     /// `at` is when the event was emitted, in Unix milliseconds.
     pub fn append_agent_event(&self, id: &str, kind: &AgentEventKind, at: i64) -> Result<u64> {

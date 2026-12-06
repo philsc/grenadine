@@ -441,6 +441,7 @@ impl State {
                 .filter(|e| !ratelimit::is_rate_limited(e))
                 .map(|e| format!("{e:#}"));
             s.paused_until = self.github.paused_until(RequestPriority::Background);
+            s.reviews_paused_until = self.github.reviews_paused_until();
         });
     }
 }
@@ -492,9 +493,11 @@ pub async fn run(state: Arc<State>, interval: Duration) {
 }
 
 async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
-    // While searches are paused to keep the rate limit, the poll does
-    // nothing at all: the inboxes keep their last results.
+    // While searches are paused to keep the rate limit, the inboxes keep
+    // their last results, and only the reviews of PRs that already
+    // synced at their heads start.
     if state.github.paused_until(RequestPriority::Search).is_some() {
+        crate::auto_review::start_due_synced(state).await;
         return Ok(());
     }
     state.status_searching();
@@ -648,7 +651,11 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
         })
         .await;
     if !state.shutdown.is_cancelled() {
-        crate::auto_review::start_due(state, &mine).await;
+        let candidates: Vec<_> = mine
+            .iter()
+            .map(crate::auto_review::Candidate::from)
+            .collect();
+        crate::auto_review::start_due(state, &candidates).await;
     }
     Ok(())
 }

@@ -227,6 +227,22 @@ impl Usage {
             .max()
     }
 
+    /// The latest reset among the live GraphQL counters with a fiftieth
+    /// of their limit or less left, else `None`. The reviews the server
+    /// starts by itself wait until then: their sessions spend the
+    /// viewer's token, and the last points are for the viewer's own
+    /// actions. They don't wait for the searches' pause, since they can
+    /// start from PRs that already synced.
+    pub fn reviews_paused_until(&self, now: i64) -> Option<i64> {
+        self.counters
+            .iter()
+            .filter(|(r, s)| {
+                *r == ApiResource::GraphQl && now < s.reset && s.remaining <= s.limit / 50
+            })
+            .map(|(_, s)| s.reset)
+            .max()
+    }
+
     /// What the Debug tab shows: the live counters, the last hour
     /// grouped by kind and the last hour minute by minute.
     pub fn snapshot(&mut self, now: i64) -> GitHubUsage {
@@ -466,6 +482,23 @@ mod tests {
         // Nothing is paused past the resets.
         assert_eq!(u.paused_until(RequestPriority::Background, 4000), None);
         assert_eq!(u.paused_until(RequestPriority::Search, 3700), None);
+    }
+
+    #[test]
+    fn reviews_pause_at_a_fiftieth() {
+        let now = 100;
+        // Searches pause at a tenth, but reviews go on until a fiftieth.
+        let mut u = usage("pr", 5000, 101, 3700);
+        assert_eq!(u.paused_until(RequestPriority::Search, now), Some(3700));
+        assert_eq!(u.reviews_paused_until(now), None);
+        // A second counter at the floor pauses them, whatever the first.
+        u.saw(ApiResource::GraphQl, "pr", vec![], state(5000, 100, 3900));
+        assert_eq!(u.reviews_paused_until(now), Some(3900));
+        assert_eq!(u.reviews_paused_until(3900), None);
+        // Only GraphQL counters count.
+        let mut u = usage("pr", 5000, 4000, 3700);
+        u.saw(ApiResource::Rest, "activity", vec![], state(5000, 0, 4000));
+        assert_eq!(u.reviews_paused_until(now), None);
     }
 
     #[test]
