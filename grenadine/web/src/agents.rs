@@ -1182,6 +1182,21 @@ fn start_model_key(draft: &str) -> String {
     format!("grenadine.agent-start-model.{draft}")
 }
 
+/// The prompt a draft started terminal-only with, kept like its start
+/// mode until the session's composer takes it over, with the draft's
+/// attachments, unsent. Its presence marks a terminal-only start.
+fn start_carry_key(draft: &str) -> String {
+    format!("grenadine.agent-start-carry.{draft}")
+}
+
+/// Keeps the prompt a draft starts terminal-only with until its session's
+/// composer takes it over; see `adopt_start`.
+fn save_carry(draft: &str, prompt: &str) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(&start_carry_key(draft), prompt);
+    }
+}
+
 /// Keeps the mode and model a draft's session starts with until its page
 /// takes them over.
 fn save_start(draft: &str, mode: &PermissionMode, model: &str) {
@@ -1196,14 +1211,30 @@ fn forget_start(draft: &str) {
     if let Some(s) = storage() {
         let _ = s.remove_item(&start_mode_key(draft));
         let _ = s.remove_item(&start_model_key(draft));
+        let _ = s.remove_item(&start_carry_key(draft));
     }
 }
 
 /// Moves a draft's start mode and model onto the session it became,
 /// once: a second call finds no start keys and leaves what the page has
-/// stored since alone.
+/// stored since alone. A terminal-only start's prompt and attachments go
+/// to the session's composer, unsent. This runs before the draft is
+/// removed, which would delete the attachments, and before the session's
+/// page opens.
 fn adopt_start(draft: &str, session: &str) {
     let Some(s) = storage() else { return };
+    if let Ok(Some(prompt)) = s.get_item(&start_carry_key(draft)) {
+        if !prompt.is_empty() {
+            let _ = s.set_item(&draft_key(session), &prompt);
+        }
+        let (from, to) = (
+            image_drafts::new_session_key(draft),
+            image_drafts::agent_key(session),
+        );
+        image_drafts::rename(&from, &to);
+        files::rename(&from, &to);
+        let _ = s.remove_item(&start_carry_key(draft));
+    }
     if let Ok(Some(mode)) = s.get_item(&start_mode_key(draft)) {
         let _ = s.set_item(&mode_key(session), &mode);
         let _ = s.remove_item(&start_mode_key(draft));
@@ -1793,21 +1824,16 @@ pub fn NewSession(
     // fails, so the form says so instead.
     let none_installed = move || matches!(backends().get(), Some(Ok(list)) if list.is_empty());
 
-    // Whether an image or a file goes with the prompt. A terminal-only
-    // start has no prompt to carry them.
-    let attaching = move || !images.with(Vec::is_empty) || !files.is_empty();
-
     let handoff = StoredValue::new(handoff);
     // Starts the session with the prompt, or with a worktree and a
-    // terminal but no agent when `terminal_only`, which needs the prompt
-    // box to be empty and nothing attached so nothing is dropped.
+    // terminal but no agent when `terminal_only`. Then the prompt and its
+    // attachments wait, unsent, in the session's composer.
     let start = move |terminal_only: bool| {
         if busy()
             || none_installed()
             || dictation.busy()
-            || prompt.with_untracked(|p| p.trim().is_empty()) != terminal_only
+            || (!terminal_only && prompt.with_untracked(|p| p.trim().is_empty()))
             || files.pending_untracked()
-            || (terminal_only && untrack(attaching))
         {
             return;
         }
@@ -1830,7 +1856,11 @@ pub fn NewSession(
         let raw_prompt = prompt.get_untracked();
         let picked = model.get_untracked();
         let model = model_arg(model);
-        let (images, attachments) = (images.get_untracked(), files.ids());
+        let (images, attachments) = if terminal_only {
+            (Vec::new(), Vec::new())
+        } else {
+            (images.get_untracked(), files.ids())
+        };
         let id = id.get_value();
         // Read here because the task outlives the form, which owns it.
         let handoff = handoff.get_value();
@@ -1886,16 +1916,21 @@ pub fn NewSession(
             }
             // The session shows before this answer arrives, and its page
             // would lose the mode and model it starts with without the
-            // start keys.
+            // start keys, and a terminal-only start's prompt and
+            // attachments with them.
             save_start(&id, &req.permission_mode, &picked);
+            if terminal_only {
+                save_carry(&id, &raw_prompt);
+            }
             // The form may be unmounted by the time the start answers, so
             // only what outlives it is touched here.
             match api::create_agent(&req).await {
                 Ok(session) => {
-                    drafts.remove(&id);
                     // Its follow-ups go on in the mode and with the model
-                    // it started with.
+                    // it started with. First, since removing the draft
+                    // deletes the attachments a terminal-only start keeps.
                     adopt_start(&id, &session.id);
+                    drafts.remove(&id);
                     if terminal_only {
                         crate::terminal::open_once(&session.id);
                     }
@@ -2089,14 +2124,8 @@ pub fn NewSession(
                         <button
                             type="button"
                             class="terminal-only"
-                            title=move || if !prompt.with(|p| p.trim().is_empty()) {
-                                "Empty the prompt box to start without an agent"
-                            } else if attaching() {
-                                "Remove the attachments to start without an agent"
-                            } else {
-                                "Start with a worktree and a terminal; a message later starts the agent"
-                            }
-                            disabled=move || busy() || none_installed() || dictation.busy() || !prompt.with(|p| p.trim().is_empty()) || attaching()
+                            title="Start with a worktree and a terminal; the prompt waits in the session's prompt box, and sending it starts the agent"
+                            disabled=move || busy() || none_installed() || dictation.busy() || files.pending()
                             on:click=move |_| start(true)
                         >
                             "Terminal only"

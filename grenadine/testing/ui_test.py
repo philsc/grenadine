@@ -8254,17 +8254,22 @@ class AgentTest(ServerTestCase):
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         start = self.page.get_by_role("button", name="Terminal only")
-        # A typed prompt would be dropped, so it needs an empty box.
-        self.page.get_by_label("Prompt").fill("not yet")
-        expect(start).to_be_disabled()
-        self.page.get_by_label("Prompt").fill("")
         expect(start).to_be_enabled()
-        # So would an attached file.
+        # A prompt half written, with an image and a file, goes along
+        # unsent.
+        self.page.get_by_label("Prompt").fill("write a note")
         self.page.locator(".agent-form input[type=file]").set_input_files(
-            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"}]
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {
+                    "name": "dot.png",
+                    "mimeType": "image/png",
+                    "buffer": base64.b64decode(PNG),
+                },
+            ]
         )
-        expect(start).to_be_disabled()
-        self.page.get_by_role("button", name="Remove notes.txt").click()
+        expect(self.page.locator(".agent-form .prompt-file")).to_have_count(1)
+        expect(self.page.locator(".agent-form .prompt-image img")).to_have_count(1)
         expect(start).to_be_enabled()
         start.click()
 
@@ -8288,12 +8293,30 @@ class AgentTest(ServerTestCase):
         expect(screen).to_contain_text(f"in-{session}")
         expect(self.page.locator(".transcript .turn-end")).to_have_count(1)
 
-        # The first message starts the agent, which titles the session.
-        self.page.get_by_label("Follow-up").fill("write a note")
-        self.page.get_by_label("Follow-up").press("Enter")
+        # The prompt and its attachments wait in the session's box, and
+        # stay there through a reload.
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_value("write a note")
+        chips = self.page.locator(".composer .prompt-file")
+        images = self.page.locator(".composer .prompt-image img")
+        expect(chips).to_have_text(re.compile("notes.txt"))
+        expect(images).to_have_count(1)
+        self.page.reload()
+        expect(follow_up).to_have_value("write a note")
+        expect(chips).to_have_text(re.compile("notes.txt"))
+        expect(images).to_have_count(1)
+
+        # Sending it starts the agent, which titles the session.
+        follow_up.press("Enter")
         expect(self.page.locator(".transcript .turn-end")).to_have_count(2)
         expect(hint).to_have_text("Started without an agent.")
         expect(title).to_have_text("Task: write a note")
+        expect(follow_up).to_have_value("")
+        expect(chips).to_have_count(0)
+        expect(images).to_have_count(0)
+        expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
+            "notes.txt"
+        )
 
     def test_processes(self) -> None:
         self.session_page(1200)

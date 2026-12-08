@@ -443,6 +443,27 @@ pub fn forget(key: &str) {
     }
 }
 
+/// Moves the files attached to the draft `from` to the draft `to`, e.g.
+/// from a new-session draft to the session it became, so that a
+/// `forget(from)` afterwards doesn't delete their uploads.
+pub fn rename(from: &str, to: &str) {
+    PICKED.with(|p| {
+        for f in p.borrow_mut().values_mut() {
+            if f.draft == from {
+                f.draft = to.to_owned();
+            }
+        }
+    });
+    let moved = stored(from);
+    if moved.is_empty() {
+        return;
+    }
+    keep(from, &[]);
+    let mut kept = stored(to);
+    kept.extend(moved);
+    keep(to, &kept);
+}
+
 /// Forgets the uploads kept for the drafts `keep` rejects, e.g.
 /// `new-session.*` keys whose draft is gone. Called once at page load.
 pub fn sweep(keep: impl Fn(&str) -> bool) {
