@@ -676,8 +676,6 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
     Ok(())
 }
 
-/// Looks up the states, titles and checks of the PRs that agent
-/// sessions opened.
 /// Replaces `fresh` with the PRs an auto-review search that started at
 /// `searched` found, keeping those that synced since it started: a sync
 /// that finished while the search was in flight may have stored a PR its
@@ -693,6 +691,8 @@ fn replace_fresh(
     }
 }
 
+/// Looks up the states, titles and checks of the PRs that agent
+/// sessions opened.
 async fn refresh_agent_prs(state: &State) -> Result<()> {
     let open = state.db.agent_prs_to_refresh()?;
     if open.is_empty() {

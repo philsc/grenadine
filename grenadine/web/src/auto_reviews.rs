@@ -304,7 +304,8 @@ pub struct PrFacts {
 /// but waits for GitHub's rate limit until `until`, else `None`.
 /// `latest` is the PR's latest review. Like the server's `due`, a draft
 /// in a repository that reviews only non-drafts, or a PR opened before
-/// auto-reviews were turned on, gets no review and so no note.
+/// auto-reviews were turned on or at an unknown time, gets no review
+/// and so no note.
 fn rate_limit_wait(
     until: Option<i64>,
     now: i64,
@@ -322,7 +323,8 @@ fn rate_limit_wait(
     let new = match (settings.auto_review_since, pr.created_at) {
         (None, _) => false,
         (Some(since), Some(created_at)) => created_at >= since,
-        (Some(_), None) => true,
+        // The server skips a PR whose creation time it doesn't know.
+        (Some(_), None) => false,
     };
     if !new {
         return None;
@@ -566,7 +568,8 @@ mod tests {
             ..on.clone()
         };
         assert!(rate_limit_wait(Some(1000), 100, Some(&drafts), draft, None, Some("b")).is_some());
-        // Nor for a PR opened before auto-reviews were turned on.
+        // Nor for a PR opened before auto-reviews were turned on, or at an
+        // unknown time.
         let old = PrFacts {
             created_at: Some(40),
             ..pr
@@ -576,7 +579,7 @@ mod tests {
             created_at: None,
             ..pr
         };
-        assert!(rate_limit_wait(Some(1000), 100, Some(&on), unknown, None, Some("b")).is_some());
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), unknown, None, Some("b")).is_none());
         let never = RepoSettings {
             auto_review_since: None,
             ..on.clone()
