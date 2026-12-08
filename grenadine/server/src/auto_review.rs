@@ -360,7 +360,7 @@ fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
                 repo: repo.clone(),
                 number,
             };
-            if !fresh.contains(&key) {
+            if !fresh.contains_key(&key) {
                 continue;
             }
             candidates.push(Candidate {
@@ -1890,10 +1890,13 @@ sleep 30
         author: &str,
         pr_state: &str,
     ) {
-        state.fresh.lock().unwrap().insert(PrKey {
-            repo: slug.into(),
-            number,
-        });
+        state.fresh.lock().unwrap().insert(
+            PrKey {
+                repo: slug.into(),
+                number,
+            },
+            std::time::Instant::now(),
+        );
         state
             .db
             .store_sync(

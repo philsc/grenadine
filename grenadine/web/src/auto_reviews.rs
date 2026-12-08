@@ -364,6 +364,7 @@ pub fn PrSection(
     let settings = {
         let repo = key.repo.clone();
         LocalResource::new(move || {
+            updates.repo_settings.track();
             let repo = repo.clone();
             async move { api::repo_settings(&repo).await.ok() }
         })

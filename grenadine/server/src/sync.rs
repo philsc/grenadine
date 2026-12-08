@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
@@ -170,12 +170,14 @@ pub struct State {
     /// inbox search returned it. Each search replaces it, so a token for
     /// another account takes effect with the next poll.
     pub viewer: std::sync::Mutex<Option<String>>,
-    /// The PRs whose stored state is known to be current: those the
-    /// latest auto-review search found, plus those that synced since. A
-    /// PR closed on GitHub that no search finds anymore keeps OPEN in
-    /// the database, so while the searches pause only these are
-    /// reviewed from what's stored. Each successful search replaces it.
-    pub fresh: std::sync::Mutex<BTreeSet<PrKey>>,
+    /// The PRs whose stored state was current as of the latest
+    /// auto-review search: those it found, plus those that synced after
+    /// it started, each with when it was added. A PR closed on GitHub
+    /// that no search finds anymore keeps OPEN in the database, so while
+    /// the searches pause only these are reviewed from what's stored. One
+    /// closed during the pause still counts until the next search. Each
+    /// successful search replaces the entries added before it started.
+    pub fresh: std::sync::Mutex<BTreeMap<PrKey, Instant>>,
     /// Updates the server to a newer version.
     pub update: crate::update::Updater,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -610,12 +612,17 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
     }
     // So are the viewer's PRs to review, which sync with the inboxes' so
     // that a review starts from the PR's latest head.
+    let searched = Instant::now();
     let mine =
         match ratelimit::with_priority(RequestPriority::Search, crate::auto_review::search(state))
             .await
         {
             Ok(mine) => {
-                *state.fresh.lock().unwrap() = mine.iter().map(|h| h.key.clone()).collect();
+                replace_fresh(
+                    &mut state.fresh.lock().unwrap(),
+                    searched,
+                    mine.iter().map(|h| h.key.clone()),
+                );
                 mine
             }
             Err(e) => {
@@ -671,6 +678,21 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
 
 /// Looks up the states, titles and checks of the PRs that agent
 /// sessions opened.
+/// Replaces `fresh` with the PRs an auto-review search that started at
+/// `searched` found, keeping those that synced since it started: a sync
+/// that finished while the search was in flight may have stored a PR its
+/// results don't include yet.
+fn replace_fresh(
+    fresh: &mut BTreeMap<PrKey, Instant>,
+    searched: Instant,
+    found: impl IntoIterator<Item = PrKey>,
+) {
+    fresh.retain(|_, added| *added >= searched);
+    for key in found {
+        fresh.entry(key).or_insert(searched);
+    }
+}
+
 async fn refresh_agent_prs(state: &State) -> Result<()> {
     let open = state.db.agent_prs_to_refresh()?;
     if open.is_empty() {
@@ -916,7 +938,11 @@ async fn sync_pr(state: &State, key: &PrKey) -> Result<bool> {
         computed.approximate,
         drifted.then_some((old_text.as_str(), new_text.as_str())),
     )?;
-    state.fresh.lock().unwrap().insert(key.clone());
+    state
+        .fresh
+        .lock()
+        .unwrap()
+        .insert(key.clone(), Instant::now());
     // The sessions' PR lists read their own copy of the state, which
     // only the polls would otherwise refresh.
     if state.db.set_agent_pr_state(key, &status)? {
@@ -1200,7 +1226,7 @@ pub fn test_state_with_backends(
         started_at: crate::agent::now(),
         system: crate::system::Sampler::default(),
         viewer: std::sync::Mutex::new(None),
-        fresh: std::sync::Mutex::new(BTreeSet::new()),
+        fresh: std::sync::Mutex::new(BTreeMap::new()),
         update: crate::update::Updater::new(None, None),
         shutdown: tokio_util::sync::CancellationToken::new(),
         dictation: crate::dictation::Dictation::off(),
@@ -1212,6 +1238,30 @@ mod tests {
     use grenadine_core::api::Side;
 
     use super::*;
+
+    #[test]
+    fn a_search_keeps_the_prs_that_synced_while_it_ran() {
+        let key = |number| PrKey {
+            repo: "o/r".into(),
+            number,
+        };
+        let before = Instant::now();
+        let searched = before + Duration::from_secs(1);
+        let mut fresh = BTreeMap::from([
+            // Found by the previous search, not by this one.
+            (key(1), before),
+            // Synced while this search was in flight; its results don't
+            // include it yet.
+            (key(2), searched + Duration::from_millis(10)),
+            // Found by both.
+            (key(3), before),
+        ]);
+        replace_fresh(&mut fresh, searched, [key(3), key(4)]);
+        assert_eq!(
+            fresh.keys().map(|k| k.number).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+    }
 
     /// An inbox search's login replaces the one kept, e.g. after the
     /// token changed accounts, and a poll without searches keeps it.
