@@ -382,7 +382,6 @@ pub fn PrView(key: PrKey) -> impl IntoView {
             })
         })
     });
-    // The PR's latest synced commit, the one a review would start from.
     // What the Auto-review box's rate limit note needs to know.
     let facts = Memo::new(move |_| {
         detail.with(|d| {
@@ -396,6 +395,7 @@ pub fn PrView(key: PrKey) -> impl IntoView {
                 .unwrap_or_default()
         })
     });
+    // The PR's latest synced commit, the one a review would start from.
     let head = Memo::new(move |_| {
         detail.with(|d| {
             d.as_ref().and_then(|d| {

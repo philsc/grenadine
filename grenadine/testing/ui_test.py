@@ -10378,6 +10378,13 @@ class AutoReviewTest(ServerTestCase):
         # don't yet.
         reset = self.pause_until_reset(400, reset_in=30)
         expect(status).to_have_text(re.compile(r"^Paused until \d\d:\d\dGitHub"))
+        status.hover()
+        popover = status.locator(".sync-popover")
+        expect(popover).to_contain_text(
+            "While searches pause, auto-reviews start from pull requests that "
+            "already synced."
+        )
+        expect(popover).not_to_contain_text("Auto-reviews wait")
 
         # A PR that synced when its page opened is reviewed without a
         # search finding it.
@@ -10401,8 +10408,12 @@ class AutoReviewTest(ServerTestCase):
             re.compile(r"^Paused until \d\d:\d\d, auto-reviews tooGitHub")
         )
         status.hover()
-        expect(status.locator(".sync-popover")).to_contain_text(
-            "Auto-reviews start from pull requests that already synced"
+        popover = status.locator(".sync-popover")
+        expect(popover).to_contain_text(
+            "auto-reviews start from pull requests that already synced"
+        )
+        expect(popover).to_contain_text(
+            "Auto-reviews wait when less than 2% of GitHub's GraphQL limit is left."
         )
 
         pr = self.open_pr(scenarios.REPO, "Change at the limit")

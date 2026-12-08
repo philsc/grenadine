@@ -252,11 +252,14 @@ pub fn Topbar(
                             "less than 20% of it is left, and inbox searches when less than 10% "
                             "is left. Your own actions keep working until it runs out."
                         </p>
+                        <p class="sync-paused">
+                            "While searches pause, auto-reviews start from pull requests that "
+                            "already synced."
+                        </p>
                         {reviews_paused.then(|| view! {
                             <p class="sync-paused">
-                                "Auto-reviews start from pull requests that already synced "
-                                "while searches pause, and wait when less than 2% of GitHub's "
-                                "GraphQL limit is left. Reviews you ask for still start."
+                                "Auto-reviews wait when less than 2% of GitHub's GraphQL limit "
+                                "is left. Reviews you ask for still start."
                             </p>
                         })}
                         <p><a href="#/debug">"Details"</a></p>
