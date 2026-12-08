@@ -329,6 +329,8 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
 /// stored them, for when the searches that find them pause. A stored PR
 /// can be behind GitHub; one that didn't sync at its stored head is
 /// skipped, and a newer head gets its review once the searches find it.
+/// Only PRs in `State::fresh` count: one closed on GitHub since the
+/// last search found it may still be stored as open.
 pub async fn start_due_synced(state: &Arc<State>) {
     let candidates = match synced_candidates(state) {
         Ok(c) => c,
@@ -341,22 +343,28 @@ pub async fn start_due_synced(state: &Arc<State>) {
 }
 
 /// The viewer's open PRs, as stored, in the repositories that review
-/// them. None until a search or lookup told the viewer's login.
+/// them, of those in `State::fresh`. None until a search or lookup told
+/// the viewer's login.
 fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
     let Some(viewer) = state.viewer.lock().unwrap().clone() else {
         return Ok(Vec::new());
     };
+    let fresh = state.fresh.lock().unwrap().clone();
     let mut candidates = Vec::new();
     for repo in state.repos.keys() {
         if state.db.repo_settings(repo)?.auto_review == AutoReview::Off {
             continue;
         }
         for (number, is_draft, head_oid) in state.db.open_prs_by(repo, &viewer)? {
+            let key = PrKey {
+                repo: repo.clone(),
+                number,
+            };
+            if !fresh.contains(&key) {
+                continue;
+            }
             candidates.push(Candidate {
-                key: PrKey {
-                    repo: repo.clone(),
-                    number,
-                },
+                key,
                 state: "OPEN".into(),
                 is_draft,
                 head_oid,
@@ -1167,6 +1175,7 @@ mod tests {
             drift: None,
             sync_error: None,
             review: None,
+            created_at: String::new(),
         }
     }
 
@@ -1864,7 +1873,8 @@ sleep 30
     }
 
     /// Stores PR `number` of the fixture's repository as synced at
-    /// `head`, opened by `author`, `pr_state`, with the viewer "me".
+    /// `head`, opened by `author`, `pr_state`, with the viewer "me", and
+    /// as fresh.
     fn store_pr(state: &State, slug: &str, number: u64, head: &str, author: &str, pr_state: &str) {
         store_pr_at(state, slug, number, head, head, author, pr_state);
     }
@@ -1880,6 +1890,10 @@ sleep 30
         author: &str,
         pr_state: &str,
     ) {
+        state.fresh.lock().unwrap().insert(PrKey {
+            repo: slug.into(),
+            number,
+        });
         state
             .db
             .store_sync(
@@ -2130,6 +2144,13 @@ sleep 30
         store_pr(&state, &slug, 4, &head, "me", "MERGED");
         // Its head moved on GitHub, and it hasn't synced since.
         store_pr_at(&state, &slug, 5, "newer", &head, "me", "OPEN");
+        // Stored as open, but neither the latest search found it nor did
+        // it sync since: it may have been closed on GitHub.
+        store_pr(&state, &slug, 6, &head, "me", "OPEN");
+        state.fresh.lock().unwrap().remove(&PrKey {
+            repo: slug.clone(),
+            number: 6,
+        });
 
         // Without the viewer's login, nothing is known to be theirs.
         start_due_synced(&state).await;

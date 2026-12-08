@@ -683,6 +683,9 @@ pub struct PrDetail {
     /// `None` until a sync fetched them.
     #[serde(default)]
     pub review: Option<ReviewInfo>,
+    /// When the PR was opened, as GitHub's timestamp; empty when unknown.
+    #[serde(default)]
+    pub created_at: String,
 }
 
 /// The verdict of a submitted review.

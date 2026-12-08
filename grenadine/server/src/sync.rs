@@ -170,6 +170,12 @@ pub struct State {
     /// inbox search returned it. Each search replaces it, so a token for
     /// another account takes effect with the next poll.
     pub viewer: std::sync::Mutex<Option<String>>,
+    /// The PRs whose stored state is known to be current: those the
+    /// latest auto-review search found, plus those that synced since. A
+    /// PR closed on GitHub that no search finds anymore keeps OPEN in
+    /// the database, so while the searches pause only these are
+    /// reviewed from what's stored. Each successful search replaces it.
+    pub fresh: std::sync::Mutex<BTreeSet<PrKey>>,
     /// Updates the server to a newer version.
     pub update: crate::update::Updater,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -608,7 +614,10 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
         match ratelimit::with_priority(RequestPriority::Search, crate::auto_review::search(state))
             .await
         {
-            Ok(mine) => mine,
+            Ok(mine) => {
+                *state.fresh.lock().unwrap() = mine.iter().map(|h| h.key.clone()).collect();
+                mine
+            }
             Err(e) => {
                 tracing::warn!("can't look for PRs to review: {e:#}");
                 Vec::new()
@@ -907,6 +916,7 @@ async fn sync_pr(state: &State, key: &PrKey) -> Result<bool> {
         computed.approximate,
         drifted.then_some((old_text.as_str(), new_text.as_str())),
     )?;
+    state.fresh.lock().unwrap().insert(key.clone());
     // The sessions' PR lists read their own copy of the state, which
     // only the polls would otherwise refresh.
     if state.db.set_agent_pr_state(key, &status)? {
@@ -1190,6 +1200,7 @@ pub fn test_state_with_backends(
         started_at: crate::agent::now(),
         system: crate::system::Sampler::default(),
         viewer: std::sync::Mutex::new(None),
+        fresh: std::sync::Mutex::new(BTreeSet::new()),
         update: crate::update::Updater::new(None, None),
         shutdown: tokio_util::sync::CancellationToken::new(),
         dictation: crate::dictation::Dictation::off(),

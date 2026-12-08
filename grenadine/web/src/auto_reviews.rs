@@ -292,18 +292,41 @@ fn badge(review: &AutoReviewEntry) -> AnyView {
     }
 }
 
+/// The PR as the PR box's rate limit note needs it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrFacts {
+    pub is_draft: bool,
+    /// When the PR was opened, in Unix seconds; `None` when unknown.
+    pub created_at: Option<i64>,
+}
+
 /// What the PR box says while a review of the PR's `head` would start
 /// but waits for GitHub's rate limit until `until`, else `None`.
-/// `latest` is the PR's latest review.
+/// `latest` is the PR's latest review. Like the server's `due`, a draft
+/// in a repository that reviews only non-drafts, or a PR opened before
+/// auto-reviews were turned on, gets no review and so no note.
 fn rate_limit_wait(
     until: Option<i64>,
     now: i64,
     settings: Option<&RepoSettings>,
+    pr: PrFacts,
     latest: Option<&AutoReviewEntry>,
     head: Option<&str>,
 ) -> Option<String> {
     let until = until.filter(|&t| t > now)?;
-    let settings = settings.filter(|s| s.auto_review != AutoReview::Off)?;
+    let settings = settings.filter(|s| match s.auto_review {
+        AutoReview::Off => false,
+        AutoReview::NonDraft => !pr.is_draft,
+        AutoReview::IncludingDrafts => true,
+    })?;
+    let new = match (settings.auto_review_since, pr.created_at) {
+        (None, _) => false,
+        (Some(since), Some(created_at)) => created_at >= since,
+        (Some(_), None) => true,
+    };
+    if !new {
+        return None;
+    }
     let due = match latest {
         None => true,
         Some(r) if matches!(r.state, AutoReviewState::Queued | AutoReviewState::Running) => false,
@@ -321,7 +344,11 @@ fn rate_limit_wait(
 /// latest review went, and a button that asks for another. `head` is the
 /// PR's latest synced commit.
 #[component]
-pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl IntoView {
+pub fn PrSection(
+    key: PrKey,
+    #[prop(into)] head: Signal<Option<String>>,
+    #[prop(into)] pr: Signal<PrFacts>,
+) -> impl IntoView {
     let updates = expect_context::<Updates>();
     let reviews = {
         let key = key.clone();
@@ -352,6 +379,7 @@ pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl
             updates.sync.with(|s| s.reviews_paused_until),
             now,
             settings.as_ref(),
+            pr.get(),
             latest.as_ref(),
             head.get().as_deref(),
         )
@@ -489,11 +517,16 @@ mod tests {
         let on = RepoSettings {
             auto_review: AutoReview::NonDraft,
             rereview_on_push: true,
+            auto_review_since: Some(50),
             ..RepoSettings::default()
         };
         let posted = review("a", AutoReviewState::Posted);
+        let pr = PrFacts {
+            is_draft: false,
+            created_at: Some(60),
+        };
         let wait = |until, settings: &RepoSettings, latest: Option<&AutoReviewEntry>, head| {
-            rate_limit_wait(until, 100, Some(settings), latest, Some(head))
+            rate_limit_wait(until, 100, Some(settings), pr, latest, Some(head))
         };
         // A new head, or a PR never reviewed, waits.
         assert_eq!(
@@ -520,6 +553,33 @@ mod tests {
             ..on.clone()
         };
         assert!(wait(Some(1000), &off, None, "b").is_none());
-        assert!(rate_limit_wait(Some(1000), 100, None, None, Some("b")).is_none());
+        assert!(rate_limit_wait(Some(1000), 100, None, pr, None, Some("b")).is_none());
+        // Nor for a draft in a repository that reviews only non-drafts.
+        let draft = PrFacts {
+            is_draft: true,
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), draft, None, Some("b")).is_none());
+        let drafts = RepoSettings {
+            auto_review: AutoReview::IncludingDrafts,
+            ..on.clone()
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&drafts), draft, None, Some("b")).is_some());
+        // Nor for a PR opened before auto-reviews were turned on.
+        let old = PrFacts {
+            created_at: Some(40),
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), old, None, Some("b")).is_none());
+        let unknown = PrFacts {
+            created_at: None,
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), unknown, None, Some("b")).is_some());
+        let never = RepoSettings {
+            auto_review_since: None,
+            ..on.clone()
+        };
+        assert!(wait(Some(1000), &never, None, "b").is_none());
     }
 }

@@ -383,6 +383,19 @@ pub fn PrView(key: PrKey) -> impl IntoView {
         })
     });
     // The PR's latest synced commit, the one a review would start from.
+    // What the Auto-review box's rate limit note needs to know.
+    let facts = Memo::new(move |_| {
+        detail.with(|d| {
+            d.as_ref()
+                .map(|d| crate::auto_reviews::PrFacts {
+                    is_draft: d.summary.is_draft,
+                    created_at: Some(js_sys::Date::parse(&d.created_at))
+                        .filter(|ms| ms.is_finite())
+                        .map(|ms| (ms / 1000.0) as i64),
+                })
+                .unwrap_or_default()
+        })
+    });
     let head = Memo::new(move |_| {
         detail.with(|d| {
             d.as_ref().and_then(|d| {
@@ -517,7 +530,7 @@ pub fn PrView(key: PrKey) -> impl IntoView {
                             // Its own closure, so that a refetch of the PR
                             // doesn't remount it.
                             {move || own_open.get().then(|| view! {
-                                <crate::auto_reviews::PrSection key=auto_review_key.clone() head=head />
+                                <crate::auto_reviews::PrSection key=auto_review_key.clone() head=head pr=facts />
                             })}
                             <crate::review::SidebarReview
                                 pr=Signal::derive(move || match pr.get() {

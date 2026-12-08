@@ -1470,7 +1470,7 @@ impl Db {
                 "SELECT p.repo, p.number, p.title, p.author, p.state, p.is_draft, p.updated_at, p.url,
                         (SELECT COUNT(*) FROM versions v WHERE v.repo = p.repo AND v.number = p.number),
                         p.body, p.base_ref, p.head_ref, p.approximate, p.drift, p.sync_error, p.stack,
-                        p.review, p.queued
+                        p.review, p.queued, p.created_at
                  FROM prs p WHERE p.repo = ? AND p.number = ?",
                 params![key.repo, key.number],
                 |r| {
@@ -1486,6 +1486,7 @@ impl Db {
                         stack,
                         r.get::<_, Option<String>>(16)?
                             .and_then(|j| serde_json::from_str(&j).ok()),
+                        r.get::<_, String>(18)?,
                     ))
                 },
             )
@@ -1501,6 +1502,7 @@ impl Db {
             sync_error,
             stack,
             review,
+            created_at,
         )) = row
         else {
             return Ok(None);
@@ -1517,6 +1519,7 @@ impl Db {
             drift,
             sync_error,
             review,
+            created_at,
         }))
     }
 
