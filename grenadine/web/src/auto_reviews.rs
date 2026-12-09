@@ -332,6 +332,9 @@ fn rate_limit_wait(
     let due = match latest {
         None => true,
         Some(r) if matches!(r.state, AutoReviewState::Queued | AutoReviewState::Running) => false,
+        // The server skips a head that any earlier review covered; only
+        // the latest review reaches the page, so a PR pushed back to an
+        // older reviewed commit still gets the note.
         Some(r) => settings.rereview_on_push && head.is_some_and(|h| h != r.head_oid),
     };
     due.then(|| {

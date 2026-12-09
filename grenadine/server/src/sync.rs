@@ -176,7 +176,8 @@ pub struct State {
     /// that no search finds anymore keeps OPEN in the database, so while
     /// the searches pause only these are reviewed from what's stored. One
     /// closed during the pause still counts until the next search. Each
-    /// successful search replaces the entries added before it started.
+    /// search replaces the entries added before it started; a failed one
+    /// with nothing, unless the rate limit refused it.
     pub fresh: std::sync::Mutex<BTreeMap<PrKey, Instant>>,
     /// Updates the server to a newer version.
     pub update: crate::update::Updater,
@@ -627,6 +628,14 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
             }
             Err(e) => {
                 tracing::warn!("can't look for PRs to review: {e:#}");
+                // A search that keeps failing would leave `fresh` as old
+                // as the last one that worked, so the entries it would
+                // have replaced go. One refused for the rate limit keeps
+                // them: that's how a pause usually starts, and during the
+                // pause they're all there is to review from.
+                if !ratelimit::is_rate_limited(&e) {
+                    replace_fresh(&mut state.fresh.lock().unwrap(), searched, []);
+                }
                 Vec::new()
             }
         };

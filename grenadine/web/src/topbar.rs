@@ -63,9 +63,6 @@ fn label(status: &SyncStatus, now: i64) -> String {
                 None => format!("Paused until {}", hm(until)),
             }
         }
-        SyncPhase::Idle if reviews.is_some() => {
-            format!("Auto-reviews paused until {}", hm(reviews.unwrap()))
-        }
         SyncPhase::Searching => "Checking GitHub…".into(),
         SyncPhase::Syncing => {
             if status.remaining == 1 {
@@ -243,8 +240,10 @@ pub fn Topbar(
                 let at = now.get();
                 let error = status.phase == SyncPhase::Idle && status.last_error.is_some();
                 let reviews_paused = status.reviews_paused_until.is_some_and(|t| t > at);
+                // Auto-reviews only wait below 2% of the GraphQL limit, by
+                // when the searches have paused too.
                 let paused = status.phase == SyncPhase::Idle
-                    && (reviews_paused || status.paused_until.is_some_and(|t| t > at));
+                    && status.paused_until.is_some_and(|t| t > at);
                 let popover = if paused {
                     Some(view! {
                         <p class="sync-paused">
@@ -343,9 +342,7 @@ mod tests {
             label(&s, 100),
             "Paused until 00:16, auto-reviews until 00:11"
         );
-        s.paused_until = None;
-        assert_eq!(label(&s, 100), "Auto-reviews paused until 00:11");
-        assert_eq!(label(&s, 700), "Synced 11m ago");
+        assert_eq!(label(&s, 1000), "Synced 16m ago");
     }
 
     #[test]

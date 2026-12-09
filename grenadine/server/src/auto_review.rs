@@ -332,7 +332,7 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
 /// Only PRs in `State::fresh` count: one closed on GitHub since the
 /// last search found it may still be stored as open.
 pub async fn start_due_synced(state: &Arc<State>) {
-    let candidates = match synced_candidates(state) {
+    let candidates = match synced_candidates(state).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("can't list the synced PRs to review: {e:#}");
@@ -343,18 +343,23 @@ pub async fn start_due_synced(state: &Arc<State>) {
 }
 
 /// The viewer's open PRs, as stored, in the repositories that review
-/// them, of those in `State::fresh`. None until a search or lookup told
-/// the viewer's login.
-fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
-    let Some(viewer) = state.viewer.lock().unwrap().clone() else {
+/// them, of those in `State::fresh`. After a restart during a pause no
+/// search has told the viewer's login yet, so it's looked up; `fresh`
+/// starts empty then too, and fills as the PRs sync, e.g. after a push.
+async fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
+    let mut repos = Vec::new();
+    for repo in state.repos.keys() {
+        if state.db.repo_settings(repo)?.auto_review != AutoReview::Off {
+            repos.push(repo);
+        }
+    }
+    if repos.is_empty() {
         return Ok(Vec::new());
-    };
+    }
+    let viewer = state.viewer_login().await?;
     let fresh = state.fresh.lock().unwrap().clone();
     let mut candidates = Vec::new();
-    for repo in state.repos.keys() {
-        if state.db.repo_settings(repo)?.auto_review == AutoReview::Off {
-            continue;
-        }
+    for repo in repos {
         for (number, is_draft, head_oid) in state.db.open_prs_by(repo, &viewer)? {
             let key = PrKey {
                 repo: repo.clone(),
@@ -2155,7 +2160,8 @@ sleep 30
             number: 6,
         });
 
-        // Without the viewer's login, nothing is known to be theirs.
+        // Without the viewer's login, which the fixture's GitHub can't
+        // tell, nothing is known to be theirs.
         start_due_synced(&state).await;
         assert!(state.db.auto_reviews().unwrap().is_empty());
 
