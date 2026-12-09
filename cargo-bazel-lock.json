@@ -1,5 +1,5 @@
 {
-  "checksum": "6e9de708f78059b3425ec9988d2bea995b2ca2f7d672b4a8a77b25e59926d424",
+  "checksum": "32d547c7c5363f6ca10d673cd29c4c55808e54a92c288f8c0bc66b9c733ba20e",
   "conditions": {
     "aarch64-linux-android": [],
     "aarch64-pc-windows-gnullvm": [],
@@ -7508,7 +7508,10 @@
             "target": "vcpkg"
           }
         ],
-        "links": "sqlite3"
+        "links": "sqlite3",
+        "rustc_env": {
+          "CARGO_MANIFEST_DIR": "."
+        }
       },
       "common_attrs": {
         "crate_features": [
