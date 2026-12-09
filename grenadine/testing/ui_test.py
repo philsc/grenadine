@@ -10354,6 +10354,89 @@ class AutoReviewTest(ServerTestCase):
             box.get_by_role("button", name="Cancel").click()
             expect(box.locator(".agent-status")).to_have_text("cancelled")
 
+    def pause_until_reset(self, remaining: int, reset_in: int) -> float:
+        """Has GitHub report `remaining` points until a reset in
+        `reset_in` seconds, and polls so the server sees it. Returns the
+        reset; `wait_for_reset` ends the pause."""
+        reset = time.time() + reset_in
+        self.gh.set_rate_limit(remaining, reset_in=reset_in)
+        self.addCleanup(self.gh.set_rate_limit, 5000)
+        self.repoll()
+        return reset
+
+    def wait_for_reset(self, reset: float) -> None:
+        self.gh.set_rate_limit(5000)
+        time.sleep(max(0, reset + 1 - time.time()))
+        self.repoll()
+        expect(self.page.locator(".sync-status")).to_have_text(re.compile(r"^Synced"))
+
+    def test_reviews_start_while_searches_pause(self) -> None:
+        self.page.goto(self.url)
+        status = self.page.locator(".sync-status")
+        expect(status).to_have_text(re.compile(r"^Synced"))
+        # Below a tenth of the limit the searches pause, but reviews
+        # don't yet.
+        reset = self.pause_until_reset(400, reset_in=30)
+        expect(status).to_have_text(re.compile(r"^Paused until \d\d:\d\dGitHub"))
+        status.hover()
+        popover = status.locator(".sync-popover")
+        expect(popover).to_contain_text(
+            "While searches pause, auto-reviews start from pull requests that "
+            "already synced."
+        )
+        expect(popover).not_to_contain_text("Auto-reviews wait")
+
+        # A PR that synced when its page opened is reviewed without a
+        # search finding it.
+        pr = self.open_pr(scenarios.REPO, "Change during a pause")
+        self.page.set_viewport_size({"width": 1800, "height": 900})
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{pr.number}")
+        box = self.auto_review_box()
+        expect(box.locator(".agent-status")).to_have_text("posted", timeout=20_000)
+        # Before the searches would have found it.
+        self.assertLess(time.time(), reset)
+        self.assertEqual([c.body for c in pr.issue_comments], ["Looks good."])
+        expect(box.locator(".auto-review-wait")).to_have_count(0)
+        self.wait_for_reset(reset)
+
+    def test_reviews_wait_when_the_limit_is_nearly_spent(self) -> None:
+        self.page.goto(self.url)
+        status = self.page.locator(".sync-status")
+        expect(status).to_have_text(re.compile(r"^Synced"))
+        reset = self.pause_until_reset(50, reset_in=20)
+        expect(status).to_have_text(
+            re.compile(r"^Paused until \d\d:\d\d, auto-reviews tooGitHub")
+        )
+        status.hover()
+        popover = status.locator(".sync-popover")
+        expect(popover).to_contain_text(
+            "auto-reviews start from pull requests that already synced"
+        )
+        expect(popover).to_contain_text(
+            "Auto-reviews wait when less than 2% of GitHub's GraphQL limit is left."
+        )
+
+        pr = self.open_pr(scenarios.REPO, "Change at the limit")
+        self.page.set_viewport_size({"width": 1800, "height": 900})
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{pr.number}")
+        box = self.auto_review_box()
+        expect(box).to_contain_text("Not reviewed yet.")
+        expect(box.locator(".auto-review-wait")).to_have_text(
+            re.compile(r"^Auto-reviews wait for GitHub's rate limit until \d\d:\d\d\.$")
+        )
+        self.page.goto(self.url + "#/auto-reviews")
+        expect(
+            self.page.locator(".auto-reviews-overview .auto-review-wait")
+        ).to_contain_text("New reviews wait for GitHub's rate limit until ")
+        self.assertEqual(pr.issue_comments, [])
+
+        # Once the window resets, the poll reviews it, and the notes go.
+        self.wait_for_reset(reset)
+        expect(self.page.locator(".auto-review-wait")).to_have_count(0)
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{pr.number}")
+        expect(box.locator(".agent-status")).to_have_text("posted", timeout=30_000)
+        expect(box.locator(".auto-review-wait")).to_have_count(0)
+
     def review_entry(self, title: str) -> Locator:
         return self.page.locator(".agent-entry").filter(has_text=title)
 

@@ -1470,7 +1470,7 @@ impl Db {
                 "SELECT p.repo, p.number, p.title, p.author, p.state, p.is_draft, p.updated_at, p.url,
                         (SELECT COUNT(*) FROM versions v WHERE v.repo = p.repo AND v.number = p.number),
                         p.body, p.base_ref, p.head_ref, p.approximate, p.drift, p.sync_error, p.stack,
-                        p.review, p.queued
+                        p.review, p.queued, p.created_at
                  FROM prs p WHERE p.repo = ? AND p.number = ?",
                 params![key.repo, key.number],
                 |r| {
@@ -1486,6 +1486,7 @@ impl Db {
                         stack,
                         r.get::<_, Option<String>>(16)?
                             .and_then(|j| serde_json::from_str(&j).ok()),
+                        r.get::<_, String>(18)?,
                     ))
                 },
             )
@@ -1501,6 +1502,7 @@ impl Db {
             sync_error,
             stack,
             review,
+            created_at,
         )) = row
         else {
             return Ok(None);
@@ -1517,6 +1519,7 @@ impl Db {
             drift,
             sync_error,
             review,
+            created_at,
         }))
     }
 
@@ -2393,6 +2396,20 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// `author`'s PRs in `repo` that were open at their last sync, as
+    /// (number, is_draft, head_oid), lowest number first.
+    pub fn open_prs_by(&self, repo: &str, author: &str) -> Result<Vec<(u64, bool, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT number, is_draft, head_oid FROM prs
+             WHERE repo = ? AND author = ? AND state = 'OPEN' ORDER BY number",
+        )?;
+        let rows = stmt.query_map(params![repo, author], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Appends an event to a session's transcript and returns its `seq`.

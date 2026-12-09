@@ -3,7 +3,9 @@
 //! section of a PR's sidebar that shows its latest review and asks for
 //! another.
 
-use grenadine_core::api::{AutoReviewDetail, AutoReviewEntry, AutoReviewState, PrKey};
+use grenadine_core::api::{
+    AutoReview, AutoReviewDetail, AutoReviewEntry, AutoReviewState, PrKey, RepoSettings,
+};
 use leptos::prelude::*;
 
 use crate::agents::{cost, status_class, status_label};
@@ -118,9 +120,22 @@ fn Entry(review: AutoReviewEntry, route: Signal<Route>) -> impl IntoView {
 /// The tab's page when no review is picked.
 #[component]
 pub fn Overview() -> impl IntoView {
+    let updates = expect_context::<Updates>();
+    let wait = move || {
+        let now = (js_sys::Date::now() / 1000.0) as i64;
+        let until = updates.sync.with(|s| s.reviews_paused_until);
+        until.filter(|&t| t > now).map(|t| {
+            let text = format!(
+                "New reviews wait for GitHub's rate limit until {}. Reviews you ask for still start.",
+                crate::topbar::hm(t)
+            );
+            view! { <p class="auto-review-wait">{text}</p> }
+        })
+    };
     view! {
         <div class="auto-reviews-overview">
             <h1>"Auto-reviews"</h1>
+            {wait}
             <p>
                 "Grenadine reviews the pull requests you open in its repositories, each in an "
                 "unattended agent session that posts its review on the pull request. A session "
@@ -277,11 +292,68 @@ fn badge(review: &AutoReviewEntry) -> AnyView {
     }
 }
 
+/// The PR as the PR box's rate limit note needs it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrFacts {
+    pub is_draft: bool,
+    /// When the PR was opened, in Unix seconds; `None` when unknown.
+    pub created_at: Option<i64>,
+}
+
+/// What the PR box says while a review of the PR's `head` would start
+/// but waits for GitHub's rate limit until `until`, else `None`.
+/// `latest` is the PR's latest review. Like the server's `due`, a draft
+/// in a repository that reviews only non-drafts, or a PR opened before
+/// auto-reviews were turned on or at an unknown time, gets no review
+/// and so no note.
+fn rate_limit_wait(
+    until: Option<i64>,
+    now: i64,
+    settings: Option<&RepoSettings>,
+    pr: PrFacts,
+    latest: Option<&AutoReviewEntry>,
+    head: Option<&str>,
+) -> Option<String> {
+    let until = until.filter(|&t| t > now)?;
+    let settings = settings.filter(|s| match s.auto_review {
+        AutoReview::Off => false,
+        AutoReview::NonDraft => !pr.is_draft,
+        AutoReview::IncludingDrafts => true,
+    })?;
+    let new = match (settings.auto_review_since, pr.created_at) {
+        (None, _) => false,
+        (Some(since), Some(created_at)) => created_at >= since,
+        // The server skips a PR whose creation time it doesn't know.
+        (Some(_), None) => false,
+    };
+    if !new {
+        return None;
+    }
+    let due = match latest {
+        None => true,
+        Some(r) if matches!(r.state, AutoReviewState::Queued | AutoReviewState::Running) => false,
+        // The server skips a head that any earlier review covered; only
+        // the latest review reaches the page, so a PR pushed back to an
+        // older reviewed commit still gets the note.
+        Some(r) => settings.rereview_on_push && head.is_some_and(|h| h != r.head_oid),
+    };
+    due.then(|| {
+        format!(
+            "Auto-reviews wait for GitHub's rate limit until {}.",
+            crate::topbar::hm(until)
+        )
+    })
+}
+
 /// The section of the sidebar of one of the viewer's open PRs: how its
 /// latest review went, and a button that asks for another. `head` is the
 /// PR's latest synced commit.
 #[component]
-pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl IntoView {
+pub fn PrSection(
+    key: PrKey,
+    #[prop(into)] head: Signal<Option<String>>,
+    #[prop(into)] pr: Signal<PrFacts>,
+) -> impl IntoView {
     let updates = expect_context::<Updates>();
     let reviews = {
         let key = key.clone();
@@ -291,6 +363,33 @@ pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl
             let key = key.clone();
             async move { api::pr_auto_reviews(&key).await }
         })
+    };
+    // Whether the repository reviews PRs by itself, for the rate limit's
+    // note; without them, no note.
+    let settings = {
+        let repo = key.repo.clone();
+        LocalResource::new(move || {
+            updates.repo_settings.track();
+            let repo = repo.clone();
+            async move { api::repo_settings(&repo).await.ok() }
+        })
+    };
+    let wait = move || {
+        let now = (js_sys::Date::now() / 1000.0) as i64;
+        let latest = reviews
+            .get()
+            .and_then(Result::ok)
+            .and_then(|list| list.into_iter().next());
+        let settings = settings.get().flatten();
+        rate_limit_wait(
+            updates.sync.with(|s| s.reviews_paused_until),
+            now,
+            settings.as_ref(),
+            pr.get(),
+            latest.as_ref(),
+            head.get().as_deref(),
+        )
+        .map(|text| view! { <p class="muted auto-review-wait">{text}</p> })
     };
     let error = RwSignal::new(None::<String>);
     // A request on its way, so a second click doesn't send another.
@@ -385,7 +484,109 @@ pub fn PrSection(key: PrKey, #[prop(into)] head: Signal<Option<String>>) -> impl
         <section class="auto-review-box">
             <h2>"Auto-review"</h2>
             {body}
+            {wait}
             {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grenadine_core::api::CostUnit;
+
+    use super::*;
+
+    fn review(head: &str, state: AutoReviewState) -> AutoReviewEntry {
+        AutoReviewEntry {
+            id: 1,
+            key: PrKey {
+                repo: "o/n".into(),
+                number: 2,
+            },
+            title: "t".into(),
+            url: "u".into(),
+            head_oid: head.into(),
+            state,
+            manual: false,
+            session: None,
+            status: None,
+            started_at: 0,
+            finished_at: None,
+            cost: 0.0,
+            cost_unit: CostUnit::Usd,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn rate_limit_waits() {
+        let on = RepoSettings {
+            auto_review: AutoReview::NonDraft,
+            rereview_on_push: true,
+            auto_review_since: Some(50),
+            ..RepoSettings::default()
+        };
+        let posted = review("a", AutoReviewState::Posted);
+        let pr = PrFacts {
+            is_draft: false,
+            created_at: Some(60),
+        };
+        let wait = |until, settings: &RepoSettings, latest: Option<&AutoReviewEntry>, head| {
+            rate_limit_wait(until, 100, Some(settings), pr, latest, Some(head))
+        };
+        // A new head, or a PR never reviewed, waits.
+        assert_eq!(
+            wait(Some(1000), &on, Some(&posted), "b").as_deref(),
+            Some("Auto-reviews wait for GitHub's rate limit until 00:16.")
+        );
+        assert!(wait(Some(1000), &on, None, "b").is_some());
+        // Not past the reset, nor when nothing pauses.
+        assert!(wait(Some(100), &on, Some(&posted), "b").is_none());
+        assert!(wait(None, &on, Some(&posted), "b").is_none());
+        // Not when the head was reviewed, or a review is on its way.
+        assert!(wait(Some(1000), &on, Some(&posted), "a").is_none());
+        let running = review("a", AutoReviewState::Running);
+        assert!(wait(Some(1000), &on, Some(&running), "b").is_none());
+        // Not when the repository wouldn't review it.
+        let once = RepoSettings {
+            rereview_on_push: false,
+            ..on.clone()
+        };
+        assert!(wait(Some(1000), &once, Some(&posted), "b").is_none());
+        assert!(wait(Some(1000), &once, None, "b").is_some());
+        let off = RepoSettings {
+            auto_review: AutoReview::Off,
+            ..on.clone()
+        };
+        assert!(wait(Some(1000), &off, None, "b").is_none());
+        assert!(rate_limit_wait(Some(1000), 100, None, pr, None, Some("b")).is_none());
+        // Nor for a draft in a repository that reviews only non-drafts.
+        let draft = PrFacts {
+            is_draft: true,
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), draft, None, Some("b")).is_none());
+        let drafts = RepoSettings {
+            auto_review: AutoReview::IncludingDrafts,
+            ..on.clone()
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&drafts), draft, None, Some("b")).is_some());
+        // Nor for a PR opened before auto-reviews were turned on, or at an
+        // unknown time.
+        let old = PrFacts {
+            created_at: Some(40),
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), old, None, Some("b")).is_none());
+        let unknown = PrFacts {
+            created_at: None,
+            ..pr
+        };
+        assert!(rate_limit_wait(Some(1000), 100, Some(&on), unknown, None, Some("b")).is_none());
+        let never = RepoSettings {
+            auto_review_since: None,
+            ..on.clone()
+        };
+        assert!(wait(Some(1000), &never, None, "b").is_none());
     }
 }

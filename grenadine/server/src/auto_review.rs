@@ -6,6 +6,12 @@
 //! for each review. A session that ends without posting is asked again a
 //! few times, since posting can fail for reasons that pass.
 //!
+//! While the inbox searches pause to keep GitHub's rate limit, the polls
+//! look for due PRs among the viewer's PRs that already synced at their
+//! heads instead, as a push from a session syncs them. Reviews started
+//! that way, or by a poll, wait while GitHub's GraphQL limit is nearly
+//! spent (`GitHub::reviews_paused_until`); asked-for ones don't.
+//!
 //! A review can also be asked for from the PR's page, whatever the
 //! repository's settings say. It's queued, and starts as soon as fewer
 //! than `MAX_RUNNING` reviews run, before the poller starts any. A PR has
@@ -181,11 +187,33 @@ pub async fn search(state: &State) -> Result<Vec<Hit>> {
     }
 }
 
+/// A PR of the viewer's that may be due for a review: a search hit, or a
+/// PR as it was stored by its last sync.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub key: PrKey,
+    /// OPEN, CLOSED or MERGED.
+    pub state: String,
+    pub is_draft: bool,
+    pub head_oid: String,
+}
+
+impl From<&Hit> for Candidate {
+    fn from(hit: &Hit) -> Self {
+        Candidate {
+            key: hit.key.clone(),
+            state: hit.state.clone(),
+            is_draft: hit.is_draft,
+            head_oid: hit.head_oid.clone(),
+        }
+    }
+}
+
 /// Whether `hit` gets a review now. `created_at` is when the PR was
 /// opened, in Unix seconds; `reviews` are its earlier reviews; `running`
 /// counts the reviews of any PR that are running.
 fn due(
-    hit: &Hit,
+    hit: &Candidate,
     settings: &RepoSettings,
     created_at: i64,
     reviews: &[AutoReviewEntry],
@@ -232,8 +260,9 @@ fn running(db: &Db) -> Result<usize> {
 
 /// Starts a review of each of `hits` that is due, once it has synced at
 /// its head. Failures are logged; the PR gets another try next poll
-/// unless its review was recorded as failed. The queued reviews go first.
-pub async fn start_due(state: &Arc<State>, hits: &[Hit]) {
+/// unless its review was recorded as failed. The queued reviews go
+/// first, and only they start while GitHub's limit is nearly spent.
+pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
     let now = agent::now();
     match state.db.prune_auto_reviews(now - KEEP) {
         Ok(true) => state.send(ServerEvent::AutoReviewsChanged),
@@ -243,6 +272,10 @@ pub async fn start_due(state: &Arc<State>, hits: &[Hit]) {
     let _starting = STARTING.lock().await;
     if let Err(e) = start_queued_locked(state).await {
         tracing::warn!("can't start the queued reviews: {e:#}");
+    }
+    if let Some(until) = state.github.reviews_paused_until() {
+        tracing::debug!("reviews wait for GitHub's rate limit until {until}");
+        return;
     }
     let mut running = match running(&state.db) {
         Ok(n) => n,
@@ -290,6 +323,60 @@ pub async fn start_due(state: &Arc<State>, hits: &[Hit]) {
             ),
         }
     }
+}
+
+/// Like `start_due`, for the viewer's open PRs as their last syncs
+/// stored them, for when the searches that find them pause. A stored PR
+/// can be behind GitHub; one that didn't sync at its stored head is
+/// skipped, and a newer head gets its review once the searches find it.
+/// Only PRs in `State::fresh` count: one closed on GitHub since the
+/// last search found it may still be stored as open.
+pub async fn start_due_synced(state: &Arc<State>) {
+    let candidates = match synced_candidates(state).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("can't list the synced PRs to review: {e:#}");
+            Vec::new()
+        }
+    };
+    start_due(state, &candidates).await;
+}
+
+/// The viewer's open PRs, as stored, in the repositories that review
+/// them, of those in `State::fresh`. After a restart during a pause no
+/// search has told the viewer's login yet, so it's looked up; `fresh`
+/// starts empty then too, and fills as the PRs sync, e.g. after a push.
+async fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
+    let mut repos = Vec::new();
+    for repo in state.repos.keys() {
+        if state.db.repo_settings(repo)?.auto_review != AutoReview::Off {
+            repos.push(repo);
+        }
+    }
+    if repos.is_empty() {
+        return Ok(Vec::new());
+    }
+    let viewer = state.viewer_login().await?;
+    let fresh = state.fresh.lock().unwrap().clone();
+    let mut candidates = Vec::new();
+    for repo in repos {
+        for (number, is_draft, head_oid) in state.db.open_prs_by(repo, &viewer)? {
+            let key = PrKey {
+                repo: repo.clone(),
+                number,
+            };
+            if !fresh.contains_key(&key) {
+                continue;
+            }
+            candidates.push(Candidate {
+                key,
+                state: "OPEN".into(),
+                is_draft,
+                head_oid,
+            });
+        }
+    }
+    Ok(candidates)
 }
 
 /// Why a review can't be asked for.
@@ -446,7 +533,12 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
 }
 
 /// Starts the review of `hit`. Returns whether it's running.
-async fn start(state: &Arc<State>, hit: &Hit, settings: &RepoSettings, detail: &PrDetail) -> bool {
+async fn start(
+    state: &Arc<State>,
+    hit: &Candidate,
+    settings: &RepoSettings,
+    detail: &PrDetail,
+) -> bool {
     let key = &hit.key;
     if !state.agents.offered(settings.review_backend).await {
         tracing::warn!(
@@ -826,8 +918,8 @@ mod tests {
 
     use super::*;
 
-    fn hit(draft: bool, head: &str) -> Hit {
-        Hit {
+    fn hit(draft: bool, head: &str) -> Candidate {
+        Candidate::from(&Hit {
             key: PrKey {
                 repo: "o/n".into(),
                 number: 2,
@@ -844,7 +936,7 @@ mod tests {
             ci: None,
             review_decision: None,
             facts: Default::default(),
-        }
+        })
     }
 
     fn entry(head: &str, state: AutoReviewState) -> AutoReviewEntry {
@@ -1088,6 +1180,7 @@ mod tests {
             drift: None,
             sync_error: None,
             review: None,
+            created_at: String::new(),
         }
     }
 
@@ -1785,8 +1878,30 @@ sleep 30
     }
 
     /// Stores PR `number` of the fixture's repository as synced at
-    /// `head`, opened by `author`, `pr_state`, with the viewer "me".
+    /// `head`, opened by `author`, `pr_state`, with the viewer "me", and
+    /// as fresh.
     fn store_pr(state: &State, slug: &str, number: u64, head: &str, author: &str, pr_state: &str) {
+        store_pr_at(state, slug, number, head, head, author, pr_state);
+    }
+
+    /// Like `store_pr`, with `head` as the PR's head and `synced` as the
+    /// commit its versions end at.
+    fn store_pr_at(
+        state: &State,
+        slug: &str,
+        number: u64,
+        head: &str,
+        synced: &str,
+        author: &str,
+        pr_state: &str,
+    ) {
+        state.fresh.lock().unwrap().insert(
+            PrKey {
+                repo: slug.into(),
+                number,
+            },
+            std::time::Instant::now(),
+        );
         state
             .db
             .store_sync(
@@ -1813,7 +1928,7 @@ sleep 30
                 },
                 &[Version {
                     number: 1,
-                    sha: head.into(),
+                    sha: synced.into(),
                     merge_base: None,
                     kind: VersionKind::Initial,
                     pushed_at: None,
@@ -2017,6 +2132,98 @@ sleep 30
         let r = state.db.auto_review(id).unwrap().unwrap();
         assert_eq!(r.state, AutoReviewState::Cancelled);
         assert!(r.finished_at.is_some());
+    }
+
+    /// While the searches pause, the viewer's PRs that synced at their
+    /// heads are reviewed from what's stored.
+    #[tokio::test]
+    async fn reviews_start_from_synced_prs() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::agent::tests::state_with_claude(&fx, dir.path(), STALL);
+        let slug = fx.clone.slug.clone();
+        let head = fx.clone.head().unwrap();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        store_pr(&state, &slug, 2, &head, "me", "OPEN");
+        store_pr(&state, &slug, 3, &head, "other", "OPEN");
+        store_pr(&state, &slug, 4, &head, "me", "MERGED");
+        // Its head moved on GitHub, and it hasn't synced since.
+        store_pr_at(&state, &slug, 5, "newer", &head, "me", "OPEN");
+        // Stored as open, but neither the latest search found it nor did
+        // it sync since: it may have been closed on GitHub.
+        store_pr(&state, &slug, 6, &head, "me", "OPEN");
+        state.fresh.lock().unwrap().remove(&PrKey {
+            repo: slug.clone(),
+            number: 6,
+        });
+
+        // Without the viewer's login, which the fixture's GitHub can't
+        // tell, nothing is known to be theirs.
+        start_due_synced(&state).await;
+        assert!(state.db.auto_reviews().unwrap().is_empty());
+
+        state.set_viewer("me");
+        start_due_synced(&state).await;
+        let reviews = state.db.auto_reviews().unwrap();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        let r = &reviews[0];
+        assert_eq!(r.key.number, 2);
+        assert_eq!(r.state, AutoReviewState::Running);
+        assert_eq!(r.head_oid, head);
+        assert!(!r.manual);
+        agent::delete(&state, r.session.as_ref().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// While GitHub's GraphQL limit is nearly spent, due PRs wait, but a
+    /// review that was asked for still starts.
+    #[tokio::test]
+    async fn reviews_wait_for_the_rate_limit() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::agent::tests::state_with_claude(&fx, dir.path(), STALL);
+        let slug = fx.clone.slug.clone();
+        let head = fx.clone.head().unwrap();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        state.set_viewer("me");
+        store_pr(&state, &slug, 2, &head, "me", "OPEN");
+        store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        let now = agent::now();
+        let spent = crate::ratelimit::LimitState {
+            limit: 5000,
+            remaining: 100,
+            used: 4900,
+            reset: now + 3600,
+            seen: now,
+        };
+        state
+            .github
+            .saw_limit(grenadine_core::api::ApiResource::GraphQl, spent);
+        assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
+        let pr3 = PrKey {
+            repo: slug.clone(),
+            number: 3,
+        };
+        let asked = state
+            .db
+            .queue_auto_review(&pr3, &head, "t", "u", now)
+            .unwrap()
+            .unwrap();
+
+        start_due_synced(&state).await;
+        let reviews = state.db.auto_reviews().unwrap();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        assert_eq!(reviews[0].id, asked);
+        assert_eq!(reviews[0].state, AutoReviewState::Running);
+        let session = reviews[0].session.clone().unwrap();
+        agent::delete(&state, &session).await.unwrap();
     }
 
     fn person(login: &str) -> Person {

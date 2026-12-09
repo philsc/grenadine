@@ -1193,6 +1193,24 @@ impl GitHub {
             .paused_until(priority, chrono::Utc::now().timestamp())
     }
 
+    /// The reset time until which the reviews the server starts by
+    /// itself wait, else `None`.
+    pub fn reviews_paused_until(&self) -> Option<i64> {
+        self.usage
+            .lock()
+            .unwrap()
+            .reviews_paused_until(chrono::Utc::now().timestamp())
+    }
+
+    /// Records a counter's state as if a response had reported it.
+    #[cfg(test)]
+    pub fn saw_limit(&self, resource: ApiResource, state: LimitState) {
+        self.usage
+            .lock()
+            .unwrap()
+            .saw(resource, "test", Vec::new(), state);
+    }
+
     /// Lets `kind`'s request on `resource` go under the current
     /// priority, or refuses it to keep the limit.
     fn admit(&self, kind: &'static str, resource: ApiResource) -> Result<()> {

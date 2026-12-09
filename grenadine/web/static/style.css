@@ -3530,6 +3530,9 @@ dialog.settings-dialog::backdrop {
   margin-top: 0;
   font-size: 20px;
 }
+.auto-review-wait {
+  color: var(--warn-fg);
+}
 .review-note {
   margin-right: auto;
   font-size: 12px;

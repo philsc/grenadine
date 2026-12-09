@@ -53,9 +53,15 @@ pub(crate) fn hms(ts: i64) -> String {
 }
 
 fn label(status: &SyncStatus, now: i64) -> String {
+    let reviews = status.reviews_paused_until.filter(|&t| t > now);
     match status.phase {
         SyncPhase::Idle if status.paused_until.is_some_and(|t| t > now) => {
-            format!("Paused until {}", hm(status.paused_until.unwrap()))
+            let until = status.paused_until.unwrap();
+            match reviews {
+                Some(r) if r == until => format!("Paused until {}, auto-reviews too", hm(until)),
+                Some(r) => format!("Paused until {}, auto-reviews until {}", hm(until), hm(r)),
+                None => format!("Paused until {}", hm(until)),
+            }
         }
         SyncPhase::Searching => "Checking GitHub…".into(),
         SyncPhase::Syncing => {
@@ -233,6 +239,9 @@ pub fn Topbar(
                 let status = updates.sync.get();
                 let at = now.get();
                 let error = status.phase == SyncPhase::Idle && status.last_error.is_some();
+                let reviews_paused = status.reviews_paused_until.is_some_and(|t| t > at);
+                // Auto-reviews only wait below 2% of the GraphQL limit, by
+                // when the searches have paused too.
                 let paused = status.phase == SyncPhase::Idle
                     && status.paused_until.is_some_and(|t| t > at);
                 let popover = if paused {
@@ -242,6 +251,16 @@ pub fn Topbar(
                             "less than 20% of it is left, and inbox searches when less than 10% "
                             "is left. Your own actions keep working until it runs out."
                         </p>
+                        <p class="sync-paused">
+                            "While searches pause, auto-reviews start from pull requests that "
+                            "already synced."
+                        </p>
+                        {reviews_paused.then(|| view! {
+                            <p class="sync-paused">
+                                "Auto-reviews wait when less than 2% of GitHub's GraphQL limit "
+                                "is left. Reviews you ask for still start."
+                            </p>
+                        })}
                         <p><a href="#/debug">"Details"</a></p>
                     }.into_any())
                 } else {
@@ -287,6 +306,7 @@ mod tests {
             last_finished: finished,
             last_error: error.map(str::to_owned),
             paused_until: None,
+            reviews_paused_until: None,
         }
     }
 
@@ -312,6 +332,16 @@ mod tests {
         s.paused_until = Some(1000);
         assert!(label(&s, 100).starts_with("Paused until "));
         // Past the reset the label is back to normal.
+        assert_eq!(label(&s, 1000), "Synced 16m ago");
+
+        // Auto-reviews wait too, until the same reset or an earlier one.
+        s.reviews_paused_until = Some(1000);
+        assert_eq!(label(&s, 100), "Paused until 00:16, auto-reviews too");
+        s.reviews_paused_until = Some(700);
+        assert_eq!(
+            label(&s, 100),
+            "Paused until 00:16, auto-reviews until 00:11"
+        );
         assert_eq!(label(&s, 1000), "Synced 16m ago");
     }
 

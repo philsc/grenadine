@@ -419,6 +419,7 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
         started_at: agent::now(),
         system: system::Sampler::default(),
         viewer: std::sync::Mutex::new(None),
+        fresh: std::sync::Mutex::new(BTreeMap::new()),
         update,
         shutdown: shutdown.clone(),
         dictation,
