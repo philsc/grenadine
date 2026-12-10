@@ -1184,7 +1184,8 @@ fn start_model_key(draft: &str) -> String {
 
 /// The prompt a draft started terminal-only with, kept like its start
 /// mode until the session's composer takes it over, with the draft's
-/// attachments, unsent. Its presence marks a terminal-only start.
+/// attachments, unsent. Its presence marks a terminal-only start; the
+/// text itself only counts if the draft is gone, see `adopt_start`.
 fn start_carry_key(draft: &str) -> String {
     format!("grenadine.agent-start-carry.{draft}")
 }
@@ -1223,7 +1224,10 @@ fn forget_start(draft: &str) {
 /// page opens.
 fn adopt_start(draft: &str, session: &str) {
     let Some(s) = storage() else { return };
-    if let Ok(Some(prompt)) = s.get_item(&start_carry_key(draft)) {
+    if let Ok(Some(carried)) = s.get_item(&start_carry_key(draft)) {
+        // The prompt box stays editable while the session starts, so the
+        // draft's text is newer than the one the start went with.
+        let prompt = drafts::stored_prompt(draft).unwrap_or(carried);
         if !prompt.is_empty() {
             let _ = s.set_item(&draft_key(session), &prompt);
         }

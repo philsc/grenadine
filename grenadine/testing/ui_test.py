@@ -8318,6 +8318,19 @@ class AgentTest(ServerTestCase):
             "notes.txt"
         )
 
+    def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
+        held = self.hold_agent_posts()
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        prompt = self.page.get_by_label("Prompt")
+        prompt.fill("write a note")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        prompt.press_sequentially(" about terminals")
+        held[0].continue_()
+        expect(self.page.get_by_label("Follow-up")).to_have_value(
+            "write a note about terminals"
+        )
+
     def test_processes(self) -> None:
         self.session_page(1200)
         toggle = self.page.get_by_role("button", name="Terminal", exact=True)

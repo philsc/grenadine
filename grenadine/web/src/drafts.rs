@@ -94,6 +94,19 @@ fn find(list: &[Draft], repo: &str, pr: &str) -> Option<String> {
         .map(|d| d.id.clone())
 }
 
+/// The drafts as last saved.
+fn stored() -> Vec<Draft> {
+    storage()
+        .and_then(|s| s.get_item(KEY).ok().flatten())
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
+}
+
+/// The prompt last saved for the draft `id`, if it's still there.
+pub fn stored_prompt(id: &str) -> Option<String> {
+    stored().into_iter().find(|d| d.id == id).map(|d| d.prompt)
+}
+
 /// All the drafts, saved whenever one changes.
 #[derive(Clone, Copy)]
 pub struct Drafts {
@@ -110,11 +123,7 @@ impl Drafts {
     /// Loads the drafts left from before, with `open` the one whose form is
     /// shown.
     pub fn load(open: Option<&str>) -> Drafts {
-        let list = storage()
-            .and_then(|s| s.get_item(KEY).ok().flatten())
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default();
-        let drafts = RwSignal::new(prune(list, open));
+        let drafts = RwSignal::new(prune(stored(), open));
         Effect::new(move |_| {
             let Some(s) = storage() else { return };
             drafts.with(|list| {
