@@ -8331,6 +8331,53 @@ class AgentTest(ServerTestCase):
             "write a note about terminals"
         )
 
+    def test_terminal_only_keeps_files_uploading_while_starting(self) -> None:
+        held = self.hold_agent_posts()
+        uploads = []
+        self.page.route(
+            re.compile(r"/api/uploads\?name="), lambda route: uploads.append(route)
+        )
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Prompt").fill("write a note")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        # Attached after the click, and still uploading when the session's
+        # composer takes it over.
+        self.page.locator(".agent-form input[type=file]").set_input_files(
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {"name": "more.txt", "mimeType": "text/plain", "buffer": b"hi"},
+            ]
+        )
+        for _ in range(100):
+            if len(uploads) == 2:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(uploads), 2)
+        held[0].continue_()
+        expect(self.page.get_by_label("Follow-up")).to_have_value("write a note")
+        chips = self.page.locator(".composer .prompt-file")
+        notes = chips.filter(has_text="notes.txt")
+        more = chips.filter(has_text="more.txt")
+        send = self.page.get_by_role("button", name="Send", exact=True)
+        expect(notes).to_contain_text("Uploading")
+        expect(more).to_contain_text("Uploading")
+        expect(send).to_be_disabled()
+
+        # One upload finishes and one fails; both show in the composer.
+        for route in uploads:
+            if "notes.txt" in route.request.url:
+                route.continue_()
+            else:
+                route.abort()
+        expect(notes).to_contain_text("5 B")
+        expect(more).to_contain_text("Failed")
+        self.page.get_by_role("button", name="Remove more.txt").click()
+        expect(send).to_be_enabled()
+        self.page.reload()
+        expect(chips).to_have_count(1)
+        expect(notes).to_contain_text("5 B")
+
     def test_processes(self) -> None:
         self.session_page(1200)
         toggle = self.page.get_by_role("button", name="Terminal", exact=True)
