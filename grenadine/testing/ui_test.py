@@ -8331,6 +8331,100 @@ class AgentTest(ServerTestCase):
             "write a note about terminals"
         )
 
+    def lose_terminal_only_answer(self) -> Callable[[], None]:
+        """Starts a session terminal-only from a draft with a prompt, an
+        image and a file, and drops the server's answer. The session list,
+        which would show the page the session it made anyway, is held until
+        the returned function is called."""
+        posts = []
+        held = []
+        listings = []
+
+        def hold(route) -> None:
+            if route.request.method == "POST" and not posts:
+                # The page may ask for the sessions before the fetch is done.
+                posts.append(route)
+                route.fetch()
+                held.append(route)
+            elif route.request.method == "GET" and posts:
+                listings.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("write a note")
+        self.page.locator(".agent-form input[type=file]").set_input_files(
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {
+                    "name": "dot.png",
+                    "mimeType": "image/png",
+                    "buffer": base64.b64decode(PNG),
+                },
+            ]
+        )
+        expect(self.page.locator(".agent-form .prompt-file")).to_contain_text("5 B")
+        expect(self.page.locator(".agent-form .prompt-image img")).to_have_count(1)
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        held[0].abort()
+        expect(self.page.locator(".agent-form .error")).to_contain_text(
+            "Failed to fetch"
+        )
+        self.wait_held(listings)
+        # Unrouting lets the held requests go on.
+        return lambda: self.page.unroute("**/api/agents", hold)
+
+    def expect_carried(self) -> None:
+        """The session's composer has what the draft had, for good."""
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        for _ in range(2):
+            expect(self.page.get_by_label("Follow-up")).to_have_value("write a note")
+            expect(self.page.locator(".composer .prompt-file")).to_contain_text(
+                "notes.txt"
+            )
+            expect(self.page.locator(".composer .prompt-image img")).to_have_count(1)
+            self.page.reload()
+
+    def test_terminal_only_keeps_the_prompt_when_the_answer_is_lost(self) -> None:
+        show_sessions = self.lose_terminal_only_answer()
+        show_sessions()
+        self.expect_carried()
+        expect(self.page.locator(".agent-draft")).to_have_count(0)
+        expect(
+            self.page.locator(".composer").get_by_label("Permissions")
+        ).to_have_value("auto")
+
+    def test_start_after_a_lost_terminal_only_answer_keeps_the_prompt(self) -> None:
+        show_sessions = self.lose_terminal_only_answer()
+        # The server answers with the terminal-only session, which didn't
+        # take the prompt this start came with.
+        self.page.get_by_role("button", name="Start", exact=True).click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        show_sessions()
+        self.expect_carried()
+
+    def test_start_after_a_failed_terminal_only_sends_the_prompt_once(self) -> None:
+        held = self.hold_agent_posts()
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("say hello")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        # It never reaches the server.
+        held[0].abort()
+        expect(self.page.locator(".agent-form .error")).to_contain_text(
+            "Failed to fetch"
+        )
+        self.page.unroute("**/api/agents")
+        self.page.get_by_role("button", name="Start", exact=True).click()
+        expect(self.page.locator(".transcript .turn-prompt")).to_contain_text(
+            "say hello"
+        )
+        expect(self.page.get_by_label("Follow-up")).to_have_value("")
+
     def test_terminal_only_keeps_files_uploading_while_starting(self) -> None:
         held = self.hold_agent_posts()
         uploads = []
