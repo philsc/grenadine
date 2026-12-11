@@ -222,6 +222,48 @@ pub fn forget(key: &str) {
     });
 }
 
+/// Moves the images stored under `from` to `to`, e.g. from a new-session
+/// draft to the session it became. The read, the write and the delete go
+/// in one transaction, made now if the database is open: a composer for
+/// `to` that loads later reads after it, and a `forget(from)` right after
+/// this deletes after it.
+pub fn rename(from: &str, to: &str) {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    match DATABASE.with(|d| d.borrow().clone()) {
+        Some(db) => move_images(&db, from, to),
+        None => spawn_local(async move {
+            if let Some(db) = db().await {
+                move_images(&db, from, to);
+            }
+        }),
+    }
+}
+
+fn move_images(db: &web_sys::IdbDatabase, from: String, to: String) {
+    let Some(store) = store(db, web_sys::IdbTransactionMode::Readwrite) else {
+        return;
+    };
+    let Ok(get) = store.get(&JsValue::from_str(&from)) else {
+        warn("can't read the stored images");
+        return;
+    };
+    let read = get.clone();
+    // The transaction is still active while its request's callback runs,
+    // so the write and the delete join it.
+    let done = Closure::once_into_js(move || {
+        let Ok(value) = read.result() else { return };
+        if value.is_undefined() {
+            return;
+        }
+        if store.put_with_key(&value, &to.into()).is_err() {
+            warn("can't store the images");
+            return;
+        }
+        let _ = store.delete(&from.into());
+    });
+    get.set_onsuccess(Some(done.unchecked_ref()));
+}
+
 /// Deletes the stored images `keep` rejects, e.g. `new-session.*` keys
 /// whose draft is gone. Called once at page load.
 pub fn sweep(keep: impl Fn(&str) -> bool + 'static) {

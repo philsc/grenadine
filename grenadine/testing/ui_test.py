@@ -967,9 +967,6 @@ class ServerTestCase(unittest.TestCase):
         """Adds the PRs the tests expect; there are none by default."""
         gh.repo(scenarios.REPO)
 
-    # Whether the database may go on tmpfs, which can be mounted noexec.
-    DB_ON_TMPFS: ClassVar[bool] = True
-
     @classmethod
     def prepare(cls, tmp: Path, bin_dir: Path, env: dict[str, str]) -> None:
         """Changes what the server is started with: the directory first on
@@ -1049,17 +1046,20 @@ class ServerTestCase(unittest.TestCase):
         # The database goes on tmpfs where there is one. Each of its
         # commits waits for an fsync, which on a remote executor whose disk
         # is busy with other actions' inputs held the server's startup for
-        # 30s. The worktrees stay where the server would put them.
-        db_dir = tmp
-        if cls.DB_ON_TMPFS and os.access("/dev/shm", os.W_OK):
+        # 30s. The server gets a link to it, because it runs its updates
+        # from next to the path it's given, and tmpfs can be mounted noexec.
+        # The worktrees stay where the server would put them.
+        db = tmp / "grenadine.db"
+        if os.access("/dev/shm", os.W_OK):
             db_dir = Path(tempfile.mkdtemp(dir="/dev/shm"))
             cls.addClassCleanup(shutil.rmtree, db_dir, ignore_errors=True)
+            db.symlink_to(db_dir / db.name)
         cls.server_args = (
             [
                 os.environ["GRENADINE_SERVER"],
                 *repo_flags,
                 f"--port={port}",
-                f"--db={db_dir / 'grenadine.db'}",
+                f"--db={db}",
                 f"--worktrees={tmp / 'worktrees'}",
                 f"--github-api={api}",
                 f"--devin={devin}",
@@ -8254,17 +8254,22 @@ class AgentTest(ServerTestCase):
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         start = self.page.get_by_role("button", name="Terminal only")
-        # A typed prompt would be dropped, so it needs an empty box.
-        self.page.get_by_label("Prompt").fill("not yet")
-        expect(start).to_be_disabled()
-        self.page.get_by_label("Prompt").fill("")
         expect(start).to_be_enabled()
-        # So would an attached file.
+        # A prompt half written, with an image and a file, goes along
+        # unsent.
+        self.page.get_by_label("Prompt").fill("write a note")
         self.page.locator(".agent-form input[type=file]").set_input_files(
-            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"}]
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {
+                    "name": "dot.png",
+                    "mimeType": "image/png",
+                    "buffer": base64.b64decode(PNG),
+                },
+            ]
         )
-        expect(start).to_be_disabled()
-        self.page.get_by_role("button", name="Remove notes.txt").click()
+        expect(self.page.locator(".agent-form .prompt-file")).to_have_count(1)
+        expect(self.page.locator(".agent-form .prompt-image img")).to_have_count(1)
         expect(start).to_be_enabled()
         start.click()
 
@@ -8288,12 +8293,184 @@ class AgentTest(ServerTestCase):
         expect(screen).to_contain_text(f"in-{session}")
         expect(self.page.locator(".transcript .turn-end")).to_have_count(1)
 
-        # The first message starts the agent, which titles the session.
-        self.page.get_by_label("Follow-up").fill("write a note")
-        self.page.get_by_label("Follow-up").press("Enter")
+        # The prompt and its attachments wait in the session's box, and
+        # stay there through a reload.
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_value("write a note")
+        chips = self.page.locator(".composer .prompt-file")
+        images = self.page.locator(".composer .prompt-image img")
+        expect(chips).to_have_text(re.compile("notes.txt"))
+        expect(images).to_have_count(1)
+        self.page.reload()
+        expect(follow_up).to_have_value("write a note")
+        expect(chips).to_have_text(re.compile("notes.txt"))
+        expect(images).to_have_count(1)
+
+        # Sending it starts the agent, which titles the session.
+        follow_up.press("Enter")
         expect(self.page.locator(".transcript .turn-end")).to_have_count(2)
         expect(hint).to_have_text("Started without an agent.")
         expect(title).to_have_text("Task: write a note")
+        expect(follow_up).to_have_value("")
+        expect(chips).to_have_count(0)
+        expect(images).to_have_count(0)
+        expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
+            "notes.txt"
+        )
+
+    def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
+        held = self.hold_agent_posts()
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        prompt = self.page.get_by_label("Prompt")
+        prompt.fill("write a note")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        prompt.press_sequentially(" about terminals")
+        held[0].continue_()
+        expect(self.page.get_by_label("Follow-up")).to_have_value(
+            "write a note about terminals"
+        )
+
+    def lose_terminal_only_answer(self) -> Callable[[], None]:
+        """Starts a session terminal-only from a draft with a prompt, an
+        image and a file, and drops the server's answer. The session list,
+        which would show the page the session it made anyway, is held until
+        the returned function is called."""
+        posts = []
+        held = []
+        listings = []
+
+        def hold(route) -> None:
+            if route.request.method == "POST" and not posts:
+                # The page may ask for the sessions before the fetch is done.
+                posts.append(route)
+                route.fetch()
+                held.append(route)
+            elif route.request.method == "GET" and posts:
+                listings.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("write a note")
+        self.page.locator(".agent-form input[type=file]").set_input_files(
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {
+                    "name": "dot.png",
+                    "mimeType": "image/png",
+                    "buffer": base64.b64decode(PNG),
+                },
+            ]
+        )
+        expect(self.page.locator(".agent-form .prompt-file")).to_contain_text("5 B")
+        expect(self.page.locator(".agent-form .prompt-image img")).to_have_count(1)
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        held[0].abort()
+        expect(self.page.locator(".agent-form .error")).to_contain_text(
+            "Failed to fetch"
+        )
+        self.wait_held(listings)
+        # Unrouting lets the held requests go on.
+        return lambda: self.page.unroute("**/api/agents", hold)
+
+    def expect_carried(self) -> None:
+        """The session's composer has what the draft had, for good."""
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        for _ in range(2):
+            expect(self.page.get_by_label("Follow-up")).to_have_value("write a note")
+            expect(self.page.locator(".composer .prompt-file")).to_contain_text(
+                "notes.txt"
+            )
+            expect(self.page.locator(".composer .prompt-image img")).to_have_count(1)
+            self.page.reload()
+
+    def test_terminal_only_keeps_the_prompt_when_the_answer_is_lost(self) -> None:
+        show_sessions = self.lose_terminal_only_answer()
+        show_sessions()
+        self.expect_carried()
+        expect(self.page.locator(".agent-draft")).to_have_count(0)
+        expect(
+            self.page.locator(".composer").get_by_label("Permissions")
+        ).to_have_value("auto")
+
+    def test_start_after_a_lost_terminal_only_answer_keeps_the_prompt(self) -> None:
+        show_sessions = self.lose_terminal_only_answer()
+        # The server answers with the terminal-only session, which didn't
+        # take the prompt this start came with.
+        self.page.get_by_role("button", name="Start", exact=True).click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        show_sessions()
+        self.expect_carried()
+
+    def test_start_after_a_failed_terminal_only_sends_the_prompt_once(self) -> None:
+        held = self.hold_agent_posts()
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("say hello")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        # It never reaches the server.
+        held[0].abort()
+        expect(self.page.locator(".agent-form .error")).to_contain_text(
+            "Failed to fetch"
+        )
+        self.page.unroute("**/api/agents")
+        self.page.get_by_role("button", name="Start", exact=True).click()
+        expect(self.page.locator(".transcript .turn-prompt")).to_contain_text(
+            "say hello"
+        )
+        expect(self.page.get_by_label("Follow-up")).to_have_value("")
+
+    def test_terminal_only_keeps_files_uploading_while_starting(self) -> None:
+        held = self.hold_agent_posts()
+        uploads = []
+        self.page.route(
+            re.compile(r"/api/uploads\?name="), lambda route: uploads.append(route)
+        )
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Prompt").fill("write a note")
+        self.page.get_by_role("button", name="Terminal only").click()
+        self.wait_held(held)
+        # Attached after the click, and still uploading when the session's
+        # composer takes it over.
+        self.page.locator(".agent-form input[type=file]").set_input_files(
+            [
+                {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"},
+                {"name": "more.txt", "mimeType": "text/plain", "buffer": b"hi"},
+            ]
+        )
+        for _ in range(100):
+            if len(uploads) == 2:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(uploads), 2)
+        held[0].continue_()
+        expect(self.page.get_by_label("Follow-up")).to_have_value("write a note")
+        chips = self.page.locator(".composer .prompt-file")
+        notes = chips.filter(has_text="notes.txt")
+        more = chips.filter(has_text="more.txt")
+        send = self.page.get_by_role("button", name="Send", exact=True)
+        expect(notes).to_contain_text("Uploading")
+        expect(more).to_contain_text("Uploading")
+        expect(send).to_be_disabled()
+
+        # One upload finishes and one fails; both show in the composer.
+        for route in uploads:
+            if "notes.txt" in route.request.url:
+                route.continue_()
+            else:
+                route.abort()
+        expect(notes).to_contain_text("5 B")
+        expect(more).to_contain_text("Failed")
+        self.page.get_by_role("button", name="Remove more.txt").click()
+        expect(send).to_be_enabled()
+        self.page.reload()
+        expect(chips).to_have_count(1)
+        expect(notes).to_contain_text("5 B")
 
     def test_processes(self) -> None:
         self.session_page(1200)
@@ -8539,6 +8716,51 @@ class AgentTest(ServerTestCase):
         follow_up.fill("say more")
         follow_up.press("Enter")
         expect(transcript.locator(".turn-prompt")).to_have_text(["say one", "say more"])
+
+    def test_pr_agents_panel_drops_the_draft_when_the_answer_is_lost(self) -> None:
+        lost: list[Route] = []
+
+        def lose_answer(route: Route) -> None:
+            if route.request.method == "POST":
+                route.fetch()
+                route.abort()
+                lost.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", lose_answer)
+        panel = self.pr_page()
+        panel.locator(".pr-agents-toggle").click()
+        panel.locator(".session-hints summary").click()
+        panel.get_by_label("Permissions", exact=True).select_option(label="Auto")
+        panel.get_by_label("Prompt").fill("write a note")
+        panel.locator(".agent-form input[type=file]").set_input_files(
+            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"}]
+        )
+        expect(panel.locator(".agent-form .prompt-file")).to_contain_text("5 B")
+        panel.get_by_role("button", name="Terminal only").click()
+        tabs = panel.locator(".pr-agents-tabs").get_by_role("tab")
+        follow_up = panel.get_by_label("Follow-up")
+        expect(follow_up).to_have_value("write a note")
+        expect(panel.locator(".composer .prompt-file")).to_contain_text("notes.txt")
+        expect(tabs).to_have_count(1)
+        # The session can show before its answer is lost.
+        self.wait_held(lost)
+        self.page.unroute("**/api/agents", lose_answer)
+
+        # The next session is a new one, rather than the same draft again,
+        # whose start would return the first session and drop the prompt.
+        panel.locator(".pr-agents-new").click()
+        prompt = panel.get_by_label("Prompt")
+        expect(prompt).to_have_value("")
+        expect(panel.locator(".agent-form .prompt-file")).to_have_count(0)
+        prompt.fill("say two")
+        panel.get_by_role("button", name="Start", exact=True).click()
+        expect(panel.locator(".transcript .turn-prompt")).to_have_text(["say two"])
+        expect(tabs).to_have_count(2)
+        tabs.first.click()
+        expect(follow_up).to_have_value("write a note")
+        expect(panel.locator(".composer .prompt-file")).to_contain_text("notes.txt")
 
     def test_pr_agents_panel_lists_sessions_started_from_the_pr(self) -> None:
         self.start_pr_session("say one")
@@ -11018,9 +11240,6 @@ class DictationTest(ServerTestCase):
 
 
 class UpdateTest(ServerTestCase):
-    # The server runs its new build from next to the database.
-    DB_ON_TMPFS = False
-
     @classmethod
     def load(cls, gh: FakeGitHub) -> None:
         repo = gh.repo(scenarios.REPO)

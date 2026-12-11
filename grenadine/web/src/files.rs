@@ -329,20 +329,23 @@ fn set_state(draft: &str, key: u64, state: FileState) -> Option<bool> {
     update_state(list, key, state)
 }
 
+/// The draft the picked file `key` is attached to now; `None` once its
+/// upload is done or the file was taken off.
+fn picked_draft(key: u64) -> Option<String> {
+    PICKED.with(|p| p.borrow().get(&key).map(|f| f.draft.clone()))
+}
+
 /// Uploads the picked file `key`, showing its progress in its draft's
-/// composer while there is one.
+/// composer while there is one. The callbacks look the draft up when they
+/// run, since `rename` may move the file to another one meanwhile.
 fn upload(key: u64, file: web_sys::File) {
-    let Some(draft) = PICKED.with(|p| p.borrow().get(&key).map(|f| f.draft.clone())) else {
-        return;
-    };
-    let fail = {
-        let draft = draft.clone();
-        move |e: String| {
-            PICKED.with(|p| {
-                if let Some(f) = p.borrow_mut().get_mut(&key) {
-                    f.error = Some(e.clone());
-                }
-            });
+    let fail = move |e: String| {
+        PICKED.with(|p| {
+            if let Some(f) = p.borrow_mut().get_mut(&key) {
+                f.error = Some(e.clone());
+            }
+        });
+        if let Some(draft) = picked_draft(key) {
             set_state(&draft, key, FileState::Failed(e));
         }
     };
@@ -357,10 +360,12 @@ fn upload(key: u64, file: web_sys::File) {
         return fail("the upload couldn't start".into());
     }
     if let Ok(target) = xhr.upload() {
-        let draft = draft.clone();
         let progress =
             Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
-                if e.length_computable() && e.total() > 0.0 {
+                if e.length_computable()
+                    && e.total() > 0.0
+                    && let Some(draft) = picked_draft(key)
+                {
                     set_state(&draft, key, FileState::Uploading(e.loaded() / e.total()));
                 }
             });
@@ -378,6 +383,11 @@ fn upload(key: u64, file: web_sys::File) {
                 },
                 0 => FileState::Failed("the upload failed".into()),
                 _ => FileState::Failed(format!("{status}: {text}")),
+            };
+            // Read before a finished upload is taken out of `PICKED`. A file
+            // that's not in there was taken off.
+            let Some(draft) = picked_draft(key) else {
+                return;
             };
             PICKED.with(|p| {
                 let mut p = p.borrow_mut();
@@ -441,6 +451,28 @@ pub fn forget(key: &str) {
             let _ = crate::api::delete_upload(&up.id).await;
         });
     }
+}
+
+/// Moves the files attached to the draft `from` to the draft `to`, e.g.
+/// from a new-session draft to the session it became, so that a
+/// `forget(from)` afterwards doesn't delete their uploads. Uploads still
+/// going carry on for `to`.
+pub fn rename(from: &str, to: &str) {
+    PICKED.with(|p| {
+        for f in p.borrow_mut().values_mut() {
+            if f.draft == from {
+                f.draft = to.to_owned();
+            }
+        }
+    });
+    let moved = stored(from);
+    if moved.is_empty() {
+        return;
+    }
+    keep(from, &[]);
+    let mut kept = stored(to);
+    kept.extend(moved);
+    keep(to, &kept);
 }
 
 /// Forgets the uploads kept for the drafts `keep` rejects, e.g.

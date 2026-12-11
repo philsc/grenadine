@@ -1595,6 +1595,10 @@ pub struct AgentSession {
     /// tool, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_off_from: Option<String>,
+    /// Whether the session started terminal-only, without an agent; see
+    /// `NewAgent::terminal_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_only: bool,
 }
 
 /// Who started an agent session.
@@ -1655,6 +1659,7 @@ impl AgentSession {
             kind: SessionKind::Interactive,
             draft: None,
             handed_off_from: None,
+            terminal_only: false,
         }
     }
 }

@@ -566,6 +566,15 @@ const MIGRATIONS: &[Migration] = &[
     );
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- Whether each session started terminal-only, without an agent. The
+    -- event's JSON is the bare string.
+    ALTER TABLE agents ADD COLUMN terminal_only INTEGER NOT NULL DEFAULT 0;
+    UPDATE agents SET terminal_only = 1
+        WHERE id IN (SELECT agent_id FROM agent_events WHERE event = '"terminal_only"');
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -1565,8 +1574,8 @@ impl Db {
             "INSERT INTO agents
                 (id, backend, repo, pr_number, title, branch, worktree, base_sha, status,
                  cost, cost_unit, context_tokens, context_window, model, created_at, kind,
-                 draft_id, handed_off_from)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 draft_id, handed_off_from, terminal_only)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 a.id,
                 a.backend.as_str(),
@@ -1585,7 +1594,8 @@ impl Db {
                 a.created_at,
                 a.kind.as_str(),
                 a.draft,
-                a.handed_off_from
+                a.handed_off_from,
+                a.terminal_only
             ],
         )?;
         if let Some(number) = a.pr {
@@ -1796,17 +1806,6 @@ impl Db {
     /// Whether the session's transcript has a prompt in it.
     pub fn agent_has_prompt(&self, id: &str) -> Result<bool> {
         self.agent_has_event(id, r#"{"prompt":%"#)
-    }
-
-    /// Whether the session started terminal-only, without an agent.
-    pub fn agent_started_terminal_only(&self, id: &str) -> Result<bool> {
-        // The event's JSON is the bare string, so `=` matches it exactly;
-        // in LIKE, `_` is a wildcard.
-        Ok(self.conn().query_row(
-            "SELECT EXISTS (SELECT 1 FROM agent_events WHERE agent_id = ? AND event = ?)",
-            params![id, r#""terminal_only""#],
-            |r| r.get(0),
-        )?)
     }
 
     /// Whether one of the session's stored events matches `pattern`, a
@@ -2603,7 +2602,7 @@ const AGENT_COLUMNS: &str = "id, backend, repo, pr_number, title, branch, worktr
      (SELECT COUNT(*) FROM agent_prs p \
       WHERE p.agent_id = agents.id AND p.state = 'OPEN' AND NOT p.conflicting \
       AND NOT p.queued AND p.ci = 'failing'), \
-     kind, draft_id, handed_off_from";
+     kind, draft_id, handed_off_from, terminal_only";
 
 /// The session in `r`, and whether this build knows its backend and cost
 /// unit; unknown ones read as the defaults.
@@ -2642,6 +2641,7 @@ fn agent_from_row_unchecked(r: &rusqlite::Row) -> rusqlite::Result<(AgentSession
         kind: SessionKind::parse(&r.get::<_, String>(22)?),
         draft: r.get(23)?,
         handed_off_from: r.get(24)?,
+        terminal_only: r.get(25)?,
     };
     Ok((session, known))
 }
@@ -3874,6 +3874,7 @@ mod tests {
             ..agent("a", AgentStatus::Idle)
         };
         a.draft = Some("d1".into());
+        a.terminal_only = true;
         db.create_agent(&a).unwrap();
         db.create_agent(&agent("b", AgentStatus::Idle)).unwrap();
         assert_eq!(db.agent_by_draft("d1").unwrap(), Some(a));
@@ -4421,6 +4422,43 @@ mod tests {
                 ("o/other".into(), "foo".into(), 1, Some(20)),
             ]
         );
+    }
+
+    /// Sessions from before the column get it from their transcript.
+    #[test]
+    fn backfills_terminal_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let column = MIGRATIONS
+            .iter()
+            .position(|m| matches!(m, Migration::Sql(s) if s.contains("ADD COLUMN terminal_only")))
+            .unwrap();
+        migrate(&mut conn, column).unwrap();
+        for (id, event) in [
+            ("a", AgentEventKind::TerminalOnly),
+            ("b", AgentEventKind::Prompt("terminal_only".into())),
+        ] {
+            conn.execute(
+                "INSERT INTO agents (id, repo, title, branch, worktree, base_sha, status, created_at)
+                 VALUES (?, 'o/n', 't', 'b', '/w', 's', 'idle', 0)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_events (agent_id, seq, event) VALUES (?, 1, ?)",
+                [id, &serde_json::to_string(&event).unwrap()],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn, MIGRATIONS.len()).unwrap();
+        let started: Vec<(String, bool)> = conn
+            .prepare("SELECT id, terminal_only FROM agents ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(started, [("a".into(), true), ("b".into(), false)]);
     }
 
     #[test]

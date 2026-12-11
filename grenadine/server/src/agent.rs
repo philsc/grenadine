@@ -1398,6 +1398,7 @@ pub async fn create_session(
         kind,
         draft: req.draft.clone(),
         handed_off_from: handed_off_from.map(str::to_owned),
+        terminal_only: req.terminal_only,
     };
     let starting = state.agents.starting.lock().await;
     // A second start with the same draft returns the first one's session.
@@ -4580,7 +4581,7 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     // first prompt right away.
     let joining = session.kind == SessionKind::Interactive
         && !state.db.agent_has_prompt(id)?
-        && state.db.agent_started_terminal_only(id)?;
+        && session.terminal_only;
     // Its first prompt from the user, rather than a wrap-up's, is the one
     // it's titled and summarized after, and gets the repository's session
     // skill, as the New form gives a first prompt. Until then it keeps
@@ -4588,7 +4589,7 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     let naming = from_user
         && session.kind == SessionKind::Interactive
         && session.title == TERMINAL_TITLE
-        && state.db.agent_started_terminal_only(id)?;
+        && session.terminal_only;
     let prompt = if naming {
         let settings = state.db.repo_settings(&session.repo)?;
         with_skill(&prompt, settings.session_skill.as_deref())
@@ -5697,6 +5698,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         .unwrap();
         let id = &session.id;
         assert_eq!(session.title, "Terminal session");
+        assert!(session.terminal_only);
         let transcript = wait_for_turns(&state, id, 0).await;
         assert_eq!(transcript, [AgentEventKind::TerminalOnly]);
         let ready = state.db.agent(id).unwrap().unwrap();

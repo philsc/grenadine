@@ -544,14 +544,9 @@ pub fn Sidebar(
             return;
         };
         for s in &list {
-            let Some(d) = &s.draft else { continue };
-            if !drafts.contains(d) {
-                continue;
-            }
-            let open = route.with_untracked(|r| matches!(r, Route::Draft(x) if *x == *d));
-            adopt_start(d, &s.id);
-            drafts.remove(d);
-            if open {
+            let open = route
+                .with_untracked(|r| matches!(r, Route::Draft(x) if Some(x) == s.draft.as_ref()));
+            if adopt_draft(drafts, s) && open {
                 go(&agent_hash(&s.id));
             }
         }
@@ -1068,6 +1063,7 @@ fn DraftEntry(id: String, route: Signal<Route>) -> impl IntoView {
     let discard = move |_| {
         let open = route.with_untracked(|r| matches!(r, Route::Draft(s) if *s == id));
         drafts.remove(&id);
+        forget_start(&id);
         // Its form can't show it any more.
         if open {
             go("#/agents");
@@ -1182,6 +1178,22 @@ fn start_model_key(draft: &str) -> String {
     format!("grenadine.agent-start-model.{draft}")
 }
 
+/// The prompt a draft started terminal-only with, kept like its start
+/// mode until the session's composer takes it over, with the draft's
+/// attachments, unsent. Its presence says they haven't moved yet; the
+/// text itself only counts if the draft is gone, see `adopt_start`.
+fn start_carry_key(draft: &str) -> String {
+    format!("grenadine.agent-start-carry.{draft}")
+}
+
+/// Keeps the prompt a draft starts terminal-only with until its session's
+/// composer takes it over; see `adopt_start`.
+fn save_carry(draft: &str, prompt: &str) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(&start_carry_key(draft), prompt);
+    }
+}
+
 /// Keeps the mode and model a draft's session starts with until its page
 /// takes them over.
 fn save_start(draft: &str, mode: &PermissionMode, model: &str) {
@@ -1191,19 +1203,59 @@ fn save_start(draft: &str, mode: &PermissionMode, model: &str) {
     }
 }
 
-/// Drops a draft's start mode and model, for a start that didn't happen.
+/// Drops what `save_start` and `save_carry` keep, for a draft that won't
+/// become a session.
 fn forget_start(draft: &str) {
     if let Some(s) = storage() {
         let _ = s.remove_item(&start_mode_key(draft));
         let _ = s.remove_item(&start_model_key(draft));
+        let _ = s.remove_item(&start_carry_key(draft));
+    }
+}
+
+/// The draft a session started from.
+#[derive(Clone, Debug, PartialEq)]
+struct StartedFrom {
+    draft: String,
+    /// Whether it started without the draft's prompt.
+    terminal_only: bool,
+}
+
+impl StartedFrom {
+    fn of(s: &AgentSession) -> Option<StartedFrom> {
+        Some(StartedFrom {
+            draft: s.draft.clone()?,
+            terminal_only: s.terminal_only,
+        })
     }
 }
 
 /// Moves a draft's start mode and model onto the session it became,
 /// once: a second call finds no start keys and leaves what the page has
-/// stored since alone.
-fn adopt_start(draft: &str, session: &str) {
+/// stored since alone. A terminal-only session's composer gets the
+/// draft's prompt and attachments, unsent. Any other session got them
+/// when it started, even if a terminal-only start failed before. This
+/// runs before the draft is removed, which would delete the attachments,
+/// and before the session's page opens.
+fn adopt_start(from: &StartedFrom, session: &str) {
     let Some(s) = storage() else { return };
+    let draft = from.draft.as_str();
+    let carried = s.get_item(&start_carry_key(draft)).ok().flatten();
+    let _ = s.remove_item(&start_carry_key(draft));
+    if let Some(carried) = carried.filter(|_| from.terminal_only) {
+        // The prompt box stays editable while the session starts, so the
+        // draft's text is newer than the one the start went with.
+        let prompt = drafts::stored_prompt(draft).unwrap_or(carried);
+        if !prompt.is_empty() {
+            let _ = s.set_item(&draft_key(session), &prompt);
+        }
+        let (from, to) = (
+            image_drafts::new_session_key(draft),
+            image_drafts::agent_key(session),
+        );
+        image_drafts::rename(&from, &to);
+        files::rename(&from, &to);
+    }
     if let Ok(Some(mode)) = s.get_item(&start_mode_key(draft)) {
         let _ = s.set_item(&mode_key(session), &mode);
         let _ = s.remove_item(&start_mode_key(draft));
@@ -1212,6 +1264,20 @@ fn adopt_start(draft: &str, session: &str) {
         let _ = s.set_item(&session_model_key(session), &model);
         let _ = s.remove_item(&start_model_key(draft));
     }
+}
+
+/// Moves what's kept for the draft that `s` started from onto `s` and
+/// removes the draft, if it's still there: the start's answer hasn't come
+/// yet or was lost. Every list of sessions does this, since a draft that
+/// stays is offered again, and starting it again only returns `s`.
+/// Returns whether the draft was there.
+pub fn adopt_draft(drafts: Drafts, s: &AgentSession) -> bool {
+    let Some(from) = StartedFrom::of(s).filter(|f| drafts.contains(&f.draft)) else {
+        return false;
+    };
+    adopt_start(&from, &s.id);
+    drafts.remove(&from.draft);
+    true
 }
 
 /// The mode stored under `key`, if any.
@@ -1236,7 +1302,7 @@ fn offered_mode(backend: AgentBackend, stored: Option<&str>) -> PermissionMode {
 fn mode_signal(
     id: &str,
     backend: Signal<Option<AgentBackend>>,
-    draft: Memo<Option<String>>,
+    draft: Memo<Option<StartedFrom>>,
 ) -> RwSignal<PermissionMode> {
     let key = mode_key(id);
     let stored = stored_mode(&key);
@@ -1254,7 +1320,7 @@ fn mode_signal(
     let stale = StoredValue::new(backend.get_untracked().is_none());
     Effect::new({
         let (id, key) = (id.to_owned(), key.clone());
-        move |seen: Option<Option<String>>| {
+        move |seen: Option<Option<StartedFrom>>| {
             let seen = seen.flatten();
             let Some(backend) = backend.get() else {
                 return seen;
@@ -1793,21 +1859,16 @@ pub fn NewSession(
     // fails, so the form says so instead.
     let none_installed = move || matches!(backends().get(), Some(Ok(list)) if list.is_empty());
 
-    // Whether an image or a file goes with the prompt. A terminal-only
-    // start has no prompt to carry them.
-    let attaching = move || !images.with(Vec::is_empty) || !files.is_empty();
-
     let handoff = StoredValue::new(handoff);
     // Starts the session with the prompt, or with a worktree and a
-    // terminal but no agent when `terminal_only`, which needs the prompt
-    // box to be empty and nothing attached so nothing is dropped.
+    // terminal but no agent when `terminal_only`. Then the prompt and its
+    // attachments wait, unsent, in the session's composer.
     let start = move |terminal_only: bool| {
         if busy()
             || none_installed()
             || dictation.busy()
-            || prompt.with_untracked(|p| p.trim().is_empty()) != terminal_only
+            || (!terminal_only && prompt.with_untracked(|p| p.trim().is_empty()))
             || files.pending_untracked()
-            || (terminal_only && untrack(attaching))
         {
             return;
         }
@@ -1830,7 +1891,11 @@ pub fn NewSession(
         let raw_prompt = prompt.get_untracked();
         let picked = model.get_untracked();
         let model = model_arg(model);
-        let (images, attachments) = (images.get_untracked(), files.ids());
+        let (images, attachments) = if terminal_only {
+            (Vec::new(), Vec::new())
+        } else {
+            (images.get_untracked(), files.ids())
+        };
         let id = id.get_value();
         // Read here because the task outlives the form, which owns it.
         let handoff = handoff.get_value();
@@ -1886,17 +1951,26 @@ pub fn NewSession(
             }
             // The session shows before this answer arrives, and its page
             // would lose the mode and model it starts with without the
-            // start keys.
+            // start keys, and a terminal-only start's prompt and
+            // attachments with them.
             save_start(&id, &req.permission_mode, &picked);
+            if terminal_only {
+                save_carry(&id, &raw_prompt);
+            }
             // The form may be unmounted by the time the start answers, so
             // only what outlives it is touched here.
             match api::create_agent(&req).await {
                 Ok(session) => {
-                    drafts.remove(&id);
                     // Its follow-ups go on in the mode and with the model
-                    // it started with.
-                    adopt_start(&id, &session.id);
-                    if terminal_only {
+                    // it started with. First, since removing the draft
+                    // deletes the attachments a terminal-only start keeps.
+                    if let Some(from) = StartedFrom::of(&session) {
+                        adopt_start(&from, &session.id);
+                    }
+                    drafts.remove(&id);
+                    // An earlier start of the draft may have made the
+                    // session, so this goes by what it is.
+                    if session.terminal_only {
                         crate::terminal::open_once(&session.id);
                     }
                     list_started(listed, updates, &session);
@@ -1906,10 +1980,11 @@ pub fn NewSession(
                         go(&agent_hash(&session.id));
                     }
                 }
-                Err(e) => {
-                    forget_start(&id);
-                    drafts.set_start_error(&id, Some(e));
-                }
+                // The session may exist even so, if only the answer was
+                // lost, so the start keys stay: `adopt_draft` moves them
+                // when the session shows up, and another start replaces
+                // them.
+                Err(e) => drafts.set_start_error(&id, Some(e)),
             }
             drafts.set_starting(&id, false);
         });
@@ -2089,14 +2164,8 @@ pub fn NewSession(
                         <button
                             type="button"
                             class="terminal-only"
-                            title=move || if !prompt.with(|p| p.trim().is_empty()) {
-                                "Empty the prompt box to start without an agent"
-                            } else if attaching() {
-                                "Remove the attachments to start without an agent"
-                            } else {
-                                "Start with a worktree and a terminal; a message later starts the agent"
-                            }
-                            disabled=move || busy() || none_installed() || dictation.busy() || !prompt.with(|p| p.trim().is_empty()) || attaching()
+                            title="Start with a worktree and a terminal; the prompt waits in the session's prompt box, and sending it starts the agent"
+                            disabled=move || busy() || none_installed() || dictation.busy() || files.pending()
                             on:click=move |_| start(true)
                         >
                             "Terminal only"
@@ -2648,7 +2717,7 @@ pub fn AgentView(
     // started, takes the mode and model its draft started it with once
     // the session says which draft that was. The sidebar may get there
     // first.
-    let draft = Memo::new(move |_| current.with(|s| s.as_ref().and_then(|s| s.draft.clone())));
+    let draft = Memo::new(move |_| current.with(|s| s.as_ref().and_then(StartedFrom::of)));
     let mode = mode_signal(&id, backend, draft);
     // The model the session last said it runs; the stream's is newer
     // than the loaded session's.
