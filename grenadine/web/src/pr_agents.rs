@@ -10,7 +10,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::agents::{AgentView, NewSession, status_class, status_label};
+use crate::agents::{AgentView, NewSession, adopt_draft, status_class, status_label};
 use crate::drafts::Drafts;
 use crate::inboxes::{load_flag, save_flag, storage};
 use crate::terminal::clamp_height;
@@ -162,6 +162,11 @@ pub fn PrAgentPanel(key: PrKey) -> impl IntoView {
         Some(Ok(list)) => {
             error.set(None);
             loaded.set(true);
+            // Before a session's composer shows, which reads what its
+            // draft left it. There's no sidebar here to do this.
+            for s in &list {
+                adopt_draft(drafts, s);
+            }
             // A session that started from the draft's tab takes its
             // place.
             if let Some(d) = draft.get_untracked()

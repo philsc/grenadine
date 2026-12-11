@@ -8717,6 +8717,51 @@ class AgentTest(ServerTestCase):
         follow_up.press("Enter")
         expect(transcript.locator(".turn-prompt")).to_have_text(["say one", "say more"])
 
+    def test_pr_agents_panel_drops_the_draft_when_the_answer_is_lost(self) -> None:
+        lost: list[Route] = []
+
+        def lose_answer(route: Route) -> None:
+            if route.request.method == "POST":
+                route.fetch()
+                route.abort()
+                lost.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", lose_answer)
+        panel = self.pr_page()
+        panel.locator(".pr-agents-toggle").click()
+        panel.locator(".session-hints summary").click()
+        panel.get_by_label("Permissions", exact=True).select_option(label="Auto")
+        panel.get_by_label("Prompt").fill("write a note")
+        panel.locator(".agent-form input[type=file]").set_input_files(
+            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"hello"}]
+        )
+        expect(panel.locator(".agent-form .prompt-file")).to_contain_text("5 B")
+        panel.get_by_role("button", name="Terminal only").click()
+        tabs = panel.locator(".pr-agents-tabs").get_by_role("tab")
+        follow_up = panel.get_by_label("Follow-up")
+        expect(follow_up).to_have_value("write a note")
+        expect(panel.locator(".composer .prompt-file")).to_contain_text("notes.txt")
+        expect(tabs).to_have_count(1)
+        # The session can show before its answer is lost.
+        self.wait_held(lost)
+        self.page.unroute("**/api/agents", lose_answer)
+
+        # The next session is a new one, rather than the same draft again,
+        # whose start would return the first session and drop the prompt.
+        panel.locator(".pr-agents-new").click()
+        prompt = panel.get_by_label("Prompt")
+        expect(prompt).to_have_value("")
+        expect(panel.locator(".agent-form .prompt-file")).to_have_count(0)
+        prompt.fill("say two")
+        panel.get_by_role("button", name="Start", exact=True).click()
+        expect(panel.locator(".transcript .turn-prompt")).to_have_text(["say two"])
+        expect(tabs).to_have_count(2)
+        tabs.first.click()
+        expect(follow_up).to_have_value("write a note")
+        expect(panel.locator(".composer .prompt-file")).to_contain_text("notes.txt")
+
     def test_pr_agents_panel_lists_sessions_started_from_the_pr(self) -> None:
         self.start_pr_session("say one")
         self.start_pr_session("say two")

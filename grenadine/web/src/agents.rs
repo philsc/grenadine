@@ -544,17 +544,9 @@ pub fn Sidebar(
             return;
         };
         for s in &list {
-            let Some(from) = StartedFrom::of(s) else {
-                continue;
-            };
-            let d = &from.draft;
-            if !drafts.contains(d) {
-                continue;
-            }
-            let open = route.with_untracked(|r| matches!(r, Route::Draft(x) if *x == *d));
-            adopt_start(&from, &s.id);
-            drafts.remove(d);
-            if open {
+            let open = route
+                .with_untracked(|r| matches!(r, Route::Draft(x) if Some(x) == s.draft.as_ref()));
+            if adopt_draft(drafts, s) && open {
                 go(&agent_hash(&s.id));
             }
         }
@@ -1274,6 +1266,20 @@ fn adopt_start(from: &StartedFrom, session: &str) {
     }
 }
 
+/// Moves what's kept for the draft that `s` started from onto `s` and
+/// removes the draft, if it's still there: the start's answer hasn't come
+/// yet or was lost. Every list of sessions does this, since a draft that
+/// stays is offered again, and starting it again only returns `s`.
+/// Returns whether the draft was there.
+pub fn adopt_draft(drafts: Drafts, s: &AgentSession) -> bool {
+    let Some(from) = StartedFrom::of(s).filter(|f| drafts.contains(&f.draft)) else {
+        return false;
+    };
+    adopt_start(&from, &s.id);
+    drafts.remove(&from.draft);
+    true
+}
+
 /// The mode stored under `key`, if any.
 fn stored_mode(key: &str) -> Option<String> {
     storage().and_then(|s| s.get_item(key).ok().flatten())
@@ -1975,7 +1981,7 @@ pub fn NewSession(
                     }
                 }
                 // The session may exist even so, if only the answer was
-                // lost, so the start keys stay: the sidebar adopts them
+                // lost, so the start keys stay: `adopt_draft` moves them
                 // when the session shows up, and another start replaces
                 // them.
                 Err(e) => drafts.set_start_error(&id, Some(e)),
