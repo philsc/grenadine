@@ -967,9 +967,6 @@ class ServerTestCase(unittest.TestCase):
         """Adds the PRs the tests expect; there are none by default."""
         gh.repo(scenarios.REPO)
 
-    # Whether the database may go on tmpfs, which can be mounted noexec.
-    DB_ON_TMPFS: ClassVar[bool] = True
-
     @classmethod
     def prepare(cls, tmp: Path, bin_dir: Path, env: dict[str, str]) -> None:
         """Changes what the server is started with: the directory first on
@@ -1049,17 +1046,20 @@ class ServerTestCase(unittest.TestCase):
         # The database goes on tmpfs where there is one. Each of its
         # commits waits for an fsync, which on a remote executor whose disk
         # is busy with other actions' inputs held the server's startup for
-        # 30s. The worktrees stay where the server would put them.
-        db_dir = tmp
-        if cls.DB_ON_TMPFS and os.access("/dev/shm", os.W_OK):
+        # 30s. The server gets a link to it, because it runs its updates
+        # from next to the path it's given, and tmpfs can be mounted noexec.
+        # The worktrees stay where the server would put them.
+        db = tmp / "grenadine.db"
+        if os.access("/dev/shm", os.W_OK):
             db_dir = Path(tempfile.mkdtemp(dir="/dev/shm"))
             cls.addClassCleanup(shutil.rmtree, db_dir, ignore_errors=True)
+            db.symlink_to(db_dir / db.name)
         cls.server_args = (
             [
                 os.environ["GRENADINE_SERVER"],
                 *repo_flags,
                 f"--port={port}",
-                f"--db={db_dir / 'grenadine.db'}",
+                f"--db={db}",
                 f"--worktrees={tmp / 'worktrees'}",
                 f"--github-api={api}",
                 f"--devin={devin}",
@@ -11195,9 +11195,6 @@ class DictationTest(ServerTestCase):
 
 
 class UpdateTest(ServerTestCase):
-    # The server runs its new build from next to the database.
-    DB_ON_TMPFS = False
-
     @classmethod
     def load(cls, gh: FakeGitHub) -> None:
         repo = gh.repo(scenarios.REPO)
