@@ -5427,6 +5427,15 @@ class AgentTest(ServerTestCase):
         self.assertGreaterEqual(gap, 0)
         expect(header).to_be_visible()
 
+        # Every header, with or without a settings button, is exactly as
+        # tall as the padding that keeps focused rows clear of it.
+        padding = sidebar.evaluate("(s) => getComputedStyle(s).scrollPaddingTop")
+        heights = self.page.locator(".agent-repo-name").evaluate_all(
+            "(hs) => hs.map((h) => h.getBoundingClientRect().height + 'px')"
+        )
+        self.assertGreater(len(heights), 1)
+        self.assertEqual(set(heights), {padding})
+
     def test_repo_settings_dialog(self) -> None:
         self.page.goto(self.url + "#/agents")
         # Sessions in no repository have no settings.

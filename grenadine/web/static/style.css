@@ -1432,9 +1432,10 @@ input[type="text"] {
   background: var(--bg-subtle);
   border-right: 1px solid var(--border);
   padding-bottom: 16px;
-  /* Keeps rows that get focus from scrolling under the sticky repository
-     header. */
-  scroll-padding-top: 32px;
+  /* The sticky repository header's height. Rows that get focus scroll
+     clear of it instead of under it. */
+  --repo-band-height: 33px;
+  scroll-padding-top: var(--repo-band-height);
 }
 .agent-new {
   display: block;
@@ -1452,7 +1453,8 @@ input[type="text"] {
 /* A band across the sidebar, so that it's clear where one repository's
    sessions end and the next one's begin. It stays at the top while its
    sessions scroll under it; z-index puts it over their positioned rows.
-   Its own colour keeps it apart from a hovered row right under it. */
+   Its own colour keeps it apart from a hovered row right under it. Its
+   height is fixed, so that the sidebar's scroll padding matches it. */
 .agent-repo-name {
   position: sticky;
   top: 0;
@@ -1461,9 +1463,12 @@ input[type="text"] {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  height: var(--repo-band-height);
   margin: 0 0 4px;
-  padding: 6px 16px;
+  padding: 0 16px;
   font-size: 13px;
+  line-height: 20px;
   font-weight: 600;
   color: var(--fg);
   background: var(--bg-band);
