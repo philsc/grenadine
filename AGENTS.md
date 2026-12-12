@@ -29,9 +29,9 @@ When a bug was found through a private repository, describe it in generic terms 
 | Task                     | Command                                                                                             |
 | ------------------------ | --------------------------------------------------------------------------------------------------- |
 | Build everything         | `bazel build //...`                                                                                 |
-| Run all tests            | `bazel test //...`                                                                                  |
+| Run the non-UI tests     | `bazel test -- //... -//grenadine/testing:ui_test`                                                  |
 | Run one test             | `bazel test //grenadine/core:core_test`                                                             |
-| Run the UI tests         | `bazel test //grenadine/testing:ui_test`                                                            |
+| Run some UI tests        | `bazel test //grenadine/testing:ui_test --test_filter='test_a or test_b'`                           |
 | Run the server           | `bazel run //grenadine/server -- --repo=PATH[:REMOTE]`                                              |
 | Validate default inboxes | `bazel run //grenadine/server:validate_inboxes -- --repo=OWNER/NAME [--repo=...]`                   |
 | Rebuild the test repo    | `bazel run //grenadine/testing:create_test_repo -- --other-user=NAME --clone-dir=PATH [--recreate]` |
@@ -44,6 +44,16 @@ When a bug was found through a private repository, describe it in generic terms 
 `//:format` and `//:format.check` cover Rust, Python, Starlark, TOML, and, through prettier, HTML, CSS, Markdown, JSON, and GraphQL. `//:format.check` only reports problems.
 
 Before pushing commits for a PR, run `bazel run //:format`. If it changes any files, fold those changes into the commits before you push.
+
+## Testing a change
+
+CI runs the full suite on every PR, so locally run only the tests that a change needs.
+
+- Don't run `bazel test //...` or the whole `ui_test` locally, and don't put either in a plan's verification steps. The UI test depends on nearly everything, so almost any change makes all of it run again, and that's slow.
+- Always run the non-UI tests. The command is the same for every change, and Bazel's cache skips the targets that a change doesn't reach.
+- Run UI tests only when the change affects what the UI shows or does. Then run only the tests you added or edited, plus the few that cover the changed feature. A server-only change that `server_test` covers needs no UI tests.
+- `--test_filter` is passed to pytest as `-k`. Join test names with `or` and pass the bare test name, not `Class.test_name`. A `|` regex makes every shard fail, and a class-qualified name selects nothing but still reports PASSED.
+- In PR descriptions and replies, say which tests ran locally and that CI runs the rest.
 
 ## Dependencies
 
