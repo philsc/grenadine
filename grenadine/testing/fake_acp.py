@@ -3,6 +3,7 @@
 over stdio, and plays the scenario `--scenario` names, a JSON file:
 
 - `log`: where every line the client sends is appended.
+- `log_acp_args`: when true, logs `{"acp_args": [...]}` on `acp` startup.
 - `session_id`: what session/new answers with.
 - `model`, `models`: the model config option's current value and its
   options, as `{"value", "name"}`.
@@ -77,6 +78,9 @@ if args.command[:1] not in ([], ["acp"]):
         for model in scenario.get("models", []):
             print(f"{model['value']}\t{model['name']}")
     sys.exit(0)
+
+if scenario.get("log_acp_args"):
+    log(json.dumps({"acp_args": args.command}) + "\n")
 
 
 if "plan_file" in scenario:
