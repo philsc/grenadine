@@ -8278,10 +8278,11 @@ class AgentTest(ServerTestCase):
         expect(hint).to_have_text(
             "No agent yet. Send a message to start one in this worktree."
         )
+        # The sidebar names it after the prompt, as it named the draft.
         title = self.section(self.OTHER_REPO).locator(
             ".agent-item.selected .agent-title"
         )
-        expect(title).to_have_text("Terminal session")
+        expect(title).to_have_text("write a note")
         session = Path(self.page.locator(".agent-worktree").inner_text()).name
         tabs = self.page.get_by_role("tab", name=re.compile("^Terminal"))
         expect(tabs).to_have_text(["Terminal 1"])
@@ -8317,6 +8318,33 @@ class AgentTest(ServerTestCase):
         expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
             "notes.txt"
         )
+        # A follow-up being written doesn't rename it.
+        follow_up.fill("and another")
+        expect(title).to_have_text("Task: write a note")
+
+    def test_terminal_only_session_is_named_after_its_unsent_prompt(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        # It follows the prompt as it's written, by its first line.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("\n  look at the logs\nthen fix them")
+        expect(title).to_have_text("look at the logs")
+        expect(title).to_have_attribute("title", "look at the logs")
+        follow_up.fill("look at the build")
+        expect(title).to_have_text("look at the build")
+        # Away from its page too.
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        href = "#" + self.page.url.split("#", 1)[1]
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        row = self.page.locator(f".agent-item[href='{href}'] .agent-title")
+        expect(row).to_have_text("look at the build")
+        row.click()
+        follow_up.fill("   ")
+        expect(title).to_have_text("Terminal session")
 
     def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
         held = self.hold_agent_posts()
