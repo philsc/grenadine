@@ -5,8 +5,8 @@
 /.bazelrc.*
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
-/grenadine/graft/
+# graft writes it under whichever directory it runs from, so ignore it at any depth.
+graft/
 
 # New trail learnings are saved in ~/.trail with `trail note --personal`, not in the repo.
 /.trail/learnings/

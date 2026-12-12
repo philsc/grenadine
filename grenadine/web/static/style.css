@@ -12,6 +12,7 @@
   --bg: #ffffff;
   --bg-subtle: #f6f8fa;
   --bg-hover: #eef1f4;
+  --bg-band: #e4e8ed;
   --fg: #1f2328;
   --fg-muted: #656d76;
   --border: #d0d7de;
@@ -42,6 +43,7 @@
   --bg: #0d1117;
   --bg-subtle: #161b22;
   --bg-hover: #1f2630;
+  --bg-band: #262e39;
   --fg: #e6edf3;
   --fg-muted: #8d96a0;
   --border: #30363d;
@@ -1430,6 +1432,10 @@ input[type="text"] {
   background: var(--bg-subtle);
   border-right: 1px solid var(--border);
   padding-bottom: 16px;
+  /* The sticky repository header's height. Rows that get focus scroll
+     clear of it instead of under it. */
+  --repo-band-height: 33px;
+  scroll-padding-top: var(--repo-band-height);
 }
 .agent-new {
   display: block;
@@ -1444,16 +1450,30 @@ input[type="text"] {
 .agent-repo {
   border-top: 1px solid var(--border);
 }
+/* A band across the sidebar, so that it's clear where one repository's
+   sessions end and the next one's begin. It stays at the top while its
+   sessions scroll under it; z-index puts it over their positioned rows,
+   including the GitHub icons in the rows' bodies, which sit at 1.
+   Its own colour keeps it apart from a hovered row right under it. Its
+   height is fixed, so that the sidebar's scroll padding matches it. */
 .agent-repo-name {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  margin: 0;
-  padding: 8px 16px 4px;
-  font-size: 12px;
+  box-sizing: border-box;
+  height: var(--repo-band-height);
+  margin: 0 0 4px;
+  padding: 0 16px;
+  font-size: 13px;
+  line-height: 20px;
   font-weight: 600;
-  color: var(--fg-muted);
+  color: var(--fg);
+  background: var(--bg-band);
+  border-bottom: 1px solid var(--border);
 }
 .agent-repo-name span {
   flex: 1;
