@@ -52,7 +52,7 @@ CI runs the full suite on every PR, so locally run only the tests that a change 
 - Don't run `bazel test //...` or the whole `ui_test` locally, and don't put either in a plan's verification steps. The UI test depends on nearly everything, so almost any change makes all of it run again, and that's slow.
 - Always run the non-UI tests. The command is the same for every change, and Bazel's cache skips the targets that a change doesn't reach.
 - Run UI tests only when the change affects what the UI shows or does. Then run only the tests you added or edited, plus the few that cover the changed feature. A server-only change that `server_test` covers needs no UI tests.
-- `--test_filter` is passed to pytest as `-k`. Join test names with `or` and pass the bare test name, not `Class.test_name`. A `|` regex makes every shard fail, and a class-qualified name selects nothing but still reports PASSED.
+- `--test_filter` is passed to pytest as `-k`. Join test names with `or` and pass the bare test name, not `Class.test_name`. `-k` matches substrings, so a name also selects every test whose name contains it (e.g. `test_a_merge` also runs `test_a_merge_failing_at_run_time_shows_the_error`); expect a few more tests than you named. A `|` regex makes every shard fail, and a class-qualified name selects nothing but still reports PASSED.
 - In PR descriptions and replies, say which tests ran locally and that CI runs the rest.
 
 ## Dependencies
