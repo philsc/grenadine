@@ -5373,6 +5373,69 @@ class AgentTest(ServerTestCase):
         expect(self.page).to_have_url(re.compile(DRAFT_URL))
         expect(self.page.get_by_label("Repository")).to_have_value(self.OTHER_REPO)
 
+    def test_repo_header_stays_at_the_top_while_its_sessions_scroll(self) -> None:
+        # Short enough that the sidebar scrolls.
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        expect(other.locator(".agent-none")).to_be_visible()
+
+        # Scroll the section's top a little past the sidebar's, so that its
+        # header would be out of sight if it scrolled with the rest.
+        scrolled = sidebar.evaluate(
+            """(s, section) => {
+                const top = section.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top;
+                s.scrollTop += top + 8;
+                return s.scrollTop;
+            }""",
+            other.element_handle(),
+        )
+        self.assertGreater(scrolled, 0)
+        offset = header.evaluate(
+            """(h) => h.getBoundingClientRect().top
+                - h.closest('.agent-sidebar').getBoundingClientRect().top
+                - h.closest('.agent-sidebar').clientTop"""
+        )
+        self.assertAlmostEqual(offset, 0, delta=1)
+
+    def test_focused_row_scrolls_clear_of_the_repo_header(self) -> None:
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        link = other.get_by_role("link", name="Start one")
+        expect(link).to_be_visible()
+
+        # Scroll the link to just below the sidebar's top, where the
+        # section's sticky header covers it.
+        sidebar.evaluate(
+            """(s, link) => {
+                s.scrollTop += link.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top - 4;
+            }""",
+            link.element_handle(),
+        )
+        link.focus()
+        gap = link.evaluate(
+            """(l) => l.getBoundingClientRect().top - l.closest('.agent-repo')
+                .querySelector('.agent-repo-name').getBoundingClientRect().bottom"""
+        )
+        self.assertGreaterEqual(gap, 0)
+        expect(header).to_be_visible()
+
+        # Every header, with or without a settings button, is exactly as
+        # tall as the padding that keeps focused rows clear of it.
+        padding = sidebar.evaluate("(s) => getComputedStyle(s).scrollPaddingTop")
+        heights = self.page.locator(".agent-repo-name").evaluate_all(
+            "(hs) => hs.map((h) => h.getBoundingClientRect().height + 'px')"
+        )
+        self.assertGreater(len(heights), 1)
+        self.assertEqual(set(heights), {padding})
+
     def test_repo_settings_dialog(self) -> None:
         self.page.goto(self.url + "#/agents")
         # Sessions in no repository have no settings.
@@ -10666,6 +10729,40 @@ class AutoReviewTest(ServerTestCase):
         self.page.goto(self.url + "#/agents")
         self.page.get_by_role("button", name=f"Settings for {slug}").click()
         return self.page.get_by_role("dialog", name=f"{slug} settings")
+
+    def test_the_reviews_header_stays_over_the_rows_scrolled_under_it(self) -> None:
+        # Enough rows for the first one to scroll under the header.
+        titles = [f"Banded change {i}" for i in range(8)]
+        for title in titles:
+            self.open_pr(scenarios.REPO, title)
+        self.page.set_viewport_size({"width": 1000, "height": 240})
+        self.page.goto(self.url + "#/auto-reviews")
+        sidebar = self.page.locator(".agent-sidebar")
+        expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
+        icon = self.review_entry(titles[0]).locator(".gh-link")
+        expect(icon).to_be_visible()
+
+        # Scroll the row's GitHub icon under the sticky header, and see
+        # what's painted at the icon's centre.
+        seen = sidebar.evaluate(
+            """(s, icon) => {
+                const band = s.querySelector('.agent-repo-name')
+                    .getBoundingClientRect();
+                const r = icon.getBoundingClientRect();
+                s.scrollTop += r.top + r.height / 2
+                    - (band.top + band.height / 2);
+                const now = icon.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                    now.left + now.width / 2, now.top + now.height / 2);
+                const mid = now.top + now.height / 2;
+                return {
+                    under: band.top < mid && mid < band.bottom,
+                    hidden: hit.closest('.agent-repo-name') !== null,
+                };
+            }""",
+            icon.element_handle(),
+        )
+        self.assertEqual(seen, {"under": True, "hidden": True})
 
     def test_a_posted_review_keeps_its_transcript(self) -> None:
         pr = self.open_pr(scenarios.REPO, "Paced feature")
