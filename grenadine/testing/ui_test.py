@@ -196,6 +196,10 @@ def devin_scenario(tmp: Path) -> dict:
                 "steps": reply({"stale": []}),
             },
             {
+                "match": "Decide whether the agent now waits for the user",
+                "steps": reply({"needs_input": False}),
+            },
+            {
                 "mode": "plan",
                 "steps": [
                     tool_call(
@@ -490,6 +494,10 @@ def antigravity_scenario(tmp: Path) -> dict:
                 "steps": reply({"stale": []}),
             },
             {
+                "match": "Decide whether the agent now waits for the user",
+                "steps": reply({"needs_input": False}),
+            },
+            {
                 "match": "Your review isn't on the pull request.",
                 "steps": [end(0)],
             },
@@ -587,6 +595,9 @@ if "--json-schema" in args:
         output = {"summary": "Task: " + first}
     elif "stale" in schema["properties"]:
         output = {"stale": []}
+    elif "needs_input" in schema["properties"]:
+        # Only `ask me`'s answer asks the user for something.
+        output = {"needs_input": request.rstrip().endswith("Which one should I take?")}
     elif "prompt" in schema["properties"]:
         # A handoff written for the user from a session's transcript.
         asked = request.split("# What the new session should do\n\n", 1)[1]
@@ -884,6 +895,9 @@ if review and "Quiet" not in review[1] and "Retried" not in review[1]:
         headers={"content-type": "application/json", "authorization": "Bearer " + os.environ["FAKE_GITHUB_TOKEN"]},
     )
     urllib.request.urlopen(request).close()
+# `ask me` ends the turn with a question for the user.
+if prompt == "ask me":
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "There are two ways.\n\nWhich one should I take?"}]}})
 # `sleep N` stalls the turn for N seconds, holding the session running.
 if prompt.startswith("sleep "):
     time.sleep(float(prompt.removeprefix("sleep ")))
@@ -937,6 +951,15 @@ def free_port() -> int:
 
 def exactly(text: str) -> re.Pattern[str]:
     return re.compile(f"^{re.escape(text)}$")
+
+
+def waits_on_user(session: dict) -> bool:
+    """Whether the Agents tab counts the session, as the server lists it."""
+    if session["kind"] != "interactive":
+        return False
+    if session["status"] == "idle":
+        return session.get("needs_input", False)
+    return session["status"] in {"awaiting_approval", "failed"}
 
 
 def expect_tab_count(count: Locator, n: int) -> None:
@@ -10253,13 +10276,7 @@ class AgentTest(ServerTestCase):
         count = tab.locator(".count")
         # Sessions left waiting by earlier tests may already count.
         with urllib.request.urlopen(f"{self.url}api/agents") as resp:
-            base = sum(
-                1
-                for s in json.load(resp)
-                if s["kind"] == "interactive"
-                and s["status"]
-                in {"idle", "awaiting_approval", "interrupted", "failed", "background"}
-            )
+            base = sum(waits_on_user(s) for s in json.load(resp))
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Prompt").fill("background 8")
@@ -10295,7 +10312,8 @@ class AgentTest(ServerTestCase):
                 }"""
             )
         )
-        expect(count).to_have_text(str(base + 1))
+        # It doesn't wait on the user meanwhile.
+        expect_tab_count(count, base)
         follow_up = self.page.get_by_label("Follow-up")
         expect(follow_up).to_have_attribute(
             "placeholder",
@@ -10382,13 +10400,7 @@ class AgentTest(ServerTestCase):
         count = tab.locator(".count")
         # Sessions left waiting by earlier tests may already count.
         with urllib.request.urlopen(f"{self.url}api/agents") as resp:
-            base = sum(
-                1
-                for s in json.load(resp)
-                if s["kind"] == "interactive"
-                and s["status"]
-                in {"idle", "awaiting_approval", "interrupted", "failed", "background"}
-            )
+            base = sum(waits_on_user(s) for s in json.load(resp))
         self.page.goto(self.url + "#/agents")
         expect_tab_count(count, base)
         self.page.get_by_label("Permissions").select_option(label="Auto")
@@ -10401,13 +10413,44 @@ class AgentTest(ServerTestCase):
         status = entry.locator(".agent-status")
         expect(status).to_have_text("working…")
         expect_tab_count(count, base)
-        # Idle once its turn ends, it does — without joining the title's
-        # inbox total.
+        # Nor does one that finished and asks nothing.
         expect(status).to_have_text("idle", timeout=30_000)
+        expect_tab_count(count, base)
+
+        # One whose agent ended its turn with a question needs input, and
+        # counts, without joining the title's inbox total.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(status).to_have_text("needs input", timeout=30_000)
+        expect(status).to_have_class(re.compile(r"\bwaiting\b"))
         expect(count).to_have_text(str(base + 1))
         expect(self.page).to_have_title("grenadine")
+        header = self.page.locator(".agent-header")
+        expect(header.locator(".agent-status")).to_have_text("needs input")
 
-        # Deleting it clears the count.
+        # The user can say that the question is done with.
+        header.get_by_role("button", name="Mark as done").click()
+        expect(status).to_have_text("idle")
+        expect(header.locator(".agent-status")).to_have_text("idle")
+        expect(header.get_by_role("button", name="Mark as done")).to_have_count(0)
+        expect_tab_count(count, base)
+
+        # A prompt answers the question: the session is idle again once
+        # its turn ends with nothing asked.
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(status).to_have_text("needs input", timeout=30_000)
+        follow_up.fill("sleep 1")
+        follow_up.press("Enter")
+        expect(status).to_have_text("working…")
+        expect(status).to_have_text("idle", timeout=30_000)
+        expect_tab_count(count, base)
+
+        # Deleting a session that needs input clears the count.
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(count).to_have_text(str(base + 1), timeout=30_000)
         self.delete_session()
         expect_tab_count(count, base)
 

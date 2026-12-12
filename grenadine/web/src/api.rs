@@ -552,6 +552,17 @@ pub async fn interrupt_agent(id: &str) -> Result<()> {
     .map(|_| ())
 }
 
+/// Shows a session that needs input as idle again.
+pub async fn clear_needs_input(id: &str) -> Result<()> {
+    check(
+        Request::delete(&format!("/api/agents/{id}/needs-input"))
+            .send()
+            .await,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Answers a permission request; the server has a 404 for a request that
 /// stopped waiting, such as one cut off by a restart.
 pub async fn approve(id: &str, approval: &Approval) -> Result<()> {

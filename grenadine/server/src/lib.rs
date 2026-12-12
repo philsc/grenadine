@@ -22,6 +22,7 @@ mod handoff;
 mod inbox_search;
 mod inboxes;
 mod mcp;
+mod needs_input;
 mod pr_plan;
 mod ratelimit;
 mod reflow;

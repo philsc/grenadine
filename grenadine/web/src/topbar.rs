@@ -80,21 +80,22 @@ fn label(status: &SyncStatus, now: i64) -> String {
     }
 }
 
-/// Interactive sessions waiting on the user, including ones they already
-/// looked at.
+/// Interactive sessions that can't go on without the user, including
+/// ones they already looked at: the agent waits for an answer, or its
+/// turn failed. A session that finished and asks nothing isn't one.
 fn agents_waiting(sessions: &[AgentSession]) -> usize {
     sessions
         .iter()
         .filter(|s| {
             s.kind == SessionKind::Interactive
                 && match s.status {
-                    AgentStatus::Idle
-                    | AgentStatus::AwaitingApproval
-                    | AgentStatus::Interrupted
-                    | AgentStatus::Failed
-                    // It has answered, though its process isn't done.
-                    | AgentStatus::Background => true,
-                    AgentStatus::Creating | AgentStatus::Running => false,
+                    AgentStatus::AwaitingApproval | AgentStatus::Failed => true,
+                    AgentStatus::Idle => crate::agents::needs_input(s),
+                    // The user stopped it, or its process isn't done.
+                    AgentStatus::Interrupted
+                    | AgentStatus::Background
+                    | AgentStatus::Creating
+                    | AgentStatus::Running => false,
                 }
         })
         .count()
@@ -367,20 +368,25 @@ mod tests {
 
     #[test]
     fn agents_waiting_counts() {
-        for status in [
-            AgentStatus::Idle,
-            AgentStatus::AwaitingApproval,
-            AgentStatus::Interrupted,
-            AgentStatus::Failed,
-            AgentStatus::Background,
-        ] {
+        for status in [AgentStatus::AwaitingApproval, AgentStatus::Failed] {
             assert_eq!(agents_waiting(&[session(status)]), 1, "{status:?}");
         }
-        for status in [AgentStatus::Creating, AgentStatus::Running] {
+        for status in [
+            AgentStatus::Idle,
+            AgentStatus::Interrupted,
+            AgentStatus::Background,
+            AgentStatus::Creating,
+            AgentStatus::Running,
+        ] {
             assert_eq!(agents_waiting(&[session(status)]), 0, "{status:?}");
+            // What the agent asked last only counts once it's idle.
+            let mut s = session(status);
+            s.needs_input = true;
+            let waiting = usize::from(status == AgentStatus::Idle);
+            assert_eq!(agents_waiting(&[s]), waiting, "{status:?}");
         }
         // Auto-review sessions are counted under Auto-reviews instead.
-        let mut s = session(AgentStatus::Idle);
+        let mut s = session(AgentStatus::Failed);
         s.kind = SessionKind::AutoReview;
         assert_eq!(agents_waiting(&[s]), 0);
     }

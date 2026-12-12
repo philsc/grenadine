@@ -196,6 +196,9 @@ pub enum JobKind {
     Prune,
     /// A handoff from a session's transcript, for the user.
     Handoff,
+    /// Whether a finished turn's last message asks the user for
+    /// something.
+    NeedsInput,
 }
 
 impl JobKind {
@@ -206,6 +209,7 @@ impl JobKind {
             JobKind::Scan => "scan",
             JobKind::Prune => "prune",
             JobKind::Handoff => "handoff",
+            JobKind::NeedsInput => "needs-input check",
         }
     }
 }
@@ -542,7 +546,9 @@ pub struct Agents {
     deleting: Arc<std::sync::Mutex<HashMap<String, Deletions>>>,
     /// The scans of deleted sessions for what they left behind.
     pub scans: crate::cleanup::Scans,
-    /// Whether each new session's first prompt is summarized.
+    /// Whether each new session's first prompt is summarized, and each
+    /// finished turn's last message checked for whether it asks the user
+    /// for something.
     pub summaries: std::sync::atomic::AtomicBool,
     /// The shells opened from the sessions' pages.
     pub terminals: crate::terminal::Terminals,
@@ -596,6 +602,12 @@ struct Live {
     /// The user's handoff proposals being answered or answered since the
     /// server started, so that one starts at most one session.
     answered_handoffs: HashSet<String>,
+    /// Goes up whenever what the agent last asked the user is settled: a
+    /// turn starts, the work lands, or the user says it's done. A check
+    /// of a turn's last message only counts while this stays the same.
+    asks: u64,
+    /// The session's work was landed since its latest turn started.
+    landed: bool,
 }
 
 /// What the user sent to steer a running turn: a prompt with the names
@@ -663,6 +675,8 @@ impl Live {
             writing_handoff: false,
             finishing_review: false,
             answered_handoffs: HashSet::new(),
+            asks: 0,
+            landed: false,
         }
     }
 }
@@ -1107,7 +1121,8 @@ impl Agents {
     /// With `slices`, each session's processes go into their own systemd
     /// user slice. With `scans`, deleting a session scans its transcript
     /// for what it left behind. With `summaries`, each new session's first
-    /// prompt is summarized.
+    /// prompt is summarized, and each finished turn's last message is
+    /// checked for whether it asks the user for something.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: &crate::db::Db,
@@ -1190,6 +1205,27 @@ impl Agents {
     fn with_live<T>(&self, id: &str, f: impl FnOnce(&mut Live) -> T) -> T {
         let mut live = self.live.lock().unwrap();
         f(live.entry(id.to_owned()).or_insert_with(Live::new))
+    }
+
+    /// Settles what the session's agent last asked the user, so that a
+    /// check of it still running doesn't count, and runs `f` before any
+    /// turn can start.
+    pub fn settle_ask<T>(&self, id: &str, f: impl FnOnce() -> T) -> T {
+        let mut live = self.live.lock().unwrap();
+        if let Some(l) = live.get_mut(id) {
+            l.asks += 1;
+        }
+        f()
+    }
+
+    /// Runs `f` if nothing has settled what the session's agent last
+    /// asked since `asks` was read and no turn is running or queued,
+    /// before any turn can start.
+    pub fn if_unsettled<T>(&self, id: &str, asks: u64, f: impl FnOnce() -> T) -> Option<T> {
+        self.with_existing_live(id, |l| {
+            (l.asks == asks && !l.running && l.queue.is_empty()).then(f)
+        })
+        .flatten()
     }
 
     /// Whether the session has live state.
@@ -1399,6 +1435,7 @@ pub async fn create_session(
         draft: req.draft.clone(),
         handed_off_from: handed_off_from.map(str::to_owned),
         terminal_only: req.terminal_only,
+        needs_input: false,
     };
     let starting = state.agents.starting.lock().await;
     // A second start with the same draft returns the first one's session.
@@ -2434,20 +2471,36 @@ pub async fn delete(state: &Arc<State>, id: &str) -> Result<bool> {
 async fn run(state: Arc<State>, id: String) {
     let mut last = AgentStatus::Idle;
     let mut last_turn = None;
+    // Whether the user wrote the last turn's prompt.
+    let mut from_user = false;
     loop {
         // Only a wrap-up that waited for this task is the task's to go on
         // with; one that comes once it stops running is wrap_up's.
-        let (prompt, waiting) = state.agents.with_live(&id, |l| {
+        let (prompt, waiting, asks, landed) = state.agents.with_live(&id, |l| {
             let prompt = l.queue.pop_front();
             l.running = prompt.is_some();
             l.interrupted = false;
             l.background = false;
             l.turn = prompt.as_ref().map(|q| (q.mode.clone(), q.model.clone()));
-            (prompt, l.wrap_up.is_some())
+            let landed = l.landed;
+            if prompt.is_some() {
+                // Whatever the agent asked before, the new turn answers
+                // or replaces. Under the lock, so that a check of the
+                // turn before can't mark the session after this.
+                l.asks += 1;
+                l.landed = false;
+                crate::needs_input::set(&state, &id, false);
+            }
+            (prompt, l.wrap_up.is_some(), l.asks, landed)
         });
         let Some(queued) = prompt else {
             if !waiting {
-                crate::auto_review::session_done(&state, &id, last, last_turn);
+                crate::auto_review::session_done(&state, &id, last, last_turn.clone());
+                // A wrap-up's own turn that landed the work only reports
+                // that.
+                if last == AgentStatus::Idle && last_turn.is_some() && (from_user || !landed) {
+                    crate::needs_input::start(&state, &id, asks);
+                }
                 return;
             }
             if last == AgentStatus::Idle {
@@ -2466,6 +2519,7 @@ async fn run(state: Arc<State>, id: String) {
             return;
         };
         last_turn = Some((queued.mode.clone(), queued.model.clone()));
+        from_user = queued.from_user;
         let status = match turn(&state, &id, queued).await {
             Ok(status) => status,
             Err(e) => {
@@ -2848,6 +2902,9 @@ pub async fn land_now(
 
 fn record_landed(state: &Arc<State>, id: &str, landed: &Landed) -> Result<()> {
     state.db.set_agent_landed(id, landed)?;
+    // With the work landed, what the agent asked before is settled.
+    state.agents.with_existing_live(id, |l| l.landed = true);
+    crate::needs_input::clear(state, id);
     // Wrapping up again lands only what came after.
     match landed {
         Landed::Checkout { sha } => state.db.set_agent_base(id, sha)?,
@@ -5243,7 +5300,7 @@ echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
 "#;
 
-    fn new_repo_session() -> NewAgent {
+    pub(crate) fn new_repo_session() -> NewAgent {
         NewAgent {
             terminal_only: false,
             backend: AgentBackend::Claude,

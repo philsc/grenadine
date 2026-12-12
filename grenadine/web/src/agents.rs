@@ -77,6 +77,32 @@ pub fn status_class(s: AgentStatus) -> &'static str {
     }
 }
 
+/// Whether the session waits for the user's answer to what its agent
+/// last wrote: it's idle, and the message asks for something or couldn't
+/// be checked for it.
+pub fn needs_input(s: &AgentSession) -> bool {
+    s.status == AgentStatus::Idle && s.needs_input
+}
+
+/// What the session's status reads as: `status_label`, except for an idle
+/// session that needs input.
+pub fn session_status_label(s: &AgentSession) -> &'static str {
+    if needs_input(s) {
+        "needs input"
+    } else {
+        status_label(s.status)
+    }
+}
+
+/// The class of the session's status, as `session_status_label` words it.
+pub fn session_status_class(s: &AgentSession) -> &'static str {
+    if needs_input(s) {
+        "agent-status waiting"
+    } else {
+        status_class(s.status)
+    }
+}
+
 /// `amount` in `unit`, as the page shows it.
 pub fn cost(amount: f64, unit: CostUnit) -> String {
     match unit {
@@ -428,9 +454,40 @@ fn UnstagedCount(count: u32) -> impl IntoView {
     }
 }
 
+/// The session's status, as `session_status_label` words it.
 #[component]
-fn StatusBadge(status: AgentStatus) -> impl IntoView {
-    view! { <span class=status_class(status)>{status_label(status)}</span> }
+fn StatusBadge<'a>(session: &'a AgentSession) -> impl IntoView + use<> {
+    view! { <span class=session_status_class(session)>{session_status_label(session)}</span> }
+}
+
+/// Turns a session that needs input back to idle, for when the user is
+/// done with what its agent last asked.
+#[component]
+fn MarkDone(
+    /// The session's id.
+    id: String,
+) -> impl IntoView {
+    let error = RwSignal::new(None::<String>);
+    let clear = move |_| {
+        let id = id.clone();
+        error.set(None);
+        spawn_local(async move {
+            if let Err(e) = api::clear_needs_input(&id).await {
+                error.set(Some(e));
+            }
+        });
+    };
+    view! {
+        " "
+        <button
+            class="link"
+            title="The agent's last message needs nothing from you: show the session as idle"
+            on:click=clear
+        >
+            "Mark as done"
+        </button>
+        {move || error.get().map(|e| view! { " " <span class="error">{e}</span> })}
+    }
 }
 
 /// A repository's section in the sidebar: the ids of the drafts in it,
@@ -969,7 +1026,8 @@ fn SessionEntry(
     let title = Memo::new(move |_| session.with(|s| s.title.clone()));
     let label =
         Memo::new(move |_| session.with(|s| s.summary.clone().unwrap_or_else(|| s.title.clone())));
-    let status = Memo::new(move |_| session.with(|s| s.status));
+    let status =
+        Memo::new(move |_| session.with(|s| (session_status_class(s), session_status_label(s))));
     let unstaged = Memo::new(move |_| session.with(|s| s.unstaged));
     let prs = Memo::new(move |_| session.with(|s| s.prs));
     let meta = Memo::new(move |_| {
@@ -990,9 +1048,7 @@ fn SessionEntry(
             <a class="agent-item" class:selected=selected href=href>
                 <span class="agent-title" title=move || title.get()>{move || label.get()}</span>
                 <span class="agent-status-line">
-                    <span class=move || status_class(status.get())>
-                        {move || status_label(status.get())}
-                    </span>
+                    <span class=move || status.get().0>{move || status.get().1}</span>
                     {move || (unstaged.get() > 0).then(|| view! { <UnstagedCount count=unstaged.get() /> })}
                     {move || prs.get().map(|prs| view! { <PrCount prs /> })}
                     <span class="agent-meta muted">{move || meta.get()}</span>
@@ -2848,7 +2904,7 @@ pub fn AgentView(
                                                     view! {
                                                         <h1>{title}</h1>
                                                         <p class="muted">
-                                                            <StatusBadge status=s.status />
+                                                            <StatusBadge session=&s />
                                                             " "
                                                             <a href=session_hash(&s.id, s.kind)>"Open in Agents tab"</a>
                                                         </p>
@@ -3105,7 +3161,8 @@ fn AgentHeader(session: Signal<AgentSession>) -> impl IntoView {
                         <h1>{s.title.clone()}</h1>
                         <HandedOffFrom session=s.handed_off_from.clone() />
                         <p class="muted">
-                            <StatusBadge status=s.status />
+                            <StatusBadge session=&s />
+                            {needs_input(&s).then(|| view! { <MarkDone id=s.id.clone() /> })}
                             " in no repository"
                             {format!(" · {}", cost(s.cost, s.cost_unit))}
                         </p>
@@ -3130,7 +3187,8 @@ fn AgentHeader(session: Signal<AgentSession>) -> impl IntoView {
                     <h1>{s.title.clone()}</h1>
                     <HandedOffFrom session=s.handed_off_from.clone() />
                     <p class="muted">
-                        <StatusBadge status=s.status />
+                        <StatusBadge session=&s />
+                        {needs_input(&s).then(|| view! { <MarkDone id=s.id.clone() /> })}
                         " from " {from}
                         // Empty while the worktree is being created.
                         {(!s.base_sha.is_empty()).then(|| {
