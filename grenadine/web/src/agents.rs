@@ -971,7 +971,7 @@ fn SessionEntry(
     // A terminal-only session that no prompt has named yet is named after
     // the one being written in it, as a draft is.
     let unsent = Memo::new(move |_| {
-        session.with(|s| s.unnamed_terminal().then(|| unsent_line(&s.id)).flatten())
+        session.with(|s| s.unnamed_terminal().then(|| unsent_line(s)).flatten())
     });
     let title = Memo::new(move |_| {
         unsent
@@ -1579,16 +1579,40 @@ thread_local! {
     /// whatever else is queued ahead of it, so the sidebar goes on naming
     /// the session after the prompt until then instead of going back to
     /// "Terminal session".
-    static SENT: ArcRwSignal<HashMap<String, String>> = ArcRwSignal::new(HashMap::new());
+    static SENT: ArcRwSignal<HashMap<String, Sent>> = ArcRwSignal::new(HashMap::new());
 }
 
-/// Notes that `text` was sent to session `id`, which no prompt has named
-/// yet. Only the first counts: its turn is the one that names it.
-fn set_sent(id: &str, text: &str) {
+/// A prompt sent to a terminal-only session that no prompt had named yet.
+#[derive(Clone)]
+struct Sent {
+    text: String,
+    /// The session's status when it was sent.
+    status: AgentStatus,
+}
+
+impl Sent {
+    /// Whether the prompt was dropped without naming `session`: stopping
+    /// the session, or the server restarting, empties its queue and
+    /// leaves it interrupted.
+    fn dropped(&self, session: &AgentSession) -> bool {
+        session.status == AgentStatus::Interrupted && self.status != AgentStatus::Interrupted
+    }
+}
+
+/// Notes that `text` was sent to `session`, which no prompt has named
+/// yet. Only the first counts, as its turn is the one that names it,
+/// unless it was dropped.
+fn set_sent(session: &AgentSession, text: &str) {
     let sent = SENT.with(Clone::clone);
-    if sent.with_untracked(|s| !s.contains_key(id)) {
+    if sent.with_untracked(|s| s.get(&session.id).is_none_or(|e| e.dropped(session))) {
         sent.update(|s| {
-            s.insert(id.to_owned(), text.to_owned());
+            s.insert(
+                session.id.clone(),
+                Sent {
+                    text: text.to_owned(),
+                    status: session.status,
+                },
+            );
         });
     }
 }
@@ -1603,13 +1627,18 @@ fn forget_sent(id: &str) {
     }
 }
 
-/// The first line of the prompt that was sent to session `id` and will
-/// name it, or else of what its follow-up box holds, if anything's
-/// written there yet, tracked like a draft's prompt.
-fn unsent_line(id: &str) -> Option<String> {
+/// The first line of the prompt that was sent to `session` and will name
+/// it, or else of what its follow-up box holds, if anything's written
+/// there yet, tracked like a draft's prompt.
+fn unsent_line(session: &AgentSession) -> Option<String> {
+    let id = &session.id;
     let first = |t: &str| t.trim().lines().next().map(str::to_owned);
     SENT.with(Clone::clone)
-        .with(|s| s.get(id).and_then(|t| first(t)))
+        .with(|s| {
+            s.get(id)
+                .filter(|e| !e.dropped(session))
+                .and_then(|e| first(&e.text))
+        })
         .or_else(|| {
             UNSENT
                 .with(Clone::clone)
@@ -5592,7 +5621,8 @@ fn Composer(
         let model = model_arg(model);
         // Read here because the task outlives the composer, which owns it.
         let id = id.get_value();
-        let naming = session.with_untracked(|s| s.unnamed_terminal());
+        // The session as it was when sent, if no prompt has named it yet.
+        let naming = session.with_untracked(|s| s.unnamed_terminal().then(|| s.clone()));
         spawn_local(async move {
             let sent = text.clone();
             match api::send_agent_message(&id, text, sent_images, ids.clone(), mode, model, queue)
@@ -5601,8 +5631,8 @@ fn Composer(
                 Ok(()) => {
                     // The sidebar names the session after it until the
                     // server does.
-                    if naming {
-                        set_sent(&id, &sent);
+                    if let Some(session) = &naming {
+                        set_sent(session, &sent);
                     }
                     // The session may have been left by now. This box's
                     // signals are gone then, and with them what keeps the
