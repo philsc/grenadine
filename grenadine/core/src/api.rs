@@ -1599,6 +1599,12 @@ pub struct AgentSession {
     /// `NewAgent::terminal_only`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_only: bool,
+    /// Whether the agent's last message asks the user for something, or
+    /// couldn't be checked for it. Only says something while the session
+    /// is idle; a session that finished and asks nothing is idle without
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_input: bool,
 }
 
 /// Who started an agent session.
@@ -1660,6 +1666,7 @@ impl AgentSession {
             draft: None,
             handed_off_from: None,
             terminal_only: false,
+            needs_input: false,
         }
     }
 }

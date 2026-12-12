@@ -802,7 +802,7 @@ fn bash_hook_settings() -> Result<Value> {
 /// The model `kind` of job runs on.
 fn job_model(kind: JobKind) -> &'static str {
     match kind {
-        JobKind::Summary | JobKind::Scan => "haiku",
+        JobKind::Summary | JobKind::Scan | JobKind::NeedsInput => "haiku",
         JobKind::Prune | JobKind::Handoff => "sonnet",
     }
 }
