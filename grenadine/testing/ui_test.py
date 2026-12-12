@@ -10730,6 +10730,40 @@ class AutoReviewTest(ServerTestCase):
         self.page.get_by_role("button", name=f"Settings for {slug}").click()
         return self.page.get_by_role("dialog", name=f"{slug} settings")
 
+    def test_the_reviews_header_stays_over_the_rows_scrolled_under_it(self) -> None:
+        # Enough rows for the first one to scroll under the header.
+        titles = [f"Banded change {i}" for i in range(8)]
+        for title in titles:
+            self.open_pr(scenarios.REPO, title)
+        self.page.set_viewport_size({"width": 1000, "height": 240})
+        self.page.goto(self.url + "#/auto-reviews")
+        sidebar = self.page.locator(".agent-sidebar")
+        expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
+        icon = self.review_entry(titles[0]).locator(".gh-link")
+        expect(icon).to_be_visible()
+
+        # Scroll the row's GitHub icon under the sticky header, and see
+        # what's painted at the icon's centre.
+        seen = sidebar.evaluate(
+            """(s, icon) => {
+                const band = s.querySelector('.agent-repo-name')
+                    .getBoundingClientRect();
+                const r = icon.getBoundingClientRect();
+                s.scrollTop += r.top + r.height / 2
+                    - (band.top + band.height / 2);
+                const now = icon.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                    now.left + now.width / 2, now.top + now.height / 2);
+                const mid = now.top + now.height / 2;
+                return {
+                    under: band.top < mid && mid < band.bottom,
+                    hidden: hit.closest('.agent-repo-name') !== null,
+                };
+            }""",
+            icon.element_handle(),
+        )
+        self.assertEqual(seen, {"under": True, "hidden": True})
+
     def test_a_posted_review_keeps_its_transcript(self) -> None:
         pr = self.open_pr(scenarios.REPO, "Paced feature")
         self.page.goto(self.url + "#/auto-reviews")

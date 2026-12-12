@@ -1452,13 +1452,14 @@ input[type="text"] {
 }
 /* A band across the sidebar, so that it's clear where one repository's
    sessions end and the next one's begin. It stays at the top while its
-   sessions scroll under it; z-index puts it over their positioned rows.
+   sessions scroll under it; z-index puts it over their positioned rows,
+   including the GitHub icons in the rows' bodies, which sit at 1.
    Its own colour keeps it apart from a hovered row right under it. Its
    height is fixed, so that the sidebar's scroll padding matches it. */
 .agent-repo-name {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
