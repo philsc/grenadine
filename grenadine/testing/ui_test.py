@@ -8409,6 +8409,32 @@ class AgentTest(ServerTestCase):
         follow_up.fill("   ")
         expect(title).to_have_text("Terminal session")
 
+        # Once it's sent, it goes on naming the session until the server's
+        # title arrives, however long that takes. Holding the page's
+        # session list back stands in for a turn queued behind something.
+        held: list[Route] = []
+        holding = True
+
+        def hold(route: Route) -> None:
+            if holding and route.request.method == "GET":
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        self.wait_held(held)
+        expect(title).to_have_text("look at the build")
+        # Nor does a follow-up being written meanwhile rename it.
+        follow_up.fill("and the tests")
+        expect(title).to_have_text("look at the build")
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(title).to_have_text("Task: look at the build")
+
     def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
         held = self.hold_agent_posts()
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")

@@ -294,6 +294,7 @@ pub fn delete_session(
                     let _ = s.remove_item(&session_model_key(&id));
                 }
                 forget_unsent(&id);
+                forget_sent(&id);
                 forget_question_drafts(&id);
                 crate::terminal::forget(&id);
                 image_drafts::forget(&image_drafts::agent_key(&id));
@@ -1571,17 +1572,53 @@ fn forget_unsent(id: &str) {
     }
 }
 
-/// The first line of what session `id`'s follow-up box holds, if
-/// anything's written there yet, tracked like a draft's prompt.
+thread_local! {
+    /// The prompt that was sent first to each terminal-only session that
+    /// no prompt had named yet. The server names the session after it
+    /// only when its turn comes, which may be after a worktree build or
+    /// whatever else is queued ahead of it, so the sidebar goes on naming
+    /// the session after the prompt until then instead of going back to
+    /// "Terminal session".
+    static SENT: ArcRwSignal<HashMap<String, String>> = ArcRwSignal::new(HashMap::new());
+}
+
+/// Notes that `text` was sent to session `id`, which no prompt has named
+/// yet. Only the first counts: its turn is the one that names it.
+fn set_sent(id: &str, text: &str) {
+    let sent = SENT.with(Clone::clone);
+    if sent.with_untracked(|s| !s.contains_key(id)) {
+        sent.update(|s| {
+            s.insert(id.to_owned(), text.to_owned());
+        });
+    }
+}
+
+/// Forgets what was sent to session `id`.
+fn forget_sent(id: &str) {
+    let sent = SENT.with(Clone::clone);
+    if sent.with_untracked(|s| s.contains_key(id)) {
+        sent.update(|s| {
+            s.remove(id);
+        });
+    }
+}
+
+/// The first line of the prompt that was sent to session `id` and will
+/// name it, or else of what its follow-up box holds, if anything's
+/// written there yet, tracked like a draft's prompt.
 fn unsent_line(id: &str) -> Option<String> {
     let first = |t: &str| t.trim().lines().next().map(str::to_owned);
-    UNSENT
-        .with(Clone::clone)
-        .with(|u| u.get(id).map(|t| first(t)))
-        .unwrap_or_else(|| {
-            storage()
-                .and_then(|s| s.get_item(&draft_key(id)).ok().flatten())
-                .and_then(|t| first(&t))
+    SENT.with(Clone::clone)
+        .with(|s| s.get(id).and_then(|t| first(t)))
+        .or_else(|| {
+            UNSENT
+                .with(Clone::clone)
+                .with(|u| u.get(id).map(|t| first(t)))
+                .unwrap_or_else(|| {
+                    storage()
+                        .and_then(|s| s.get_item(&draft_key(id)).ok().flatten())
+                        .and_then(|t| first(&t))
+                })
         })
 }
 
@@ -5555,12 +5592,18 @@ fn Composer(
         let model = model_arg(model);
         // Read here because the task outlives the composer, which owns it.
         let id = id.get_value();
+        let naming = session.with_untracked(|s| s.unnamed_terminal());
         spawn_local(async move {
             let sent = text.clone();
             match api::send_agent_message(&id, text, sent_images, ids.clone(), mode, model, queue)
                 .await
             {
                 Ok(()) => {
+                    // The sidebar names the session after it until the
+                    // server does.
+                    if naming {
+                        set_sent(&id, &sent);
+                    }
                     // The session may have been left by now. This box's
                     // signals are gone then, and with them what keeps the
                     // draft in step, so the kept draft is emptied here as
