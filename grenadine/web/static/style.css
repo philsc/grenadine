@@ -1444,16 +1444,24 @@ input[type="text"] {
 .agent-repo {
   border-top: 1px solid var(--border);
 }
+/* A band across the sidebar, so that it's clear where one repository's
+   sessions end and the next one's begin. It stays at the top while its
+   sessions scroll under it; z-index puts it over their positioned rows. */
 .agent-repo-name {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  margin: 0;
-  padding: 8px 16px 4px;
-  font-size: 12px;
+  margin: 0 0 4px;
+  padding: 6px 16px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--fg-muted);
+  color: var(--fg);
+  background: var(--bg-hover);
+  border-bottom: 1px solid var(--border);
 }
 .agent-repo-name span {
   flex: 1;

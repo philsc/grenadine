@@ -5373,6 +5373,34 @@ class AgentTest(ServerTestCase):
         expect(self.page).to_have_url(re.compile(DRAFT_URL))
         expect(self.page.get_by_label("Repository")).to_have_value(self.OTHER_REPO)
 
+    def test_repo_header_stays_at_the_top_while_its_sessions_scroll(self) -> None:
+        # Short enough that the sidebar scrolls.
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        expect(other.locator(".agent-none")).to_be_visible()
+
+        # Scroll the section's top a little past the sidebar's, so that its
+        # header would be out of sight if it scrolled with the rest.
+        scrolled = sidebar.evaluate(
+            """(s, section) => {
+                const top = section.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top;
+                s.scrollTop += top + 8;
+                return s.scrollTop;
+            }""",
+            other.element_handle(),
+        )
+        self.assertGreater(scrolled, 0)
+        offset = header.evaluate(
+            """(h) => h.getBoundingClientRect().top
+                - h.closest('.agent-sidebar').getBoundingClientRect().top
+                - h.closest('.agent-sidebar').clientTop"""
+        )
+        self.assertAlmostEqual(offset, 0, delta=1)
+
     def test_repo_settings_dialog(self) -> None:
         self.page.goto(self.url + "#/agents")
         # Sessions in no repository have no settings.
