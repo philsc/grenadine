@@ -579,7 +579,7 @@ mod tests {
     fn dictates_with_the_kept_models_by_default() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(whisper_models(None, None, false, dir.path()), None);
-        let model = dir.path().join("ggml-small.en-q5_1.bin");
+        let model = dir.path().join(dictation::KEPT_MODEL);
         std::fs::write(&model, "").unwrap();
         assert_eq!(
             whisper_models(None, None, false, dir.path()),
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn dictates_with_the_given_models_over_the_kept_ones() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ggml-small.en-q5_1.bin"), "").unwrap();
+        std::fs::write(dir.path().join(dictation::KEPT_MODEL), "").unwrap();
         let given = PathBuf::from("/models/a.bin");
         let preview = PathBuf::from("/models/b.bin");
         assert_eq!(
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn dictates_with_no_models_when_off() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ggml-small.en-q5_1.bin"), "").unwrap();
+        std::fs::write(dir.path().join(dictation::KEPT_MODEL), "").unwrap();
         assert_eq!(whisper_models(None, None, true, dir.path()), None);
     }
 

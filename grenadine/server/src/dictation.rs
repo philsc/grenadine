@@ -328,11 +328,15 @@ struct Models {
     previews: Option<PathBuf>,
 }
 
+// `with_dictation.sh` keeps the models under the names Bazel downloads them
+// as: the `downloaded_file_path`s of `whisper_model_small_en` and
+// `whisper_model_base_en` in MODULE.bazel. Change these with those.
+
 /// The model that `with_dictation.sh` keeps, and the server uses without
 /// --whisper-model.
-const KEPT_MODEL: &str = "ggml-small.en-q5_1.bin";
+pub(crate) const KEPT_MODEL: &str = "ggml-small.en-q5_1.bin";
 /// The preview model that `with_dictation.sh` keeps.
-const KEPT_PREVIEW_MODEL: &str = "ggml-base.en-q5_1.bin";
+pub(crate) const KEPT_PREVIEW_MODEL: &str = "ggml-base.en-q5_1.bin";
 
 /// The models kept in `dir`: the one for finished phrases, and the
 /// preview model if it's there too. None without the first.

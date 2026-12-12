@@ -265,7 +265,9 @@ http_file(
 # The Whisper models that `bazel run //grenadine/server:with_dictation`
 # starts the server with: one for the finished phrases and a smaller one for
 # the previews. Only that manual target needs them, so other builds don't
-# download them.
+# download them. The server finds the kept copies by these
+# downloaded_file_paths without --whisper-model, so change KEPT_MODEL and
+# KEPT_PREVIEW_MODEL in grenadine/server/src/dictation.rs with them.
 http_file(
     name = "whisper_model_small_en",
     downloaded_file_path = "ggml-small.en-q5_1.bin",
