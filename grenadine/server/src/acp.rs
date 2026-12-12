@@ -9,6 +9,7 @@
 //! agents do differently is each one's `Dialect`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -146,6 +147,24 @@ pub trait Dialect: Send + Sync {
     /// is the process that ran it.
     fn forget<'a>(&'a self, rpc: &'a mut Rpc, exe: &'a Path, session: &'a str)
     -> BoxFuture<'a, ()>;
+
+    /// Extra arguments passed after `acp` when starting an interactive or
+    /// auto-review turn in `worktree`. Background jobs don't receive them.
+    fn turn_args(&self, _worktree: &Path) -> Vec<OsString> {
+        Vec::new()
+    }
+
+    /// Whether a permission request for `tool_name` with the non-null raw
+    /// inputs seen so far should be answered automatically with `AllowOnce`
+    /// while the turn is in `mode`.
+    fn auto_allow_in_mode(
+        &self,
+        _mode: &PermissionMode,
+        _tool_name: &str,
+        _raw_inputs: &[&Value],
+    ) -> bool {
+        false
+    }
 
     /// The mode background jobs run in: one that asks before it changes
     /// anything.
@@ -737,13 +756,15 @@ async fn list_models_within(
 }
 
 /// What the turn remembers of a tool call: the transcript's name and
-/// input for it, and the text its updates have reported.
+/// input for it, every non-null raw input reported for it, and the text
+/// its updates have reported.
 #[derive(Clone, Default)]
 struct Tool {
     name: String,
     /// What the agent calls the call, e.g. "Ran echo".
     title: Option<String>,
     input: Value,
+    raw_inputs: Vec<Value>,
     content: String,
 }
 
@@ -884,6 +905,10 @@ impl Updates {
                             name: name.clone(),
                             title: call.title.clone(),
                             input: input.clone(),
+                            raw_inputs: (!call.raw_input.is_null())
+                                .then(|| call.raw_input.clone())
+                                .into_iter()
+                                .collect(),
                             content: String::new(),
                         },
                     );
@@ -909,6 +934,9 @@ impl Updates {
                 let Some(tool) = tools.get_mut(&update.tool_call_id) else {
                     return events;
                 };
+                if !update.raw_input.is_null() {
+                    tool.raw_inputs.push(update.raw_input.clone());
+                }
                 // An agent may repeat the full output across updates, so
                 // the latest non-empty text wins over accumulation.
                 let text = update
@@ -970,6 +998,8 @@ struct TurnCtx<'a, 'b> {
     /// The agent's session id, once session/new or session/load has
     /// answered.
     session: Option<String>,
+    /// The permission mode the turn is currently running in.
+    mode: PermissionMode,
 }
 
 impl TurnCtx<'_, '_> {
@@ -1025,19 +1055,21 @@ impl TurnCtx<'_, '_> {
 
     /// Answers the request `r` the agent made, on a task of its own.
     fn request(&mut self, acp: &Arc<Acp>, r: Request) {
-        let (dialect, acp, state, id, session, tools) = (
+        let (dialect, acp, state, id, session, mode, tools) = (
             self.dialect,
             acp.clone(),
             self.state.clone(),
             self.id.to_owned(),
             self.session.clone(),
+            self.mode.clone(),
             self.updates.tools.clone(),
         );
         match r.method.as_str() {
             "session/request_permission" => match parse::<PermissionRequest>(r.params) {
                 Ok(p) => {
-                    self.tasks
-                        .spawn(permission(dialect, acp, state, id, session, tools, r.id, p));
+                    self.tasks.spawn(permission(
+                        dialect, acp, state, id, session, mode, tools, r.id, p,
+                    ));
                 }
                 Err(e) => acp.respond_error(&r.id, -32602, &format!("{e}")),
             },
@@ -1066,6 +1098,7 @@ pub async fn turn(
 ) -> Result<AgentStatus> {
     let mut cmd = backend_command(state, session, exe);
     cmd.arg("acp");
+    cmd.args(dialect.turn_args(Path::new(&session.worktree)));
     let mut rpc =
         Rpc::spawn(cmd, dialect.name()).with_context(|| format!("can't run {}", exe.display()))?;
     let (result, cost) = {
@@ -1078,6 +1111,7 @@ pub async fn turn(
             tasks: JoinSet::new(),
             loading: false,
             session: None,
+            mode: t.mode.clone(),
         };
         let result = run_turn(&mut rpc, session, &t, &mut ctx).await;
         (result, ctx.updates.total())
@@ -1294,6 +1328,7 @@ async fn run_turn(
                 |acp, m| ctx.handle(acp, m),
             )
             .await?;
+            ctx.mode = mode.clone();
         }
         if stopped() {
             break result;
@@ -1437,6 +1472,7 @@ async fn permission(
     state: Arc<State>,
     id: String,
     session: Option<String>,
+    mode: PermissionMode,
     tools: Tools,
     rpc_id: RequestId,
     request: PermissionRequest,
@@ -1456,9 +1492,22 @@ async fn permission(
         request.tool_call.title.as_deref(),
         rule,
     ];
+    let raw_inputs: Vec<&Value> = tool
+        .raw_inputs
+        .iter()
+        .chain((!request.tool_call.raw_input.is_null()).then_some(&request.tool_call.raw_input))
+        .collect();
     let decision = if auto_allowed(rule, names.into_iter().flatten()) {
         Some(Decision {
             allow: true,
+            ..Decision::default()
+        })
+    } else if dialect.auto_allow_in_mode(&mode, &tool.name, &raw_inputs)
+        && let Some(allow_once) = first_option(&options, ApprovalKind::AllowOnce)
+    {
+        Some(Decision {
+            allow: true,
+            option: Some(allow_once),
             ..Decision::default()
         })
     } else {
@@ -2301,9 +2350,8 @@ mod tests {
         ];
         let plan = Tool {
             name: "ExitPlanMode".into(),
-            title: None,
             input: json!({"plan": "p"}),
-            content: String::new(),
+            ..Tool::default()
         };
         assert_eq!(
             decide(

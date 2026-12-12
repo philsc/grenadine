@@ -11843,4 +11843,257 @@ mod antigravity_tests {
         assert_eq!(prompts(dir.path()), ["hi"]);
         wait_for_method(dir.path(), "session/cancel").await;
     }
+
+    /// A `session/request_permission` step for `tool_call_id` offering
+    /// `allow_once` and `reject_once`, matching `agy acp` 1.5.29.
+    fn permission_step(id: &str, name: &str, raw_input: Value) -> Value {
+        json!({
+            "request": "session/request_permission",
+            "params": {
+                "sessionId": "agy-perm",
+                "toolCall": {
+                    "toolCallId": id,
+                    "name": name,
+                    "rawInput": raw_input,
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+    }
+
+    /// The ids of every `ApprovalRequested` event recorded for `id`.
+    fn approvals_asked(state: &State, id: &str) -> Vec<String> {
+        state
+            .db
+            .agent_events(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ApprovalRequested { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the session is awaiting approval for `tool_call`.
+    async fn wait_for_approval_id(state: &State, id: &str, tool_call: &str) {
+        for _ in 0..1500 {
+            let waiting =
+                state.db.agent(id).unwrap().unwrap().status == AgentStatus::AwaitingApproval;
+            if waiting && approvals_asked(state, id).iter().any(|a| a == tool_call) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{id} never waited for approval {tool_call}");
+    }
+
+    /// Interactive turns pass `--sandbox`, plus `--add-dir <git-common-dir>`
+    /// for a linked git worktree so git works inside the sandbox; general
+    /// sessions pass only `--sandbox`.
+    #[tokio::test]
+    async fn an_antigravity_turn_passes_sandbox_and_worktree_git_dir() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let agy = fake(
+            dir.path(),
+            json!({
+                "log_acp_args": true,
+                "session_id": "agy-sandbox",
+                "prompts": [{"steps": [chunk("ok"), end(10)]}],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+
+        let repo_session = start(&state, &fx, "plan", None).await;
+        wait_for_turns(&state, &repo_session.id, 1).await;
+
+        let general = create(
+            &state,
+            NewAgent {
+                terminal_only: false,
+                backend: AgentBackend::Antigravity,
+                repo: grenadine_core::api::GENERAL.into(),
+                pr: None,
+                prompt: "hi".into(),
+                permission_mode: "plan".into(),
+                model: None,
+                images: Vec::new(),
+                attachments: Vec::new(),
+                draft: None,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_turns(&state, &general.id, 1).await;
+
+        let common = fx
+            .clone
+            .path
+            .join(".git")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let args: Vec<_> = fake_log(dir.path())
+            .into_iter()
+            .filter_map(|m| m.get("acp_args").cloned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                json!(["acp", "--sandbox", "--add-dir", common]),
+                json!(["acp", "--sandbox"]),
+            ]
+        );
+    }
+
+    /// In `plan` mode on Antigravity, sandboxed `run_command` calls are
+    /// auto-approved with `allow_once`, while unsandboxed commands and file
+    /// edits still prompt. Once the plan is approved into `default` mode in
+    /// the same turn, subsequent sandboxed commands prompt again.
+    #[tokio::test]
+    async fn an_antigravity_plan_auto_allows_only_sandboxed_commands() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let omitted_in = json!({"CommandLine": "git status"});
+        let sandboxed_in = json!({"CommandLine": "git grep foo", "BypassSandbox": false});
+        let unsandboxed_in =
+            json!({"CommandLine": "curl https://example.com", "BypassSandbox": true});
+        let edit_in = json!({"Path": "/w/a.txt", "Target": "a", "Replacement": "b"});
+        let after_in = json!({"CommandLine": "git diff", "BypassSandbox": false});
+
+        let [c1_start, c1_done] = tool("cmd_omitted", "run_command", omitted_in.clone());
+        let [c2_start, c2_done] = tool("cmd_sandboxed", "run_command", sandboxed_in.clone());
+        let [c3_start, c3_done] = tool("cmd_unsandboxed", "run_command", unsandboxed_in.clone());
+        let [ed_start, ed_done] = tool("edit_1", "edit_file", edit_in.clone());
+        let [plan_start, plan_done] = plan("call_plan", "# Plan\n\nDo it.");
+        let [after_start, after_done] = tool("cmd_after", "run_command", after_in.clone());
+
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "prompts": [
+                    {
+                        "match": "I approve the plan",
+                        "steps": [
+                            after_start,
+                            permission_step("cmd_after", "run_command", after_in),
+                            after_done,
+                            chunk("done"),
+                            end(20),
+                        ],
+                    },
+                    {
+                        "mode": "plan",
+                        "steps": [
+                            c1_start,
+                            permission_step("cmd_omitted", "run_command", omitted_in),
+                            c1_done,
+                            c2_start,
+                            permission_step("cmd_sandboxed", "run_command", sandboxed_in),
+                            c2_done,
+                            c3_start,
+                            permission_step("cmd_unsandboxed", "run_command", unsandboxed_in),
+                            c3_done,
+                            ed_start,
+                            permission_step("edit_1", "edit_file", edit_in),
+                            ed_done,
+                            plan_start,
+                            plan_done,
+                            end(10),
+                        ],
+                    },
+                ],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+
+        // Sandboxed commands ran without prompting; the first prompt is the
+        // unsandboxed command.
+        wait_for_approval_id(&state, &session.id, "cmd_unsandboxed").await;
+        assert_eq!(approvals_asked(&state, &session.id), ["cmd_unsandboxed"]);
+        let allow = || Decision {
+            allow: true,
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "cmd_unsandboxed", allow()).unwrap());
+
+        wait_for_approval_id(&state, &session.id, "edit_1").await;
+        assert!(approve(&state, &session.id, "edit_1", allow()).unwrap());
+
+        wait_for_plan(&state, &session.id, 1).await;
+        let approve_plan = Decision {
+            allow: true,
+            mode: Some(PermissionMode::from("default")),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "call_plan", approve_plan).unwrap());
+
+        // Now in `default` mode in the same turn, a sandboxed command prompts.
+        wait_for_approval_id(&state, &session.id, "cmd_after").await;
+        assert!(approve(&state, &session.id, "cmd_after", allow()).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+
+        assert_eq!(
+            approvals_asked(&state, &session.id),
+            ["cmd_unsandboxed", "edit_1", "call_plan", "cmd_after"]
+        );
+        // Every permission response selected `allow` (`allow_once`).
+        let outcomes: Vec<_> = fake_log(dir.path())
+            .into_iter()
+            .filter_map(|m| {
+                m["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(outcomes, ["allow", "allow", "allow", "allow", "allow"]);
+    }
+
+    /// Outside `plan` mode, sandboxed `run_command` requests still prompt.
+    #[tokio::test]
+    async fn an_antigravity_default_turn_prompts_for_sandboxed_commands() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let [start_call, done_call] = tool("cmd_1", "run_command", input.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "prompts": [{
+                    "steps": [
+                        start_call,
+                        permission_step("cmd_1", "run_command", input),
+                        done_call,
+                        end(10),
+                    ],
+                }],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "default", None).await;
+        wait_for_approval_id(&state, &session.id, "cmd_1").await;
+        assert_eq!(approvals_asked(&state, &session.id), ["cmd_1"]);
+        assert!(
+            approve(
+                &state,
+                &session.id,
+                "cmd_1",
+                Decision {
+                    allow: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        );
+        wait_for_turns(&state, &session.id, 1).await;
+    }
 }
