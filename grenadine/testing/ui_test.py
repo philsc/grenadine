@@ -8341,10 +8341,11 @@ class AgentTest(ServerTestCase):
         expect(hint).to_have_text(
             "No agent yet. Send a message to start one in this worktree."
         )
+        # The sidebar names it after the prompt, as it named the draft.
         title = self.section(self.OTHER_REPO).locator(
             ".agent-item.selected .agent-title"
         )
-        expect(title).to_have_text("Terminal session")
+        expect(title).to_have_text("write a note")
         session = Path(self.page.locator(".agent-worktree").inner_text()).name
         tabs = self.page.get_by_role("tab", name=re.compile("^Terminal"))
         expect(tabs).to_have_text(["Terminal 1"])
@@ -8380,6 +8381,114 @@ class AgentTest(ServerTestCase):
         expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
             "notes.txt"
         )
+        # A follow-up being written doesn't rename it.
+        follow_up.fill("and another")
+        expect(title).to_have_text("Task: write a note")
+
+    def test_terminal_only_session_is_named_after_its_unsent_prompt(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        # It follows the prompt as it's written, by its first line.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("\n  look at the logs\nthen fix them")
+        expect(title).to_have_text("look at the logs")
+        expect(title).to_have_attribute("title", "look at the logs")
+        follow_up.fill("look at the build")
+        expect(title).to_have_text("look at the build")
+        # Away from its page too.
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        href = "#" + self.page.url.split("#", 1)[1]
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        row = self.page.locator(f".agent-item[href='{href}'] .agent-title")
+        expect(row).to_have_text("look at the build")
+        row.click()
+        follow_up.fill("   ")
+        expect(title).to_have_text("Terminal session")
+
+        # Once it's sent, it goes on naming the session until the server's
+        # title arrives, however long that takes. Holding the page's
+        # session list back stands in for a turn queued behind something.
+        held: list[Route] = []
+        holding = True
+
+        def hold(route: Route) -> None:
+            if holding and route.request.method == "GET":
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        self.wait_held(held)
+        expect(title).to_have_text("look at the build")
+        # Nor does a follow-up being written meanwhile rename it.
+        follow_up.fill("and the tests")
+        expect(title).to_have_text("look at the build")
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(title).to_have_text("Task: look at the build")
+
+    def test_a_dropped_prompt_stops_naming_a_terminal_only_session(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        session = self.page.url.rsplit("/", 1)[1]
+
+        # The page hears that the session was stopped before the prompt's
+        # turn ran, which drops the prompt without naming the session. What
+        # the page fetches is held until the send has been answered, and
+        # then says so.
+        held: list[Route] = []
+        stopped = False
+
+        def fake(route: Route) -> None:
+            response = route.fetch()
+            data = response.json()
+            for s in data if isinstance(data, list) else [data]:
+                if s["id"] == session:
+                    s["title"] = "Terminal session"
+                    s["summary"] = None
+                    s["status"] = "interrupted"
+            route.fulfill(response=response, json=data)
+
+        def drop(route: Route) -> None:
+            if route.request.method != "GET":
+                route.continue_()
+            elif stopped:
+                fake(route)
+            else:
+                held.append(route)
+
+        # The sidebar reads the list, the session's page the session.
+        self.page.route("**/api/agents", drop)
+        self.page.route(f"**/api/agents/{session}", drop)
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        stopped = True
+        for route in held:
+            fake(route)
+        expect(title).to_have_text("Terminal session")
+        # What's written next names it again, and so does the next send.
+        follow_up.fill("look at the tests")
+        expect(title).to_have_text("look at the tests")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        expect(title).to_have_text("look at the tests")
+        follow_up.fill("and the logs")
+        expect(title).to_have_text("look at the tests")
 
     def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
         held = self.hold_agent_posts()

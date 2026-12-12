@@ -20,7 +20,7 @@ use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentSession,
     AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, GENERAL, Landed,
     LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, ServerEvent, SessionKind,
-    WrapUp, WrapUpTarget, leading_command, with_skill,
+    TERMINAL_TITLE, WrapUp, WrapUpTarget, leading_command, with_skill,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
@@ -720,9 +720,6 @@ fn title(prompt: &str) -> String {
         None => line.to_owned(),
     }
 }
-
-/// What a terminal-only session is called until its first prompt.
-const TERMINAL_TITLE: &str = "Terminal session";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -4586,10 +4583,8 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     // it's titled and summarized after, and gets the repository's session
     // skill, as the New form gives a first prompt. Until then it keeps
     // its terminal-only title.
-    let naming = from_user
-        && session.kind == SessionKind::Interactive
-        && session.title == TERMINAL_TITLE
-        && session.terminal_only;
+    let naming =
+        from_user && session.kind == SessionKind::Interactive && session.unnamed_terminal();
     let prompt = if naming {
         let settings = state.db.repo_settings(&session.repo)?;
         with_skill(&prompt, settings.session_skill.as_deref())
