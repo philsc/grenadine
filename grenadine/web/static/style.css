@@ -12,6 +12,7 @@
   --bg: #ffffff;
   --bg-subtle: #f6f8fa;
   --bg-hover: #eef1f4;
+  --bg-band: #e4e8ed;
   --fg: #1f2328;
   --fg-muted: #656d76;
   --border: #d0d7de;
@@ -42,6 +43,7 @@
   --bg: #0d1117;
   --bg-subtle: #161b22;
   --bg-hover: #1f2630;
+  --bg-band: #262e39;
   --fg: #e6edf3;
   --fg-muted: #8d96a0;
   --border: #30363d;
@@ -1430,6 +1432,9 @@ input[type="text"] {
   background: var(--bg-subtle);
   border-right: 1px solid var(--border);
   padding-bottom: 16px;
+  /* Keeps rows that get focus from scrolling under the sticky repository
+     header. */
+  scroll-padding-top: 32px;
 }
 .agent-new {
   display: block;
@@ -1446,7 +1451,8 @@ input[type="text"] {
 }
 /* A band across the sidebar, so that it's clear where one repository's
    sessions end and the next one's begin. It stays at the top while its
-   sessions scroll under it; z-index puts it over their positioned rows. */
+   sessions scroll under it; z-index puts it over their positioned rows.
+   Its own colour keeps it apart from a hovered row right under it. */
 .agent-repo-name {
   position: sticky;
   top: 0;
@@ -1460,7 +1466,7 @@ input[type="text"] {
   font-size: 13px;
   font-weight: 600;
   color: var(--fg);
-  background: var(--bg-hover);
+  background: var(--bg-band);
   border-bottom: 1px solid var(--border);
 }
 .agent-repo-name span {

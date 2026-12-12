@@ -5401,6 +5401,32 @@ class AgentTest(ServerTestCase):
         )
         self.assertAlmostEqual(offset, 0, delta=1)
 
+    def test_focused_row_scrolls_clear_of_the_repo_header(self) -> None:
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        link = other.get_by_role("link", name="Start one")
+        expect(link).to_be_visible()
+
+        # Scroll the link to just below the sidebar's top, where the
+        # section's sticky header covers it.
+        sidebar.evaluate(
+            """(s, link) => {
+                s.scrollTop += link.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top - 4;
+            }""",
+            link.element_handle(),
+        )
+        link.focus()
+        gap = link.evaluate(
+            """(l) => l.getBoundingClientRect().top - l.closest('.agent-repo')
+                .querySelector('.agent-repo-name').getBoundingClientRect().bottom"""
+        )
+        self.assertGreaterEqual(gap, 0)
+        expect(header).to_be_visible()
+
     def test_repo_settings_dialog(self) -> None:
         self.page.goto(self.url + "#/agents")
         # Sessions in no repository have no settings.
