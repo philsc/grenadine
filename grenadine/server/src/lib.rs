@@ -60,7 +60,7 @@ mod test_util {
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,8 +177,10 @@ struct Args {
     worktrees: Option<PathBuf>,
 
     /// A ggml Whisper model, e.g. ggml-small.en-q5_1.bin, for dictating
-    /// into text boxes. Without it, dictation is off.
-    #[arg(long)]
+    /// into text boxes. Defaults to the models that
+    /// //grenadine/server:with_dictation keeps in a `whisper` directory next
+    /// to the database, if they're there; without them, dictation is off.
+    #[arg(long, conflicts_with = "no_dictation")]
     whisper_model: Option<PathBuf>,
 
     /// A smaller, faster ggml Whisper model, e.g. ggml-base.en-q5_1.bin,
@@ -189,8 +191,12 @@ struct Args {
     whisper_preview_model: Option<PathBuf>,
 
     /// Transcribes dictation with a fake that needs no model; for tests.
-    #[arg(long, hide = true, conflicts_with = "whisper_model")]
+    #[arg(long, hide = true, conflicts_with_all = ["whisper_model", "no_dictation"])]
     fake_dictation: bool,
+
+    /// Turns dictation off, even with the models kept next to the database.
+    #[arg(long)]
+    no_dictation: bool,
 }
 
 fn default_db() -> Result<PathBuf> {
@@ -201,6 +207,24 @@ fn default_db() -> Result<PathBuf> {
         }
     };
     Ok(data.join("grenadine/grenadine.db"))
+}
+
+/// The Whisper models for dictation, finals and previews: the ones given,
+/// else the ones kept in `kept`. None when dictation is `off` or there are
+/// none.
+fn whisper_models(
+    model: Option<PathBuf>,
+    preview_model: Option<PathBuf>,
+    off: bool,
+    kept: &Path,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    if off {
+        return None;
+    }
+    match model {
+        Some(model) => Some((model, preview_model)),
+        None => dictation::kept_models(kept),
+    }
 }
 
 /// The URL that local processes reach the server at.
@@ -378,12 +402,39 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
         tracing::warn!("can't set up reviewing PRs: {e:#}");
     }
 
-    let dictation = match args.whisper_model {
-        Some(path) => dictation::Dictation::from_models(path, args.whisper_preview_model)?,
-        None if args.fake_dictation => {
-            dictation::Dictation::with(Arc::new(dictation::FakeTranscriber::default()))
+    let dictation = if args.fake_dictation {
+        dictation::Dictation::with(Arc::new(dictation::FakeTranscriber::default()))
+    } else {
+        let kept = db_path.with_file_name("whisper");
+        match whisper_models(
+            args.whisper_model,
+            args.whisper_preview_model,
+            args.no_dictation,
+            &kept,
+        ) {
+            Some((finals, previews)) => {
+                match &previews {
+                    Some(p) => tracing::info!(
+                        "dictation: {}, previews with {}",
+                        finals.display(),
+                        p.display()
+                    ),
+                    None => tracing::info!("dictation: {}", finals.display()),
+                }
+                dictation::Dictation::from_models(finals, previews)?
+            }
+            None => {
+                if args.no_dictation {
+                    tracing::info!("dictation is off: --no-dictation");
+                } else {
+                    tracing::info!(
+                        "dictation is off: no --whisper-model, and no model kept in {}",
+                        kept.display()
+                    );
+                }
+                dictation::Dictation::off()
+            }
         }
-        None => dictation::Dictation::off(),
     };
 
     let mut signals = Signals::new()?;
@@ -518,4 +569,56 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
         }
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictates_with_the_kept_models_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(whisper_models(None, None, false, dir.path()), None);
+        let model = dir.path().join("ggml-small.en-q5_1.bin");
+        std::fs::write(&model, "").unwrap();
+        assert_eq!(
+            whisper_models(None, None, false, dir.path()),
+            Some((model, None))
+        );
+    }
+
+    #[test]
+    fn dictates_with_the_given_models_over_the_kept_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ggml-small.en-q5_1.bin"), "").unwrap();
+        let given = PathBuf::from("/models/a.bin");
+        let preview = PathBuf::from("/models/b.bin");
+        assert_eq!(
+            whisper_models(
+                Some(given.clone()),
+                Some(preview.clone()),
+                false,
+                dir.path()
+            ),
+            Some((given, Some(preview)))
+        );
+    }
+
+    #[test]
+    fn dictates_with_no_models_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ggml-small.en-q5_1.bin"), "").unwrap();
+        assert_eq!(whisper_models(None, None, true, dir.path()), None);
+    }
+
+    #[test]
+    fn takes_no_dictation_with_a_model() {
+        let parsed = Args::try_parse_from([
+            "grenadine",
+            "--repo=/r",
+            "--no-dictation",
+            "--whisper-model=/m.bin",
+        ]);
+        assert!(parsed.is_err());
+    }
 }

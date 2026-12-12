@@ -10,6 +10,10 @@
 # the server alone doesn't. So the models are kept in grenadine's data
 # directory, hard-linked when it's on the same file system. The server's
 # path is resolved only to keep the logged command line tidy.
+#
+# The server, started without --whisper-model, uses the models kept there
+# by itself, as long as its database is in the default place too. So this
+# only has to run once per machine.
 set -euo pipefail
 # So that a failure in keep, which runs in $(...), stops the wrapper.
 shopt -s inherit_errexit

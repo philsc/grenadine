@@ -328,6 +328,23 @@ struct Models {
     previews: Option<PathBuf>,
 }
 
+/// The model that `with_dictation.sh` keeps, and the server uses without
+/// --whisper-model.
+const KEPT_MODEL: &str = "ggml-small.en-q5_1.bin";
+/// The preview model that `with_dictation.sh` keeps.
+const KEPT_PREVIEW_MODEL: &str = "ggml-base.en-q5_1.bin";
+
+/// The models kept in `dir`: the one for finished phrases, and the
+/// preview model if it's there too. None without the first.
+pub fn kept_models(dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let finals = dir.join(KEPT_MODEL);
+    if !finals.is_file() {
+        return None;
+    }
+    let previews = Some(dir.join(KEPT_PREVIEW_MODEL)).filter(|p| p.is_file());
+    Some((finals, previews))
+}
+
 /// The server's dictation: off, or transcribers that the models are
 /// loaded into on first use.
 pub struct Dictation {
@@ -654,6 +671,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_no_models_without_the_main_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(kept_models(dir.path()), None);
+        std::fs::write(dir.path().join(KEPT_PREVIEW_MODEL), "").unwrap();
+        assert_eq!(kept_models(dir.path()), None);
+    }
+
+    #[test]
+    fn keeps_the_main_model_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(KEPT_MODEL), "").unwrap();
+        assert_eq!(
+            kept_models(dir.path()),
+            Some((dir.path().join(KEPT_MODEL), None))
+        );
+    }
+
+    #[test]
+    fn keeps_both_models() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(KEPT_MODEL), "").unwrap();
+        std::fs::write(dir.path().join(KEPT_PREVIEW_MODEL), "").unwrap();
+        assert_eq!(
+            kept_models(dir.path()),
+            Some((
+                dir.path().join(KEPT_MODEL),
+                Some(dir.path().join(KEPT_PREVIEW_MODEL))
+            ))
+        );
+    }
+
+    #[test]
+    fn keeps_no_models_in_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(kept_models(&dir.path().join("whisper")), None);
+    }
 
     /// `ms` of a 440 Hz tone at amplitude 0.3.
     fn tone(ms: usize) -> Vec<f32> {
