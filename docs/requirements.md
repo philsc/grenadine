@@ -815,12 +815,15 @@ _Why:_ closing someone else's PR isn't the session's to do unless it
 says so.
 
 **AGENT-STACK-APPROVE-1.** An interactive session must ask the user before
-its `update_prs` pushes to, closes or stacks PRs on a PR it didn't open,
-one it was started on or joined, unless the global "Approve PR pushes"
+its `update_prs` pushes to, sets the title or description of, closes or
+stacks PRs on a PR it didn't open, one it was started on or joined; a PR
+the call names but leaves as it is doesn't ask. This holds unless the
+global "Approve PR pushes"
 setting says otherwise: "Always ask" (the default) always asks, "Ask
 unless my PR" doesn't ask when the viewer wrote every such PR, and "Never
 ask" doesn't ask. The request must name the PRs the push changes, whether
-it adds commits to them or replaces their commits, and the ones it closes.
+it adds commits to them or replaces their commits, whether it sets their
+title or description, and the ones it closes.
 A push that doesn't ask must still show the request, marked allowed by the
 setting, in the transcript. When a PR's author or the viewer isn't known,
 it must ask. Unattended reviews must be refused whatever the setting.

@@ -2945,10 +2945,10 @@ pub(crate) async fn skips_approval(
 }
 
 /// Asks the user before `push`, where it touches PRs the session didn't
-/// open: ones it pushes to, closes, or stacks PRs on (`onto`, the PR it
-/// leaves at the bottom as its base). The card names the PRs the push
-/// changes and the ones it closes, and says which ones' commits it
-/// replaces.
+/// open: ones whose commits or text it changes, ones it closes, or the
+/// one it stacks PRs on (`onto`, the PR it leaves at the bottom as its
+/// base). A PR the push names but leaves as it is doesn't ask. The card
+/// names the PRs the push changes and how, and the ones it closes.
 async fn approve_push(
     state: &Arc<State>,
     session: &AgentSession,
@@ -2956,10 +2956,31 @@ async fn approve_push(
     push: &Push,
     onto: Option<&LandedPr>,
 ) -> Result<()> {
-    let mut theirs: Vec<u64> = push
+    // Each existing PR the push changes, with what it does to it.
+    let changed: Vec<(&LandedPr, Vec<&str>)> = push
         .planned
         .iter()
-        .filter_map(|p| p.pr.as_ref())
+        .filter_map(|p| {
+            let pr = p.pr.as_ref()?;
+            let mut what = Vec::new();
+            if push.moved.contains(&pr.number) {
+                what.push(match push.rewrites.contains(&pr.number) {
+                    true => "replaces its commits",
+                    false => "adds commits",
+                });
+            }
+            if p.title.is_some() {
+                what.push("sets its title");
+            }
+            if p.description.is_some() {
+                what.push("sets its description");
+            }
+            (!what.is_empty()).then_some((pr, what))
+        })
+        .collect();
+    let mut theirs: Vec<u64> = changed
+        .iter()
+        .map(|(pr, _)| *pr)
         .chain(&push.dropped)
         .chain(onto)
         .filter(|pr| pr.joined)
@@ -2970,15 +2991,9 @@ async fn approve_push(
     if theirs.is_empty() {
         return Ok(());
     }
-    let changes: Vec<String> = push
-        .planned
+    let changes: Vec<String> = changed
         .iter()
-        .filter_map(|p| p.pr.as_ref())
-        .filter(|pr| push.moved.contains(&pr.number))
-        .map(|pr| match push.rewrites.contains(&pr.number) {
-            true => format!("#{} on `{}`: replaces its commits", pr.number, pr.branch),
-            false => format!("#{} on `{}`: adds commits", pr.number, pr.branch),
-        })
+        .map(|(pr, what)| format!("#{} on `{}`: {}", pr.number, pr.branch, what.join(", ")))
         .collect();
     let opens: Vec<&str> = push
         .planned
@@ -10290,6 +10305,77 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             .into_iter()
             .any(|e| matches!(e.kind, AgentEventKind::ApprovalResolved { allow: true, .. }));
         assert!(resolved);
+
+        // Under "Always ask", a push that leaves the PR as it is doesn't
+        // ask, and one that only sets its title names that on the card.
+        set(ApprovePrPushes::AlwaysAsk);
+        let cards = |state: &State| {
+            state
+                .db
+                .agent_events(&joiner.id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    AgentEventKind::ApprovalRequested { id, input, .. } => Some((id, input)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        drop(landing);
+        let before = cards(&state).len();
+        let landing = begin_landing(&state, &joiner.id).unwrap();
+        land_now(
+            &state,
+            &joiner.id,
+            WrapUpTarget::PullRequest,
+            Some(vec![tip(&merged, Some(5))]),
+            Vec::new(),
+            Some(&approval_id("update_prs")),
+            &landing,
+        )
+        .await
+        .unwrap();
+        drop(landing);
+        assert_eq!(cards(&state).len(), before);
+
+        let retitle = {
+            let state = state.clone();
+            let id = joiner.id.clone();
+            let merged = merged.clone();
+            tokio::spawn(async move {
+                let landing = begin_landing(&state, &id).unwrap();
+                let spec = PrSpec {
+                    title: Some("New title".into()),
+                    ..tip(&merged, Some(5))
+                };
+                land_now(
+                    &state,
+                    &id,
+                    WrapUpTarget::PullRequest,
+                    Some(vec![spec]),
+                    Vec::new(),
+                    Some(&approval_id("update_prs")),
+                    &landing,
+                )
+                .await
+            })
+        };
+        let mut card = None;
+        for _ in 0..500 {
+            card = cards(&state).into_iter().nth(before);
+            if card.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (tool_use, input) = card.expect("no card showed");
+        assert!(
+            input.contains("#5 on `pr-branch`: sets its title"),
+            "{input}"
+        );
+        assert!(!input.contains("commits"), "{input}");
+        assert!(approve(&state, &joiner.id, &tool_use, Decision::default()).unwrap());
+        assert!(retitle.await.unwrap().is_err());
     }
 
     /// A commit the target already has a patch-equivalent of is called
