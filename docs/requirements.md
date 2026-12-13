@@ -804,6 +804,11 @@ commits back.
 tip must contain the tip of the PR below it. Agents must be told to change
 a PR by adding commits, to bring a change into the PRs stacked on it by
 merging, and to rewrite pushed commits only when the user asks for it.
+A push that rewrites a PR the session didn't open must name that PR in
+`prs`: one that maps commits onto it by position, e.g. an amended start
+PR in a wrap-up, must be refused with that advice.
+_Why:_ a wrap-up shows no approval card, so a positional mapping would
+replace someone else's commits without the agent or the user choosing to.
 
 **AGENT-STACK-DROP-1.** A PR the session opened that `update_prs` leaves
 out must be closed and its branch deleted. A PR it didn't open must stay

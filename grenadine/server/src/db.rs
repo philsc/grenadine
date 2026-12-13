@@ -727,8 +727,11 @@ fn associate_sessions(conn: &Connection) -> Result<()> {
         "SELECT number FROM agent_prs
          WHERE agent_id = ? AND repo = ? AND state = 'OPEN' ORDER BY number",
     )?;
-    let mut events =
-        conn.prepare("SELECT event FROM agent_events WHERE agent_id = ? ORDER BY seq")?;
+    // Only tool uses of update_prs can name a branch.
+    let mut events = conn.prepare(
+        "SELECT event FROM agent_events
+         WHERE agent_id = ? AND event LIKE '%update_prs%' ORDER BY seq",
+    )?;
     for (id, repo, started_on, landed, branch, base_sha) in agents {
         let landed = landed.and_then(|json| serde_json::from_str::<Landed>(&json).ok());
         if matches!(landed, Some(Landed::Checkout { .. })) {

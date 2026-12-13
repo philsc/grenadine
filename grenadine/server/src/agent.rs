@@ -2944,20 +2944,48 @@ pub(crate) async fn skips_approval(
     }
 }
 
+/// The PRs of `planned` (bottom first, the bottom one into `trunk`) that
+/// are open already and whose base branch on GitHub, as `statuses` has
+/// it, isn't the one the plan puts them on, each with its new base.
+fn retargets(
+    repo: &str,
+    planned: &[Planned],
+    trunk: &str,
+    statuses: &BTreeMap<PrKey, crate::github::PrStatus>,
+) -> Vec<(u64, String)> {
+    let mut base = trunk;
+    let mut moved = Vec::new();
+    for p in planned {
+        if let Some(pr) = &p.pr
+            && let Some(status) = statuses.get(&PrKey {
+                repo: repo.to_owned(),
+                number: pr.number,
+            })
+            && status.base_ref != base
+        {
+            moved.push((pr.number, base.to_owned()));
+        }
+        base = &p.branch;
+    }
+    moved
+}
+
 /// Asks the user before `push`, where it touches PRs the session didn't
-/// open: ones whose commits or text it changes, ones it closes, or the
-/// one it stacks PRs on (`onto`, the PR it leaves at the bottom as its
-/// base). A PR the push names but leaves as it is doesn't ask. The card
-/// names the PRs the push changes and how, and the ones it closes.
+/// open: ones whose commits, text or base (`retargets`, each with its new
+/// base) it changes, ones it closes, or the one it stacks PRs on (`onto`,
+/// the PR it leaves at the bottom as its base). A PR the push names but
+/// leaves as it is doesn't ask. The card names the PRs the push changes
+/// and how, and the ones it closes.
 async fn approve_push(
     state: &Arc<State>,
     session: &AgentSession,
     tool_use: &str,
     push: &Push,
+    retargets: &[(u64, String)],
     onto: Option<&LandedPr>,
 ) -> Result<()> {
     // Each existing PR the push changes, with what it does to it.
-    let changed: Vec<(&LandedPr, Vec<&str>)> = push
+    let changed: Vec<(&LandedPr, Vec<String>)> = push
         .planned
         .iter()
         .filter_map(|p| {
@@ -2965,15 +2993,18 @@ async fn approve_push(
             let mut what = Vec::new();
             if push.moved.contains(&pr.number) {
                 what.push(match push.rewrites.contains(&pr.number) {
-                    true => "replaces its commits",
-                    false => "adds commits",
+                    true => "replaces its commits".to_owned(),
+                    false => "adds commits".to_owned(),
                 });
             }
             if p.title.is_some() {
-                what.push("sets its title");
+                what.push("sets its title".to_owned());
             }
             if p.description.is_some() {
-                what.push("sets its description");
+                what.push("sets its description".to_owned());
+            }
+            if let Some((_, base)) = retargets.iter().find(|(n, _)| *n == pr.number) {
+                what.push(format!("retargets it onto `{base}`"));
             }
             (!what.is_empty()).then_some((pr, what))
         })
@@ -3184,7 +3215,16 @@ async fn land(
         return Ok(step);
     };
     if let Some(tool_use) = ask {
-        approve_push(state, &session, tool_use, &push, left.base.last()).await?;
+        let retargets = retargets(&session.repo, &push.planned, &push.trunk, &statuses);
+        approve_push(
+            state,
+            &session,
+            tool_use,
+            &push,
+            &retargets,
+            left.base.last(),
+        )
+        .await?;
     }
     {
         // The leases hold the push to what was planned and, where the
@@ -3295,16 +3335,9 @@ async fn land(
     let prs = so_far(&slots);
     // The kept PRs whose base moves, which GitHub may refuse inside a
     // stack.
-    let retargeted: Vec<u64> = planned
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| {
-            let pr = p.pr.as_ref()?;
-            match statuses.get(&key(pr.number)) {
-                Some(s) if s.base_ref != bases[i] => Some(pr.number),
-                _ => None,
-            }
-        })
+    let retargeted: Vec<u64> = retargets(&session.repo, &planned, &trunk, &statuses)
+        .into_iter()
+        .map(|(number, _)| number)
         .collect();
     // The GitHub stack the PRs make, kept in sync where the repository
     // has stacked PRs. Stack work never fails the landing: the PRs are
@@ -4163,6 +4196,46 @@ fn plan_push(
             refused.join("\n")
         );
     }
+    // A PR the session didn't open is rewritten only when the agent names
+    // it in `prs`: commits mapped onto it by position, e.g. an amended
+    // start PR, would otherwise replace its commits unasked.
+    let unnamed: Vec<&LandedPr> = match specs.is_some() {
+        true => Vec::new(),
+        false => planned
+            .iter()
+            .filter_map(|p| p.pr.as_ref())
+            .filter(|pr| pr.joined && rewrites.contains(&pr.number))
+            .collect(),
+    };
+    if !unnamed.is_empty() {
+        let numbers = unnamed
+            .iter()
+            .map(|pr| format!("#{}", pr.number))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let heads = unnamed
+            .iter()
+            .map(|pr| match &pr.seen {
+                Some(seen) => format!("#{}'s head {seen}", pr.number),
+                None => format!("#{}'s head", pr.number),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(Step::Ask {
+            reason: format!(
+                "the commits replace the commits of {numbers}, which this session didn't open"
+            ),
+            prompt: format!(
+                "Wrap up: your commits replace the commits of {numbers}, which this session \
+                 didn't open. Pull requests are changed by adding commits, not by rewriting \
+                 them. Put your changes on top of {heads} as new commits instead, e.g. with \
+                 `git reset --soft <head>` and a new commit for an amended one, and check that \
+                 the result still builds. Only if the user asked for the rewrite, call \
+                 `update_prs` with `prs` naming each pull request's new tip commit, with \
+                 `\"pr\": <number>` for {numbers}."
+            ),
+        });
+    }
     Ok(Step::Push(Box::new(Push {
         trunk,
         planned,
@@ -4680,9 +4753,8 @@ fn pr_note(pr: &SessionPr, associated: &[LandedPr]) -> String {
             n = pr.number
         ),
         None => format!(
-            " This session isn't associated with #{n} anymore: its pull requests are stacked \
-             on it. To push to #{n} itself, join it again with the grenadine MCP server's \
-             manage_prs tool.",
+            " This session isn't associated with #{n}. To push to #{n} itself, join it with \
+             the grenadine MCP server's manage_prs tool.",
             n = pr.number
         ),
     };
@@ -9321,20 +9393,18 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(run(&fx.upstream, &["rev-parse", "pr-branch~1"]), main);
         assert_eq!(upstream_tip(&fx, &session.branch), "");
 
-        // Amending it again updates the same PR without `prs`.
+        // Amending it again rewrites the PR only when `prs` names it.
         run(worktree, &["commit", "--quiet", "--amend", "-m", "Amended"]);
         let amended = run(worktree, &["rev-parse", "HEAD"]);
-        let (landed, _) = land_now(
-            &state,
-            id,
-            WrapUpTarget::PullRequest,
-            None,
-            Vec::new(),
-            None,
-            &begin_landing(&state, id).unwrap(),
-        )
-        .await
-        .unwrap();
+        let err = push_prs(&state, id, None, Vec::new()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("commits replace the commits of #5"),
+            "{err:#}"
+        );
+        assert_eq!(upstream_tip(&fx, "pr-branch"), head);
+        let (landed, _) = push_prs(&state, id, Some(vec![tip(&amended, Some(5))]), Vec::new())
+            .await
+            .unwrap();
         assert_eq!(landed.prs()[0].number, 5);
         assert_eq!(upstream_tip(&fx, "pr-branch"), amended);
         assert_eq!(upstream_tip(&fx, &session.branch), "");
@@ -9442,17 +9512,26 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
     }
 
     /// A rebased source PR's lone commit maps onto the PR by position,
-    /// and replaces its commit: GitHub is still at the head the session
-    /// last saw, so the rewrite goes through.
+    /// but replaces its commit only once `prs` names the PR; GitHub is
+    /// still at the head the session last saw, so the rewrite then goes
+    /// through.
     #[tokio::test]
     async fn update_prs_maps_a_rebased_source_pr_by_position() {
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
-        let (state, session, _, _) = rebased_source_pr(&fx, dir.path(), 1).await;
+        let (state, session, old, _) = rebased_source_pr(&fx, dir.path(), 1).await;
         let id = &session.id;
         let head = crate::git::tests::run(Path::new(&session.worktree), &["rev-parse", "HEAD"]);
 
-        let (landed, _) = push_prs(&state, id, None, Vec::new()).await.unwrap();
+        let err = push_prs(&state, id, None, Vec::new()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("commits replace the commits of #5"),
+            "{err:#}"
+        );
+        assert_eq!(upstream_tip(&fx, "pr-branch"), old);
+        let (landed, _) = push_prs(&state, id, Some(vec![tip(&head, Some(5))]), Vec::new())
+            .await
+            .unwrap();
         assert_eq!(landed.prs()[0].number, 5);
         assert_eq!(upstream_tip(&fx, "pr-branch"), head);
         assert_eq!(upstream_tip(&fx, &session.branch), "");
@@ -9632,6 +9711,89 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             "{text}"
         );
         assert_eq!(upstream_tip(&fx, "pr-branch"), other);
+    }
+
+    /// An amended start PR, mapped onto the PR by position without
+    /// `prs`, isn't rewritten: the agent adds commits instead, or names
+    /// the PR in `prs` when the user asked for the rewrite.
+    #[tokio::test]
+    async fn update_prs_without_prs_doesnt_rewrite_a_pr_it_didnt_open() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = wrap_up_state(&fx, dir.path());
+        run(&fx.upstream, &["checkout", "-qb", "pr-branch"]);
+        let old = commit(&fx.upstream, "p", "1\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        store_pr(&state, &fx, 5, "pr-branch", &old);
+        let session = start_from_pr(&state, "look around", 5).await;
+        let id = &session.id;
+        let worktree = Path::new(&session.worktree);
+        std::fs::write(worktree.join("p"), "2\n").unwrap();
+        run(worktree, &["commit", "-qa", "--amend", "-m", "Amended"]);
+        let amended = run(worktree, &["rev-parse", "HEAD"]);
+
+        let err = push_prs(&state, id, None, Vec::new()).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("commits replace the commits of #5, which this session didn't open"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("#5's head {old}")), "{text}");
+        assert_eq!(upstream_tip(&fx, "pr-branch"), old);
+        assert_eq!(seen(&state, id), [(5, Some(old.clone()))]);
+
+        // Named in `prs`, the rewrite goes through at the head last seen.
+        push_prs(&state, id, Some(vec![tip(&amended, Some(5))]), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(upstream_tip(&fx, "pr-branch"), amended);
+    }
+
+    /// `retargets` lists the open PRs whose base the plan changes, with
+    /// the new base.
+    #[test]
+    fn retargets_lists_the_prs_whose_base_moves() {
+        let planned = |number: Option<u64>, branch: &str| Planned {
+            sha: "s".into(),
+            commits: 1,
+            message: "m".into(),
+            branch: branch.into(),
+            pr: number.map(|number| LandedPr {
+                number,
+                url: "u".into(),
+                branch: branch.into(),
+                seen: None,
+                joined: true,
+                unpushed: false,
+            }),
+            title: None,
+            description: None,
+        };
+        let status = |base: &str| crate::github::PrStatus {
+            state: "OPEN".into(),
+            queued: false,
+            conflicting: None,
+            title: "t".into(),
+            base_ref: base.into(),
+            head_oid: String::new(),
+            ci: None,
+        };
+        let key = |number| PrKey {
+            repo: "o/n".into(),
+            number,
+        };
+        // #6 was on #5's branch, which the plan leaves out; #7 stays on #6.
+        let statuses = BTreeMap::from([(key(6), status("five")), (key(7), status("six"))]);
+        let plan = [
+            planned(Some(6), "six"),
+            planned(Some(7), "seven"),
+            planned(None, "new"),
+        ];
+        assert_eq!(
+            retargets("o/n", &plan, "main", &statuses),
+            [(6, "main".to_owned())]
+        );
     }
 
     /// Sets the head session `id` last saw of each of its PRs to `seen`.
