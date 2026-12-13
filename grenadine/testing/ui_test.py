@@ -359,8 +359,9 @@ def devin_scenario(tmp: Path) -> dict:
 # cleanup items. `commit NAME` has it commit NAME.txt as "Add NAME",
 # `drop NAME` rebases that commit away, `swap` trades the top two
 # commits, `rebase N` rebases the top N commits onto the pushed main's
-# tip, and `update prs ENTRY...` calls the update_prs MCP tool, ENTRY
-# naming a commit as NAME, or NAME:N to update PR #N. The Open PR
+# tip, `merge REF` merges REF, and `update prs ENTRY...` calls the
+# update_prs MCP tool, ENTRY naming a commit as NAME (or HEAD), or NAME:N
+# to update PR #N. The Open PR
 # wrap-up's naming prompt makes it call update_prs too, naming each new
 # pull request's branch dev/test/<subject>. `hang up` has it ask to run
 # a Bash command and hang up before anyone answers. It says how many
@@ -752,6 +753,9 @@ if prompt == "swap":
     top = git("log", "-2", "--format=%H").splitlines()
     git("reset", "--hard", "HEAD~2")
     git("cherry-pick", top[0], top[1])
+# `merge REF` merges REF, e.g. a PR's head that update_prs fetched.
+if prompt.startswith("merge "):
+    git("merge", "--quiet", "--no-edit", prompt.removeprefix("merge "))
 # `rebase N` rebases the top N commits onto the pushed main's tip.
 if prompt.startswith("rebase "):
     git("fetch", "--quiet", "origin", "main")
@@ -774,7 +778,7 @@ if prompt.startswith("update prs"):
     prs = []
     for entry in prompt.removeprefix("update prs ").split():
         name, _, pr = entry.partition(":")
-        spec = {"commit": sha_of(name)}
+        spec = {"commit": git("rev-parse", "HEAD").strip() if name == "HEAD" else sha_of(name)}
         if pr:
             spec["pr"] = int(pr)
         prs.append(spec)
@@ -9586,13 +9590,14 @@ class AgentTest(ServerTestCase):
         repo.checkout("main")
         return pr
 
-    def _session_from_pr(self, number: int):
-        """Starts a session from PR `number`; returns its page locators."""
+    def _session_from_pr(self, number: int, first: str = "commit stack-a"):
+        """Starts a session from PR `number` with the prompt `first`;
+        returns its page locators."""
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Start from PR").fill(str(number))
         prompt = self.page.get_by_label("Prompt")
-        prompt.fill("commit stack-a")
+        prompt.fill(first)
         prompt.press("Enter")
         transcript = self.page.locator(".transcript")
         done = transcript.locator(".turn-end.muted")
@@ -9681,9 +9686,10 @@ class AgentTest(ServerTestCase):
         follow_up.fill("commit stack-b")
         follow_up.press("Enter")
         expect(done).to_have_count(3)
+        # The session left S out, so it isn't associated with it anymore,
+        # and pushes to its own PRs don't ask.
         follow_up.fill(f"update prs stack-a:{a.number} stack-b")
         follow_up.press("Enter")
-        self._allow(transcript)
         expect(done).to_have_count(4)
         b = max(
             (pr for pr in repo.prs.values() if pr.title == "Add stack-b"),
@@ -9700,8 +9706,8 @@ class AgentTest(ServerTestCase):
         expect(done).to_have_count(5)
         follow_up.fill(f"update prs stack-b:{b.number}")
         follow_up.press("Enter")
-        self._allow(transcript)
         expect(done).to_have_count(6)
+        expect(transcript.locator(".approval.pending")).to_have_count(0)
         stack = next(s for s in repo.stacks.values() if b.number in s)
         self.assertEqual(stack, [x.number, s.number, b.number])
         self.assertEqual((x.base, x.head, x.state), ("main", "x", "OPEN"))
@@ -9759,6 +9765,58 @@ class AgentTest(ServerTestCase):
         self.assertEqual(repo.stacks[foreign], [x.number, s.number, y.number])
         ours = next(s for s in repo.stacks.values() if a.number in s)
         self.assertEqual(ours, [a.number, b.number])
+
+    def test_update_prs_two_sessions_on_one_pr(self) -> None:
+        repo = self.gh.repo(self.OTHER_REPO)
+        s = self._foreign_pr(repo, "s", "main")
+
+        def subjects() -> list[str]:
+            out = self.gh.git(
+                "-C",
+                str(repo.bare),
+                "log",
+                "--format=%s",
+                f"refs/heads/main..refs/heads/{s.head}",
+            )
+            return out.splitlines()
+
+        # Both sessions start on S before either pushes.
+        self._session_from_pr(s.number, "commit two-a")
+        first = self.page.url
+        transcript, done, follow_up = self._session_from_pr(s.number, "commit two-b")
+
+        # The second one pushes to S first, by adding its commit.
+        follow_up.fill(f"update prs two-b:{s.number}")
+        follow_up.press("Enter")
+        self._allow(transcript)
+        expect(done).to_have_count(2)
+        self.assertEqual(subjects(), ["Add two-b", "s"])
+
+        # The first one's push doesn't contain that commit: it's refused,
+        # names the new head, and nothing changes on GitHub.
+        self.page.goto(first)
+        transcript = self.page.locator(".transcript")
+        done = transcript.locator(".turn-end.muted")
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(done).to_have_count(1)
+        follow_up.fill(f"update prs two-a:{s.number}")
+        follow_up.press("Enter")
+        expect(done).to_have_count(2)
+        expect(transcript).to_contain_text(f"#{s.number} moved to")
+        expect(transcript.locator(".approval.pending")).to_have_count(0)
+        self.assertEqual(subjects(), ["Add two-b", "s"])
+
+        # Once it merged the new head, its push goes through.
+        follow_up.fill(f"merge refs/grenadine/agent/stack/{s.number}")
+        follow_up.press("Enter")
+        expect(done).to_have_count(3)
+        follow_up.fill(f"update prs HEAD:{s.number}")
+        follow_up.press("Enter")
+        self._allow(transcript)
+        expect(done).to_have_count(4)
+        self.assertIn("Add two-a", subjects())
+        self.assertIn("Add two-b", subjects())
+        self.assertEqual(s.state, "OPEN")
 
     def test_sidebar_shows_merged_prs(self) -> None:
         repo = self.gh.repo(self.OTHER_REPO)

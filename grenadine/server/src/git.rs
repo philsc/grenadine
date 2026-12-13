@@ -232,7 +232,8 @@ impl Repo {
     /// Pushes each of `refs`, a commit and a branch, over HTTPS to the
     /// GitHub repository's branch, replacing what's there. All or none of
     /// them are pushed. A branch in `leases`, with the commit it's
-    /// expected at, is only replaced while it's still there.
+    /// expected at, is only replaced while it's still there; with an
+    /// empty commit, only while the branch doesn't exist.
     pub fn push_commits(
         &self,
         refs: &[(String, String)],
@@ -344,6 +345,9 @@ impl Repo {
         let out = self.git(&[
             "log",
             "--reverse",
+            // Merges bring in commits from other lines: each commit comes
+            // after the ones it contains.
+            "--topo-order",
             "--format=%H%x00%B%x00",
             &format!("{from}..{to}"),
         ])?;

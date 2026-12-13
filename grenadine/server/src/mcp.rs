@@ -22,8 +22,8 @@ use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use grenadine_core::api::{
-    AgentBackend, AgentEventKind, AgentSession, ApprovePrPushes, GENERAL, Landed, NewAgent,
-    PermissionMode, PrKey, SessionKind, WrapUpTarget,
+    AgentBackend, AgentEventKind, AgentSession, GENERAL, Landed, NewAgent, PermissionMode,
+    SessionKind, WrapUpTarget,
 };
 use serde_json::{Value, json};
 
@@ -264,24 +264,37 @@ pub async fn handle(
                 "name": "update_prs",
                 "description": "Pushes this session's commits to their PRs' branches, \
                     updates this session's open pull requests and opens the new ones, each \
-                    stacked on the one before it, titled and described from the commit \
-                    messages. To change a pull request, amend its commits and call this \
-                    again. `prs` names each pull request's tip commit, bottom first; a pull \
-                    request takes the commits after the tip below it up to its own, so one \
-                    entry per commit gives each commit its own pull request, and the last \
-                    entry must be the top commit. Open pull requests left out are closed and \
-                    their branches deleted. Without `prs`, the commits map onto the open pull \
-                    requests one per commit when there are as many of each, and a lone \
-                    commit opens a pull request; otherwise the call asks for `prs`. New pull requests should be given a `branch` in \
-                    `prs`, named following this repository's branch naming conventions. The \
-                    pull requests are kept as a GitHub stack where the repository has them \
-                    turned on. A session that started from a pull request stacks its pull \
-                    requests on it; naming that pull request in the first entry of `prs` \
-                    replaces its commits instead, e.g. after rebasing it. The pull requests \
-                    this session manages include any it took over, with manage_prs or by \
-                    starting from a pull request with others stacked on it: each keeps its \
-                    own branch and needs its own entry in `prs`. Pull requests another \
-                    session took over from this one can't be updated or closed anymore.",
+                    stacked on the one before it. This session may push to every pull \
+                    request it is associated with: the ones it opened, joined with \
+                    manage_prs, or was started on. Other sessions may push to them too. \
+                    Change a pull request by adding commits on top of its head, not by \
+                    amending or rebasing commits that are pushed, and bring a change into \
+                    the pull requests stacked on it by merging it into the one above, and so \
+                    on up the stack; merge commits are fine. Rewrite pushed commits only \
+                    when the user asks for it, e.g. to re-order a stack, split a pull \
+                    request or squash its commits. `prs` names each pull request's tip \
+                    commit, bottom first; a pull request takes the commits after the tip \
+                    below it up to its own, each tip has to contain the tip below it, and \
+                    the last entry must be the top commit. A push goes through if each tip \
+                    contains its pull request's head on GitHub. A push that rewrites a pull \
+                    request goes through only while GitHub is still at the head this session \
+                    last saw: the one it started from, joined at or last pushed. A refused \
+                    push changes nothing and says which pull requests moved, to which heads; \
+                    put this session's work on top of them and call this again. A new pull \
+                    request is titled and described from its first commit's message, and \
+                    should be given a `branch` named following this repository's branch \
+                    naming conventions; `title` and `description` set a pull request's text \
+                    without touching a commit. An open pull request that `prs` leaves out is \
+                    closed and its branch deleted if this session opened it. One it didn't \
+                    open stays open and untouched, as the base of the ones kept when it is \
+                    at the bottom, and this session is then no longer associated with it; \
+                    name it in `close` to close it instead. Without `prs`, the commits map \
+                    onto the open pull requests one per commit when there are as many of \
+                    each, and a lone commit opens a pull request; otherwise the call asks \
+                    for `prs`. The pull requests are kept as a GitHub stack where the \
+                    repository has them turned on. Work that is independent of this \
+                    session's pull requests doesn't go into its stack: hand it off to \
+                    another session with the handoff tool.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -305,9 +318,27 @@ pub async fn handle(
                                             conventions. Without it the branch is \
                                             grenadine/agent/<session>.",
                                     },
+                                    "title": {
+                                        "type": "string",
+                                        "description": "The pull request's title on GitHub. \
+                                            Left out, an open pull request keeps its title \
+                                            and a new one takes its first commit's subject.",
+                                    },
+                                    "description": {
+                                        "type": "string",
+                                        "description": "The pull request's description on \
+                                            GitHub, like `title`.",
+                                    },
                                 },
                                 "required": ["commit"],
                             },
+                        },
+                        "close": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "description": "Open pull requests of this session to close, \
+                                which `prs` doesn't name: the way to close one this session \
+                                didn't open.",
                         },
                     },
                 },
@@ -322,31 +353,35 @@ pub async fn handle(
                     number, title, URL, state, branches, the commit range of its own \
                     changes (from the merge base with its target branch, which for a \
                     stacked pull request is the parent's branch), this session's own \
-                    commits, its stack, and the pull requests this session manages, \
-                    bottom first, with their branches.",
+                    commits, its stack, and the pull requests this session is associated \
+                    with and may push to, bottom first, with their branches and the heads \
+                    it last saw.",
                 "inputSchema": {"type": "object", "properties": {}},
                 "annotations": {"readOnlyHint": true},
             }, {
                 "name": "manage_prs",
-                "description": "Takes over pull requests this session didn't open, so \
-                    that update_prs updates them too, e.g. to change the commits of the pull \
-                    request this session started from while others are stacked on it. A \
-                    session manages one linear stack: the pull requests named, the one this \
-                    session started from and this session's open ones must make one \
-                    contiguous chain, each stacked on the one before it. Naming pull \
-                    requests below this session's moves the pull request it counts as \
-                    started from down to the chain's bottom. Pull requests another session \
-                    manages are taken from it once the user agrees. Their heads are fetched \
-                    as refs and HEAD is left alone: the result lists each pull request's \
-                    commits to bring onto HEAD before calling update_prs with one `prs` \
-                    entry per pull request.",
+                "description": "Joins pull requests this session neither opened nor \
+                    started from, so that update_prs may push to them too, e.g. the pull \
+                    requests stacked on the one this session changes. It takes nothing from \
+                    other sessions, which may go on pushing to them, and asks the user \
+                    nothing. A session works on one chain: the pull requests named and this \
+                    session's open ones must make one contiguous chain, each stacked on the \
+                    one before it; work on another stack, or on the other branch of a fork, \
+                    belongs to another session. Naming pull requests below this session's \
+                    moves the pull request it counts as started from down to the chain's \
+                    bottom. The named pull requests' heads are fetched as refs and HEAD is \
+                    left alone: the result lists each pull request's commits to merge into \
+                    this session's work before calling update_prs with one `prs` entry per \
+                    pull request. A joined pull request's head becomes the head this session \
+                    last saw; for one this session is associated with already, the head is \
+                    fetched and the head last seen stays as it was.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "prs": {
                             "type": "array",
                             "items": {"type": "integer"},
-                            "description": "The numbers of the pull requests to take over.",
+                            "description": "The numbers of the pull requests to join.",
                         },
                     },
                     "required": ["prs"],
@@ -452,9 +487,7 @@ pub async fn handle(
                 }
                 "land_on_checkout" => land_on_checkout(&state, &id).await,
                 "session_pr" => session_pr(&state, &session).await,
-                "manage_prs" => {
-                    manage_prs(&state, &id, &agent::approval_id("manage_prs"), args).await
-                }
+                "manage_prs" => manage_prs(&state, &id, args).await,
                 "handoff" => handoff(&state, &session, &agent::approval_id("handoff"), args).await,
                 _ => terminal_tool(&state, &id, name, args, backend).await,
             };
@@ -526,9 +559,9 @@ async fn show_image(state: &State, id: &str, args: &Value) -> anyhow::Result<Str
 }
 
 /// Pushes the session's commits to their branches and opens or updates
-/// its pull requests, as the page's Open PR wrap-up does. A session that
-/// started from a PR stacks its pull requests on that PR's branch, so it
-/// asks the user first.
+/// its pull requests, as the page's Open PR wrap-up does. A push that
+/// touches a pull request the session didn't open asks the user first,
+/// as the "Approve PR pushes" setting has it, once the push is planned.
 async fn update_prs(
     state: &Arc<State>,
     id: &str,
@@ -538,57 +571,29 @@ async fn update_prs(
     // The approval wait is the slow part; a resent call must be refused
     // before it shows a second approval card.
     let landing = agent::begin_landing(state, id)?;
-    let session = state.db.agent(id)?.context("The session is gone.")?;
     let specs = match args.get("prs") {
         None => None,
         Some(prs) => Some(
-            serde_json::from_value::<Vec<crate::pr_plan::PrSpec>>(prs.clone())
-                .context("`prs` must be a list of {commit, pr, branch} objects")?,
+            serde_json::from_value::<Vec<crate::pr_plan::PrSpec>>(prs.clone()).context(
+                "`prs` must be a list of {commit, pr, branch, title, description} objects",
+            )?,
         ),
     };
-    if let Some(number) = session.pr {
-        let key = PrKey {
-            repo: session.repo.clone(),
-            number,
-        };
-        let pr = state.db.pr(&key).ok().flatten();
-        // Replacing the PR's commits force-pushes its branch, which the
-        // user may not own, so the card says so.
-        let input = match agent::adopts_source(&session, specs.as_deref()) {
-            true => json!({
-                "pr": number,
-                "replaces": format!("#{number}'s commits"),
-                "branch": pr.as_ref().map(|pr| &pr.head_ref),
-                "base": pr.as_ref().map(|pr| &pr.base_ref),
-            }),
-            false => json!({
-                "pr": number,
-                "branch": session.branch,
-                "base": pr.as_ref().map(|pr| &pr.head_ref),
-                "stack": format!("Joins #{number}'s GitHub stack when #{number} is its top or in no stack."),
-            }),
-        };
-        let decision = match skips_approval(state, &session, pr.as_ref()).await {
-            Some(message) => Some(agent::answer_unasked(
-                state,
-                id,
-                tool_use,
-                "update_prs",
-                &input,
-                true,
-                message,
-            )),
-            None => {
-                agent::await_approval(state, id, tool_use, "update_prs", &input, Vec::new()).await
-            }
-        };
-        let allowed = matches!(decision, Some(Decision { allow: true, .. }));
-        if !allowed {
-            bail!("The user didn't allow opening or updating pull requests onto #{number}.");
-        }
-    }
-    let (landed, notes) =
-        agent::land_now(state, id, WrapUpTarget::PullRequest, specs, &landing).await?;
+    let close = match args.get("close") {
+        None => Vec::new(),
+        Some(close) => serde_json::from_value::<Vec<u64>>(close.clone())
+            .context("`close` must be a list of pull request numbers")?,
+    };
+    let (landed, notes) = agent::land_now(
+        state,
+        id,
+        WrapUpTarget::PullRequest,
+        specs,
+        close,
+        Some(tool_use),
+        &landing,
+    )
+    .await?;
     let mut out = landed
         .prs()
         .iter()
@@ -601,82 +606,17 @@ async fn update_prs(
     Ok(out)
 }
 
-/// Why the global settings let `update_prs` push onto the session's
-/// source PR `pr` without asking; `None` when the user is asked.
-/// Unattended reviews are never let through, and a PR or viewer that
-/// isn't known is asked about.
-async fn skips_approval(
-    state: &State,
-    session: &AgentSession,
-    pr: Option<&grenadine_core::api::PrDetail>,
-) -> Option<&'static str> {
-    if session.kind == SessionKind::AutoReview {
-        return None;
-    }
-    let setting = match state.db.global_settings() {
-        Ok(s) => s.approve_pr_pushes,
-        Err(e) => {
-            tracing::warn!("can't read the global settings: {e:#}");
-            return None;
-        }
-    };
-    match setting {
-        ApprovePrPushes::AlwaysAsk => None,
-        ApprovePrPushes::NeverAsk => Some("Allowed by the Approve PR pushes setting."),
-        ApprovePrPushes::UnlessMine => {
-            let author = &pr?.summary.author;
-            match state.viewer_login().await {
-                Ok(me) if me == *author => {
-                    Some("Allowed by the Approve PR pushes setting: the PR is yours.")
-                }
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::warn!("can't look up the viewer's login: {e:#}");
-                    None
-                }
-            }
-        }
-    }
-}
-
-/// Takes over the pull requests `args.prs` names, asking the user first
-/// when that takes them from other sessions.
-async fn manage_prs(
-    state: &Arc<State>,
-    id: &str,
-    tool_use: &str,
-    args: &Value,
-) -> anyhow::Result<String> {
+/// Joins the pull requests `args.prs` names: the session becomes
+/// associated with them and may push to them. Nothing is taken from
+/// other sessions, and the user isn't asked.
+async fn manage_prs(state: &Arc<State>, id: &str, args: &Value) -> anyhow::Result<String> {
     let named: Vec<u64> = serde_json::from_value(args["prs"].clone())
         .context("`prs` must be a list of pull request numbers")?;
-    // Taking PRs while the session lands would change what it lands.
+    // Joining PRs while the session lands would change what it lands.
     let _landing = agent::begin_landing(state, id)?;
     let session = state.db.agent(id)?.context("The session is gone.")?;
-    let plan = agent::plan_takeover(state, &session, &named)?;
-    if let Some(question) = plan.question() {
-        let input = json!({
-            "take": question,
-            "prs": plan.added,
-            "manages": plan.prs.iter().map(|p| p.number).collect::<Vec<_>>(),
-        });
-        let allowed = matches!(
-            agent::await_approval(state, id, tool_use, "manage_prs", &input, Vec::new()).await,
-            Some(Decision { allow: true, .. })
-        );
-        if !allowed {
-            bail!("The user didn't allow taking over the pull requests.");
-        }
-        // Another session may have landed while the user decided.
-        let session = state.db.agent(id)?.context("The session is gone.")?;
-        let again = agent::plan_takeover(state, &session, &named)?;
-        if again.from != plan.from {
-            bail!(
-                "Which sessions manage these pull requests changed meanwhile; call manage_prs again."
-            );
-        }
-        return agent::take_over(state, &session, again).await;
-    }
-    agent::take_over(state, &session, plan).await
+    let plan = agent::plan_join(state, &session, &named)?;
+    agent::join(state, &session, plan).await
 }
 
 /// The mode a Devin turn bypasses permissions in, where a handoff starts
@@ -802,7 +742,17 @@ async fn handoff(
 /// fast-forwards it, as the page's Land on checkout wrap-up does.
 async fn land_on_checkout(state: &Arc<State>, id: &str) -> anyhow::Result<String> {
     let landing = agent::begin_landing(state, id)?;
-    match agent::land_now(state, id, WrapUpTarget::Checkout, None, &landing).await? {
+    match agent::land_now(
+        state,
+        id,
+        WrapUpTarget::Checkout,
+        None,
+        Vec::new(),
+        None,
+        &landing,
+    )
+    .await?
+    {
         (Landed::Checkout { sha }, _) => Ok(format!("Landed on the checkout at {sha}.")),
         _ => bail!("the session didn't land on the checkout"),
     }
@@ -838,12 +788,18 @@ async fn session_pr(state: &Arc<State>, session: &AgentSession) -> anyhow::Resul
                 .find(|v| !v.missing)
                 .map(|v| v.sha.as_str())
         );
-        let managed = agent::landed_prs(session);
-        if !managed.is_empty() {
-            out["managed"] = json!(
-                managed
+        let associated = agent::landed_prs(session);
+        if !associated.is_empty() {
+            out["associated"] = json!(
+                associated
                     .iter()
-                    .map(|p| json!({"number": p.number, "url": p.url, "branch": p.branch}))
+                    .map(|p| json!({
+                        "number": p.number,
+                        "url": p.url,
+                        "branch": p.branch,
+                        "head_last_seen": p.seen,
+                        "opened_by_this_session": !p.joined,
+                    }))
                     .collect::<Vec<_>>()
             );
         }
@@ -930,7 +886,7 @@ async fn terminal_tool(
 
 #[cfg(test)]
 mod tests {
-    use grenadine_core::api::{AgentSession, AgentStatus, SessionKind, Stack};
+    use grenadine_core::api::{AgentSession, AgentStatus, PrKey, SessionKind};
 
     use super::*;
 
@@ -1600,177 +1556,6 @@ mod tests {
         state.agents.terminals.close_all(ID).await;
     }
 
-    /// A session started from a PR asks before its pull requests stack on
-    /// that PR's branch; a denied answer stops the push.
-    #[tokio::test]
-    async fn update_prs_asks_before_stacking_on_a_pr() {
-        let state = state_with(|s| s.pr = Some(24));
-        let call_task = tokio::spawn({
-            let state = state.clone();
-            async move { tool(&state, "update_prs", json!({})).await }
-        });
-        let mut requested = None;
-        for _ in 0..1500 {
-            requested = state
-                .db
-                .agent_events(ID)
-                .unwrap()
-                .iter()
-                .find_map(|e| match &e.kind {
-                    AgentEventKind::ApprovalRequested {
-                        id,
-                        tool_name,
-                        input,
-                        ..
-                    } => Some((id.clone(), tool_name.clone(), input.clone())),
-                    _ => None,
-                });
-            if requested.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let (tool_use, tool_name, input) = requested.expect("no approval was requested");
-        assert_eq!(tool_name, "update_prs");
-        assert!(input.contains("\"branch\":\"b\""), "{input}");
-        assert!(input.contains("\"pr\":24"), "{input}");
-        // The PR isn't synced in this state, so its branch is unknown.
-        assert!(input.contains("\"base\":null"), "{input}");
-
-        let decision = Decision {
-            allow: false,
-            ..Decision::default()
-        };
-        assert!(agent::approve(&state, ID, &tool_use, decision).unwrap());
-        let (text, failed) = call_task.await.unwrap();
-        assert!(failed, "{text}");
-        assert_eq!(
-            text,
-            "The user didn't allow opening or updating pull requests onto #24."
-        );
-        assert_eq!(state.db.agent(ID).unwrap().unwrap().landed, None);
-    }
-
-    /// Records PR `number` of `o/n` on `branch` at `head` in `stack`.
-    fn store(state: &Arc<State>, number: u64, branch: &str, head: &str, stack: &Stack) {
-        state
-            .db
-            .store_sync(
-                &crate::db::PrMeta {
-                    key: PrKey {
-                        repo: "o/n".into(),
-                        number,
-                    },
-                    title: "t".into(),
-                    body: String::new(),
-                    author: "me".into(),
-                    state: "OPEN".into(),
-                    is_draft: false,
-                    queued: false,
-                    url: format!("https://github.com/o/n/pull/{number}"),
-                    created_at: "2026-01-01T00:00:00Z".into(),
-                    updated_at: "2026-01-01T00:00:00Z".into(),
-                    base_ref: "main".into(),
-                    head_ref: branch.into(),
-                    head_oid: head.into(),
-                    ci: None,
-                    review: None,
-                    review_error: None,
-                },
-                &[grenadine_core::api::Version {
-                    number: 1,
-                    sha: head.into(),
-                    merge_base: None,
-                    kind: grenadine_core::api::VersionKind::Initial,
-                    pushed_at: None,
-                    pushed_by: None,
-                    pushed_by_is_guess: false,
-                    missing: false,
-                }],
-                &[],
-                Some(stack),
-                false,
-                None,
-            )
-            .unwrap();
-    }
-
-    /// Taking PRs that another session manages shows a card naming them
-    /// and the session; refusing it leaves them with that session
-    /// (AGENT-STACK-XFER-3).
-    #[tokio::test]
-    async fn manage_prs_asks_before_taking_another_sessions_prs() {
-        let state = state_with(|s| s.pr = Some(40));
-        let pr = |number: u64, parent: Option<u64>| grenadine_core::api::StackPr {
-            number,
-            title: "t".into(),
-            state: "OPEN".into(),
-            is_draft: false,
-            url: String::new(),
-            updated_at: String::new(),
-            head_oid: format!("{number:040}"),
-            parent,
-            queued: false,
-        };
-        let stack = Stack {
-            base_ref: "main".into(),
-            prs: vec![pr(40, None), pr(41, Some(40)), pr(42, Some(41))],
-            more_ancestors: false,
-            more_descendants: false,
-        };
-        for (n, branch) in [(40, "a"), (41, "b"), (42, "c")] {
-            store(&state, n, branch, &format!("{n:040}"), &stack);
-        }
-        let other = "22222222-2222-4333-8444-555555555555";
-        state
-            .db
-            .create_agent(&AgentSession {
-                branch: "o".into(),
-                ..AgentSession::fixture(other, "o/n")
-            })
-            .unwrap();
-        let theirs = |number: u64, branch: &str| grenadine_core::api::LandedPr {
-            number,
-            url: "u".into(),
-            branch: branch.into(),
-            lease: None,
-        };
-        let landed = Landed::from_prs(vec![theirs(41, "b"), theirs(42, "c")]);
-        state.db.set_agent_landed(other, &landed).unwrap();
-
-        let call_task = tokio::spawn({
-            let state = state.clone();
-            async move { tool(&state, "manage_prs", json!({"prs": [41, 42]})).await }
-        });
-        let ids = requested_ids(&state, 1).await;
-        let input = state
-            .db
-            .agent_events(ID)
-            .unwrap()
-            .into_iter()
-            .find_map(|e| match e.kind {
-                AgentEventKind::ApprovalRequested {
-                    tool_name, input, ..
-                } if tool_name == "manage_prs" => Some(input),
-                _ => None,
-            })
-            .unwrap();
-        assert!(
-            input.contains("Take #41, #42 from session 22222222?"),
-            "{input}"
-        );
-        let decision = Decision {
-            allow: false,
-            ..Decision::default()
-        };
-        assert!(agent::approve(&state, ID, &ids[0], decision).unwrap());
-        let (text, failed) = call_task.await.unwrap();
-        assert!(failed, "{text}");
-        assert_eq!(text, "The user didn't allow taking over the pull requests.");
-        assert_eq!(state.db.agent(other).unwrap().unwrap().landed, Some(landed));
-        assert_eq!(state.db.agent(ID).unwrap().unwrap().landed, None);
-    }
-
     /// The ids of the requests in the transcript so far, waiting until
     /// there are `n`.
     async fn requested_ids(state: &Arc<State>, n: usize) -> Vec<String> {
@@ -1791,32 +1576,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("fewer than {n} approvals were requested");
-    }
-
-    /// JSON-RPC ids start over when Claude Code reconnects, so the same
-    /// id from a later connection still gets a request of its own, which
-    /// an earlier answer doesn't resolve.
-    #[tokio::test]
-    async fn update_prs_requests_get_fresh_ids() {
-        let state = state_with(|s| s.pr = Some(24));
-        for n in 1..=2 {
-            let call_task = tokio::spawn({
-                let state = state.clone();
-                // `tool` sends the same JSON-RPC id every time.
-                async move { tool(&state, "update_prs", json!({})).await }
-            });
-            let ids = requested_ids(&state, n).await;
-            let decision = Decision {
-                allow: false,
-                ..Decision::default()
-            };
-            assert!(agent::approve(&state, ID, &ids[n - 1], decision).unwrap());
-            let (text, failed) = call_task.await.unwrap();
-            assert!(failed, "{text}");
-        }
-        let ids = requested_ids(&state, 2).await;
-        assert_ne!(ids[0], ids[1]);
-        assert!(ids.iter().all(|i| i.starts_with("update_prs-")), "{ids:?}");
     }
 
     /// A request whose waiter hangs up expires, so the page stops offering
@@ -1963,208 +1722,8 @@ mod tests {
         assert_eq!(state.db.agent_events(ID).unwrap().len(), 6);
     }
 
-    /// Mapping a commit to the session's source PR asks to replace that
-    /// PR's commits rather than to stack on it.
-    #[tokio::test]
-    async fn update_prs_asks_before_replacing_a_prs_commits() {
-        let state = state_with(|s| s.pr = Some(24));
-        let call_task = tokio::spawn({
-            let state = state.clone();
-            async move {
-                tool(
-                    &state,
-                    "update_prs",
-                    json!({"prs": [{"commit": "abcdef0", "pr": 24}]}),
-                )
-                .await
-            }
-        });
-        let mut requested = None;
-        for _ in 0..1500 {
-            requested = state
-                .db
-                .agent_events(ID)
-                .unwrap()
-                .iter()
-                .find_map(|e| match &e.kind {
-                    AgentEventKind::ApprovalRequested { id, input, .. } => {
-                        Some((id.clone(), input.clone()))
-                    }
-                    _ => None,
-                });
-            if requested.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let (tool_use, input) = requested.expect("no approval was requested");
-        assert!(input.contains("\"replaces\":\"#24's commits\""), "{input}");
-        assert!(!input.contains("\"stack\""), "{input}");
-
-        let decision = Decision {
-            allow: false,
-            ..Decision::default()
-        };
-        assert!(agent::approve(&state, ID, &tool_use, decision).unwrap());
-        let (_, failed) = call_task.await.unwrap();
-        assert!(failed);
-    }
-
-    /// Sets the global "Approve PR pushes" setting.
-    fn set_approve_pr_pushes(state: &State, approve_pr_pushes: ApprovePrPushes) {
-        state
-            .db
-            .set_global_settings(&grenadine_core::api::GlobalSettings { approve_pr_pushes })
-            .unwrap();
-    }
-
-    /// The source PR #24, written by `me`.
-    fn store_source_pr(state: &Arc<State>) {
-        let stack = Stack {
-            base_ref: "main".into(),
-            prs: Vec::new(),
-            more_ancestors: false,
-            more_descendants: false,
-        };
-        store(state, 24, "pr24", &"2".repeat(40), &stack);
-    }
-
-    /// The approval answers in the session's transcript: whether and
-    /// why each request was allowed.
-    fn resolved(state: &State) -> Vec<(bool, Option<String>)> {
-        state
-            .db
-            .agent_events(ID)
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.kind {
-                AgentEventKind::ApprovalResolved { allow, message, .. } => Some((allow, message)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Calls `update_prs` and answers its approval card with a denial;
-    /// whether a card showed.
-    async fn asks(state: &Arc<State>) -> bool {
-        let call_task = tokio::spawn({
-            let state = state.clone();
-            async move { tool(&state, "update_prs", json!({})).await }
-        });
-        for _ in 0..1500 {
-            if call_task.is_finished() {
-                return false;
-            }
-            let events = state.db.agent_events(ID).unwrap();
-            let open = events.iter().find_map(|e| match &e.kind {
-                AgentEventKind::ApprovalRequested { id, .. }
-                    if !events.iter().any(|r| {
-                        matches!(&r.kind, AgentEventKind::ApprovalResolved { id: rid, .. } if rid == id)
-                    }) =>
-                {
-                    Some(id.clone())
-                }
-                _ => None,
-            });
-            if let Some(tool_use) = open {
-                let decision = Decision::default();
-                assert!(agent::approve(state, ID, &tool_use, decision).unwrap());
-                let (_, failed) = call_task.await.unwrap();
-                assert!(failed);
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("update_prs neither asked nor finished");
-    }
-
-    /// "Never ask" lets the push onto the source PR through without a
-    /// card, but the transcript still shows what it was allowed to do.
-    #[tokio::test]
-    async fn update_prs_never_asks_when_set_so() {
-        let state = state_with(|s| s.pr = Some(24));
-        set_approve_pr_pushes(&state, ApprovePrPushes::NeverAsk);
-        let (text, failed) = tool(&state, "update_prs", json!({})).await;
-        // It got past the approval to the landing, which fails on the
-        // unconfigured repo.
-        assert!(failed, "{text}");
-        assert!(text.contains("is not a configured repository"), "{text}");
-        assert_eq!(
-            resolved(&state),
-            [(
-                true,
-                Some("Allowed by the Approve PR pushes setting.".to_owned())
-            )]
-        );
-        let requested = state
-            .db
-            .agent_events(ID)
-            .unwrap()
-            .into_iter()
-            .find_map(|e| match e.kind {
-                AgentEventKind::ApprovalRequested { input, .. } => Some(input),
-                _ => None,
-            });
-        assert!(requested.unwrap().contains("\"pr\":24"));
-    }
-
-    /// "Ask unless my PR" asks only when the source PR isn't the viewer's
-    /// or it can't tell.
-    #[tokio::test]
-    async fn update_prs_asks_unless_the_pr_is_mine() {
-        // The viewer can't be looked up: GitHub is a dead port here.
-        let state = state_with(|s| s.pr = Some(24));
-        store_source_pr(&state);
-        set_approve_pr_pushes(&state, ApprovePrPushes::UnlessMine);
-        assert!(asks(&state).await);
-
-        let state = state_with(|s| s.pr = Some(24));
-        store_source_pr(&state);
-        set_approve_pr_pushes(&state, ApprovePrPushes::UnlessMine);
-        state.set_viewer("someone");
-        assert!(asks(&state).await);
-
-        // A PR that isn't synced has no known author.
-        let state = state_with(|s| s.pr = Some(24));
-        set_approve_pr_pushes(&state, ApprovePrPushes::UnlessMine);
-        state.set_viewer("me");
-        assert!(asks(&state).await);
-
-        let state = state_with(|s| s.pr = Some(24));
-        store_source_pr(&state);
-        set_approve_pr_pushes(&state, ApprovePrPushes::UnlessMine);
-        state.set_viewer("me");
-        assert!(!asks(&state).await);
-        assert_eq!(
-            resolved(&state),
-            [(
-                true,
-                Some("Allowed by the Approve PR pushes setting: the PR is yours.".to_owned())
-            )]
-        );
-    }
-
-    /// "Always ask", the default, asks as before, and unattended reviews
-    /// are refused whatever the setting.
-    #[tokio::test]
-    async fn update_prs_asks_by_default_and_refuses_reviews() {
-        let state = state_with(|s| s.pr = Some(24));
-        assert!(asks(&state).await);
-        set_approve_pr_pushes(&state, ApprovePrPushes::AlwaysAsk);
-        assert!(asks(&state).await);
-
-        let state = state_with(|s| {
-            s.pr = Some(24);
-            s.kind = SessionKind::AutoReview;
-        });
-        set_approve_pr_pushes(&state, ApprovePrPushes::NeverAsk);
-        let (_, failed) = tool(&state, "update_prs", json!({})).await;
-        assert!(failed);
-        assert!(resolved(&state).iter().all(|(allow, _)| !allow));
-    }
-
-    /// Without a PR to push onto, `update_prs` doesn't ask; it fails here
-    /// on the unconfigured repo, and reviews can't land either way.
+    /// `update_prs` fails here on the unconfigured repo before it could
+    /// ask, and reviews can't land either way.
     #[tokio::test]
     async fn landing_tools_fail_cleanly() {
         let state = state();

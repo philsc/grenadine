@@ -5,6 +5,8 @@
 //! `prs` argument names each PR's tip commit by SHA, so PRs can be added,
 //! dropped, reordered and given several commits anywhere.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
 use grenadine_core::api::{LandedPr, Stack};
 use serde::Deserialize;
@@ -15,7 +17,7 @@ use crate::github::GhStack;
 /// One entry of `update_prs`'s `prs` argument: the tip commit of a PR,
 /// the one `pr` names or a new one when `pr` is omitted. The PR takes the
 /// commits after the previous entry's tip up to `commit`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct PrSpec {
     /// A full or abbreviated SHA of one of the session's commits.
     pub commit: String,
@@ -25,12 +27,20 @@ pub struct PrSpec {
     /// `pr` omitted.
     #[serde(default)]
     pub branch: Option<String>,
+    /// The PR's title on GitHub; left as it is when omitted, and taken
+    /// from the first commit for a new PR.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The PR's description on GitHub, like `title`.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// One PR of the stack: its tip commit `sha`, how many `commits` it has,
 /// the `message` of its bottom commit, which titles a new PR, and the PR
 /// it is, an open one of the session's or a new one (`pr: None`) on
-/// `branch`.
+/// `branch`. `title` and `description` are the text the agent gave the
+/// PR, which replaces what it has or what `message` would give it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     pub sha: String,
@@ -38,6 +48,8 @@ pub struct Planned {
     pub message: String,
     pub branch: String,
     pub pr: Option<LandedPr>,
+    pub title: Option<String>,
+    pub description: Option<String>,
 }
 
 /// Matches `commits` (sha, message; oldest first) to the session's `open`
@@ -55,7 +67,8 @@ pub fn plan_prs(
 ) -> Result<(Vec<Planned>, Vec<LandedPr>)> {
     // Each PR as the index of its tip in `commits`, the open PR it is,
     // and the branch the agent picked for a new one.
-    let tips: Vec<(usize, Option<LandedPr>, Option<String>)> = match specs {
+    type Text = (Option<String>, Option<String>);
+    let tips: Vec<(usize, Option<LandedPr>, Option<String>, Text)> = match specs {
         None => {
             // Without a mapping a closed PR's commit can't be told from
             // the ones after it.
@@ -81,7 +94,7 @@ pub fn plan_prs(
                 );
             }
             (0..commits.len())
-                .map(|i| (i, open.get(i).cloned(), None))
+                .map(|i| (i, open.get(i).cloned(), None, (None, None)))
                 .collect()
         }
         Some(specs) => {
@@ -124,7 +137,10 @@ pub fn plan_prs(
                             Some(pr.clone())
                         }
                         Some(_) => bail!("#{number} can only have one tip commit in `prs`"),
-                        None => bail!("#{number} isn't one of this session's open pull requests"),
+                        None => bail!(
+                            "#{number} isn't an open pull request this session is associated \
+                             with; join it with `manage_prs` first"
+                        ),
                     },
                 };
                 if let (Some(number), Some(_)) = (spec.pr, &spec.branch) {
@@ -133,7 +149,12 @@ pub fn plan_prs(
                          for #{number}"
                     );
                 }
-                tips.push((k, pr, spec.branch.clone()));
+                tips.push((
+                    k,
+                    pr,
+                    spec.branch.clone(),
+                    (spec.title.clone(), spec.description.clone()),
+                ));
             }
             if next != commits.len() {
                 bail!(
@@ -149,7 +170,7 @@ pub fn plan_prs(
     let mut planned = Vec::with_capacity(tips.len());
     let mut branches: Vec<String> = Vec::new();
     let mut bottom = 0;
-    for (tip, pr, picked) in tips {
+    for (tip, pr, picked, (title, description)) in tips {
         let branch = match &pr {
             Some(pr) => {
                 dropped[open.iter().position(|o| o.number == pr.number).unwrap()] = false;
@@ -187,6 +208,8 @@ pub fn plan_prs(
             message: commits[bottom].1.clone(),
             branch,
             pr,
+            title,
+            description,
         });
         bottom = tip + 1;
     }
@@ -199,40 +222,181 @@ pub fn plan_prs(
     Ok((planned, dropped))
 }
 
-/// Checks a plan against `source`, the PR the session started from when
-/// the session took over its commits: it isn't the session's to close, so
-/// it stays in the plan, and its base is the session's trunk, so it stays
-/// at the bottom. Neither may the plan drop a PR in `leased`, one the
-/// session took over and hasn't pushed to yet.
-pub fn check_source(
-    planned: &[Planned],
-    dropped: &[LandedPr],
-    source: Option<u64>,
-    leased: &[u64],
-) -> Result<()> {
-    if let Some(pr) = dropped.iter().find(|pr| leased.contains(&pr.number)) {
-        bail!(
-            "#{} is a pull request this session took over and hasn't pushed to yet, so it \
-             can't be dropped; keep an entry for it in `prs`",
-            pr.number
-        );
+/// The session's open PRs that an `update_prs` call leaves out and that
+/// the session didn't open: they stay open and untouched, and the
+/// session stops being associated with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The ones at the bottom of the session's chain, bottom first: the
+    /// PRs the call keeps and opens stay stacked on the top one.
+    pub base: Vec<LandedPr>,
+    /// The ones at the top of the chain, bottom first.
+    pub top: Vec<LandedPr>,
+}
+
+impl LeftOut {
+    pub fn contains(&self, number: u64) -> bool {
+        self.base
+            .iter()
+            .chain(&self.top)
+            .any(|pr| pr.number == number)
     }
-    let Some(source) = source else {
-        return Ok(());
+}
+
+/// Works out which of `open`, the session's open PRs, bottom first, a
+/// call leaves out without closing them: the ones it didn't open that
+/// are neither in `kept`, the PRs `prs` names, nor in `close`. Without
+/// `prs` (`kept: None`) every open PR is kept. Refuses a call after
+/// which the session's PRs would no longer be one chain, and a `close`
+/// that names a PR the call can't close.
+pub fn left_out(open: &[LandedPr], kept: Option<&[u64]>, close: &[u64]) -> Result<LeftOut> {
+    let Some(kept) = kept else {
+        if !close.is_empty() {
+            bail!("`close` needs `prs`, naming the tip commit of each pull request that stays");
+        }
+        return Ok(LeftOut::default());
     };
-    if dropped.iter().any(|pr| pr.number == source) {
+    for number in close {
+        if kept.contains(number) {
+            bail!("#{number} is in both `prs` and `close`; name it in one of them only");
+        }
+        if !open.iter().any(|pr| pr.number == *number) {
+            bail!(
+                "#{number} isn't an open pull request this session is associated with, so it \
+                 can't close it"
+            );
+        }
+    }
+    let left =
+        |pr: &LandedPr| pr.joined && !kept.contains(&pr.number) && !close.contains(&pr.number);
+    let base = open.iter().take_while(|pr| left(pr)).count();
+    let rest = &open[base..];
+    let top = rest.iter().rev().take_while(|pr| left(pr)).count();
+    let middle = &rest[..rest.len() - top];
+    if let Some(pr) = middle.iter().find(|pr| left(pr)) {
         bail!(
-            "#{source} is the pull request this session started from, so it can't be dropped; \
-             keep an entry for it in `prs`, at the bottom"
+            "#{n} sits between pull requests of this session that the call keeps or closes. It \
+             isn't one this session opened, so leaving it out of `prs` would leave it open \
+             there, and this session's pull requests would no longer be one chain. Keep an \
+             entry for #{n} in `prs`, or name it in `close` to close it",
+            n = pr.number
         );
     }
-    match planned.first().and_then(|p| p.pr.as_ref()) {
-        Some(pr) if pr.number == source => Ok(()),
-        _ => bail!(
-            "#{source} is the pull request this session started from, so its entry must be the \
-             bottom one of `prs`"
-        ),
+    if top > 0
+        && let Some(below) = middle.last()
+        && !kept.contains(&below.number)
+    {
+        bail!(
+            "#{} stays open, stacked on #{}, which this call closes. Keep an entry for #{} in \
+             `prs`, or name #{} in `close` too",
+            rest[rest.len() - top].number,
+            below.number,
+            below.number,
+            rest[rest.len() - top].number,
+        );
     }
+    Ok(LeftOut {
+        base: open[..base].to_vec(),
+        top: rest[rest.len() - top..].to_vec(),
+    })
+}
+
+/// Refuses an `update_prs` call that spans a break in the session's
+/// chain. `open` is the session's open PRs, bottom first, as it last
+/// had them; `bases` the base branch GitHub has for each now; `kept`
+/// the PRs the call names, all of them without `prs`; `left` the ones
+/// it leaves out; `closed` the session's PRs that someone closed. A
+/// call that only has PRs on one side of each break goes through.
+pub fn check_breaks(
+    open: &[LandedPr],
+    bases: &BTreeMap<u64, String>,
+    kept: Option<&[u64]>,
+    left: &LeftOut,
+    closed: &[u64],
+) -> Result<()> {
+    // The PRs left at the bottom stay the base of what the call pushes,
+    // so they count as part of it.
+    let involved = |pr: &LandedPr| match kept {
+        None => true,
+        Some(kept) => kept.contains(&pr.number) || left.base.iter().any(|b| b.number == pr.number),
+    };
+    for i in 1..open.len() {
+        let Some(base) = bases.get(&open[i].number) else {
+            continue;
+        };
+        if *base == open[i - 1].branch {
+            continue;
+        }
+        if !(open[..i].iter().any(involved) && open[i..].iter().any(involved)) {
+            continue;
+        }
+        let list = |prs: &[LandedPr]| {
+            prs.iter()
+                .map(|pr| format!("#{}", pr.number))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let gone = match closed {
+            [] => String::new(),
+            closed => format!(
+                " ({} closed)",
+                closed
+                    .iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    + match closed.len() {
+                        1 => " was",
+                        _ => " were",
+                    }
+            ),
+        };
+        bail!(
+            "this session's chain of pull requests was changed by someone else: #{above} is no \
+             longer stacked on #{below}, its base is `{base}` now{gone}. Nothing was pushed, \
+             and this session is still associated with all of its pull requests. Its pull \
+             requests have to be one chain, each stacked on the one before it, so call \
+             `update_prs` again with the pull requests on one side of the break only, {lower} \
+             or {upper}: one this session didn't open stays open when it's left out of `prs`. \
+             Or hand the work on the other side off to another session with the `handoff` \
+             tool",
+            above = open[i].number,
+            below = open[i - 1].number,
+            lower = list(&open[..i]),
+            upper = list(&open[i..]),
+        );
+    }
+    Ok(())
+}
+
+/// The branch the bottom PR of the session's stack goes into, as far as
+/// the PRs' base branches in `bases` tell. `left` is what the call
+/// leaves out, `rest` the session's other open PRs, bottom first, and
+/// `gone` its merged and closed ones, whose branches the walk down
+/// passes through: a PR stacked on one of them lands where that one
+/// went. `None` when the base isn't known.
+pub fn trunk_branch(
+    left: &LeftOut,
+    rest: &[LandedPr],
+    gone: &[LandedPr],
+    bases: &BTreeMap<u64, String>,
+) -> Option<String> {
+    if let Some(pr) = left.base.last() {
+        return Some(pr.branch.clone());
+    }
+    let bottom = rest.first().or(gone.last())?;
+    let mut base = bases.get(&bottom.number)?.clone();
+    // No chain is longer than the PRs there are.
+    for _ in 0..=gone.len() {
+        match gone
+            .iter()
+            .find(|pr| pr.branch == base && pr.number != bottom.number)
+        {
+            Some(pr) => base = bases.get(&pr.number)?.clone(),
+            None => break,
+        }
+    }
+    Some(base)
 }
 
 /// The open PRs stacked on a PR, as far as they go one on another.
@@ -325,7 +489,7 @@ pub fn chain(stack: &Stack, members: &[u64]) -> Result<Vec<u64>> {
             [one] => ordered.push(*one),
             many => bail!(
                 "{} are all stacked on #{top}, so they don't make one linear chain; a session \
-                 manages a single chain of pull requests",
+                 works on a single chain of pull requests",
                 list(many)
             ),
         }
@@ -402,7 +566,7 @@ pub fn plan_stack(
                 // The source sits in the middle of a stack; only the
                 // session's own PRs can be stacked on its branch.
                 Some(_) => (None, ours.to_vec()),
-                // The session took over the source's commits, so it's
+                // The session is associated with the source, so it's
                 // among the session's PRs already.
                 None if ours.contains(&s) => (None, ours.to_vec()),
                 None => (None, [vec![s], ours.to_vec()].concat()),
@@ -458,7 +622,15 @@ mod tests {
             number,
             url: format!("https://github.com/o/n/pull/{number}"),
             branch: branch.into(),
-            lease: None,
+            ..LandedPr::default()
+        }
+    }
+
+    /// A PR the session didn't open.
+    fn joined(number: u64, branch: &str) -> LandedPr {
+        LandedPr {
+            joined: true,
+            ..pr(number, branch)
         }
     }
 
@@ -467,6 +639,8 @@ mod tests {
             commit: sha.into(),
             pr,
             branch: None,
+            title: None,
+            description: None,
         }
     }
 
@@ -706,7 +880,8 @@ mod tests {
         let specs = [spec(&commits[0].0, Some(99)), spec(&commits[1].0, None)];
         let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
         assert!(
-            format!("{e:#}").contains("#99 isn't one of this session's open pull requests"),
+            format!("{e:#}")
+                .contains("#99 isn't an open pull request this session is associated with"),
             "{e:#}"
         );
 
@@ -769,52 +944,129 @@ mod tests {
         assert_eq!(planned[0].branch, "dev/me/all");
     }
 
-    /// The PR the session started from and took over is neither dropped
-    /// nor moved off the bottom.
+    /// A PR the session didn't open stays open when it's left out, at
+    /// the bottom as the base of what stays, or at the top.
     #[test]
-    fn the_source_pr_stays_at_the_bottom() {
-        let commits = commits(3);
-        let open = [pr(5, "theirs"), pr(24, "b")];
-        let check = |specs: &[PrSpec]| {
-            let (planned, dropped) =
-                plan_prs("b", &commits, &open, &taken(&open), &[], Some(specs)).unwrap();
-            check_source(&planned, &dropped, Some(5), &[])
-        };
-        check(&[spec(&commits[1].0, Some(5)), spec(&commits[2].0, Some(24))]).unwrap();
-
-        let e = check(&[spec(&commits[2].0, Some(24))]).unwrap_err();
-        assert!(
-            format!("{e:#}").contains(
-                "#5 is the pull request this session started from, so it can't be dropped"
-            ),
-            "{e:#}"
-        );
-
-        let e = check(&[spec(&commits[1].0, Some(24)), spec(&commits[2].0, Some(5))]).unwrap_err();
-        assert!(format!("{e:#}").contains("must be the bottom one"), "{e:#}");
-
-        let e = check(&[spec(&commits[0].0, None), spec(&commits[2].0, Some(5))]).unwrap_err();
-        assert!(format!("{e:#}").contains("must be the bottom one"), "{e:#}");
+    fn a_joined_pr_can_be_left_out_at_either_end() {
+        let open = [joined(12, "a"), pr(14, "c"), joined(15, "d")];
+        assert_eq!(left_out(&open, None, &[]).unwrap(), LeftOut::default());
+        let left = left_out(&open, Some(&[14]), &[]).unwrap();
+        assert_eq!(left.base, [joined(12, "a")]);
+        assert_eq!(left.top, [joined(15, "d")]);
+        assert!(left.contains(12) && left.contains(15) && !left.contains(14));
+        // Naming one in `close` closes it instead, like one the session
+        // opened and leaves out.
+        let left = left_out(&open, Some(&[14]), &[12]).unwrap();
+        assert_eq!((left.base, left.top), (vec![], vec![joined(15, "d")]));
+        // Everything left out: new pull requests stack on the top one.
+        let all = [joined(12, "a"), joined(13, "b")];
+        let left = left_out(&all, Some(&[]), &[]).unwrap();
+        assert_eq!((left.base, left.top), (all.to_vec(), vec![]));
     }
 
-    /// A PR the session took over and hasn't pushed to yet can't be
-    /// dropped.
+    /// Leaving out the middle one of three would leave two chains.
     #[test]
-    fn a_leased_pr_stays() {
-        let commits = commits(2);
-        let open = [pr(5, "theirs"), pr(6, "theirs-2")];
-        let (planned, dropped) = plan_prs(
-            "b",
-            &commits,
-            &open,
-            &taken(&open),
-            &[],
-            Some(&[spec(&commits[1].0, Some(5))]),
-        )
-        .unwrap();
-        let e = check_source(&planned, &dropped, Some(5), &[6]).unwrap_err();
-        assert!(format!("{e:#}").contains("#6 is a pull request this session took over"));
-        check_source(&planned, &dropped, Some(5), &[]).unwrap();
+    fn a_joined_pr_in_the_middle_cant_be_left_out() {
+        let open = [joined(12, "a"), joined(13, "b"), joined(14, "c")];
+        let e = left_out(&open, Some(&[12, 14]), &[]).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("#13 sits between"), "{text}");
+        assert!(text.contains("no longer be one chain"), "{text}");
+        left_out(&open, Some(&[12, 14]), &[13]).unwrap();
+        // One left at the top needs the pull request below it to stay.
+        let open = [pr(12, "a"), pr(13, "b"), joined(14, "c")];
+        let e = left_out(&open, Some(&[12]), &[]).unwrap_err();
+        assert!(format!("{e:#}").contains("#14 stays open, stacked on #13"));
+        left_out(&open, Some(&[12, 13]), &[]).unwrap();
+    }
+
+    /// `close` takes only the session's open pull requests that `prs`
+    /// doesn't name, and needs `prs`.
+    #[test]
+    fn close_names_pull_requests_left_out() {
+        let open = [joined(12, "a"), pr(13, "b")];
+        let e = left_out(&open, Some(&[12, 13]), &[12]).unwrap_err();
+        assert!(format!("{e:#}").contains("both `prs` and `close`"), "{e:#}");
+        let e = left_out(&open, Some(&[13]), &[99]).unwrap_err();
+        assert!(format!("{e:#}").contains("#99 isn't an open pull request"));
+        let e = left_out(&open, None, &[12]).unwrap_err();
+        assert!(format!("{e:#}").contains("`close` needs `prs`"), "{e:#}");
+    }
+
+    fn bases(of: &[(u64, &str)]) -> BTreeMap<u64, String> {
+        of.iter().map(|(n, b)| (*n, (*b).to_owned())).collect()
+    }
+
+    /// A call that spans a PR someone retargeted is refused, and one
+    /// that stays on one side of the break isn't.
+    #[test]
+    fn a_retargeted_pr_breaks_the_chain() {
+        let open = [joined(12, "a"), joined(13, "b"), joined(14, "c")];
+        let now = bases(&[(12, "main"), (13, "a"), (14, "main")]);
+        let none = LeftOut::default();
+        let e = check_breaks(&open, &now, None, &none, &[]).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("#14 is no longer stacked on #13, its base is `main` now"),
+            "{text}"
+        );
+        assert!(text.contains("still associated with all"), "{text}");
+        assert!(text.contains("#12, #13 or #14"), "{text}");
+        assert!(text.contains("`handoff`"), "{text}");
+        let left = left_out(&open, Some(&[12, 13]), &[]).unwrap();
+        check_breaks(&open, &now, Some(&[12, 13]), &left, &[]).unwrap();
+        // The pull requests left at the bottom are the base of the one
+        // kept, so that spans the break too.
+        let left = left_out(&open, Some(&[14]), &[]).unwrap();
+        assert!(check_breaks(&open, &now, Some(&[14]), &left, &[]).is_err());
+        // An intact chain, and one whose bases aren't known, pass.
+        let intact = bases(&[(12, "main"), (13, "a"), (14, "b")]);
+        check_breaks(&open, &intact, None, &none, &[]).unwrap();
+        check_breaks(&open, &BTreeMap::new(), None, &none, &[]).unwrap();
+    }
+
+    /// A closed middle PR leaves the one above it on the closed one's
+    /// branch, which breaks the chain as well.
+    #[test]
+    fn a_closed_middle_pr_breaks_the_chain() {
+        let open = [pr(12, "a"), pr(14, "c")];
+        let now = bases(&[(12, "main"), (14, "b")]);
+        let e = check_breaks(&open, &now, None, &LeftOut::default(), &[13]).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("#14 is no longer stacked on #12"), "{text}");
+        assert!(text.contains("(#13 was closed)"), "{text}");
+    }
+
+    /// The stack goes into the base of its bottom PR, past the session's
+    /// merged ones, or onto the top PR that the call leaves at the
+    /// bottom.
+    #[test]
+    fn the_trunk_follows_the_bottom_pr() {
+        let none = LeftOut::default();
+        let open = [joined(12, "a"), pr(13, "b")];
+        let now = bases(&[(11, "release"), (12, "main"), (13, "a")]);
+        assert_eq!(
+            trunk_branch(&none, &open, &[], &now).as_deref(),
+            Some("main")
+        );
+        let left = left_out(&open, Some(&[13]), &[]).unwrap();
+        assert_eq!(
+            trunk_branch(&left, &open[1..], &[], &now).as_deref(),
+            Some("a")
+        );
+        // #12 merged and its branch is still #13's base: #13 lands where
+        // #12 went.
+        assert_eq!(
+            trunk_branch(&none, &open[1..], &open[..1], &now).as_deref(),
+            Some("main")
+        );
+        // Every PR merged: new work goes where the top one went.
+        assert_eq!(
+            trunk_branch(&none, &[], &[pr(11, "z")], &now).as_deref(),
+            Some("release")
+        );
+        assert_eq!(trunk_branch(&none, &open, &[], &BTreeMap::new()), None);
+        assert_eq!(trunk_branch(&none, &[], &[], &now), None);
     }
 
     /// A stack whose PRs have the given `(number, parent, state)`.
@@ -1021,10 +1273,10 @@ mod tests {
         );
     }
 
-    /// A source PR in no stack that the session took over is one of the
+    /// A source PR in no stack that the session is associated with is one of the
     /// session's PRs already, so it isn't stacked twice.
     #[test]
-    fn stack_has_a_taken_over_source_once() {
+    fn stack_has_an_associated_source_once() {
         assert_eq!(
             plan_stack(&[5, 7], &[5, 7], Some(5), None, None, &[]),
             StackOp::Create(vec![5, 7])
