@@ -973,6 +973,16 @@ fn SessionEntry(
     let unsent = Memo::new(move |_| {
         session.with(|s| s.unnamed_terminal().then(|| unsent_line(s)).flatten())
     });
+    // Whether a prompt sent to it was dropped depends on the statuses it
+    // has been seen with since. The sidebar is shown wherever it can be
+    // stopped.
+    Effect::new(move |_| {
+        session.with(|s| {
+            if s.unnamed_terminal() {
+                saw_sent(s);
+            }
+        })
+    });
     let title = Memo::new(move |_| {
         unsent
             .get()
@@ -1583,19 +1593,38 @@ thread_local! {
 }
 
 /// A prompt sent to a terminal-only session that no prompt had named yet.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Sent {
     text: String,
-    /// The session's status when it was sent.
-    status: AgentStatus,
+    /// Whether the session has been seen other than interrupted since the
+    /// prompt was sent. A session that was interrupted when it was sent
+    /// stays so until the prompt's turn starts it again.
+    active: bool,
 }
 
 impl Sent {
-    /// Whether the prompt was dropped without naming `session`: stopping
-    /// the session, or the server restarting, empties its queue and
-    /// leaves it interrupted.
-    fn dropped(&self, session: &AgentSession) -> bool {
-        session.status == AgentStatus::Interrupted && self.status != AgentStatus::Interrupted
+    fn new(text: &str, status: AgentStatus) -> Sent {
+        Sent {
+            text: text.to_owned(),
+            active: status != AgentStatus::Interrupted,
+        }
+    }
+
+    /// Whether seeing the session with `status` changes `active`.
+    fn waking(&self, status: AgentStatus) -> bool {
+        !self.active && status != AgentStatus::Interrupted
+    }
+
+    /// Notes that the session was seen with `status`.
+    fn saw(&mut self, status: AgentStatus) {
+        self.active |= status != AgentStatus::Interrupted;
+    }
+
+    /// Whether the prompt was dropped without naming a session that is
+    /// now `status`: stopping the session, or the server restarting,
+    /// empties its queue and leaves it interrupted.
+    fn dropped(&self, status: AgentStatus) -> bool {
+        self.active && status == AgentStatus::Interrupted
     }
 }
 
@@ -1604,15 +1633,24 @@ impl Sent {
 /// unless it was dropped.
 fn set_sent(session: &AgentSession, text: &str) {
     let sent = SENT.with(Clone::clone);
-    if sent.with_untracked(|s| s.get(&session.id).is_none_or(|e| e.dropped(session))) {
+    if sent.with_untracked(|s| s.get(&session.id).is_none_or(|e| e.dropped(session.status))) {
         sent.update(|s| {
-            s.insert(
-                session.id.clone(),
-                Sent {
-                    text: text.to_owned(),
-                    status: session.status,
-                },
-            );
+            s.insert(session.id.clone(), Sent::new(text, session.status));
+        });
+    }
+}
+
+/// Notes that `session` was seen with its status, for the prompt sent to
+/// it, if any.
+fn saw_sent(session: &AgentSession) {
+    let sent = SENT.with(Clone::clone);
+    // Only when it changes something, so the rows aren't redrawn on
+    // every refetch.
+    if sent.with_untracked(|s| s.get(&session.id).is_some_and(|e| e.waking(session.status))) {
+        sent.update(|s| {
+            if let Some(e) = s.get_mut(&session.id) {
+                e.saw(session.status);
+            }
         });
     }
 }
@@ -1636,7 +1674,7 @@ fn unsent_line(session: &AgentSession) -> Option<String> {
     SENT.with(Clone::clone)
         .with(|s| {
             s.get(id)
-                .filter(|e| !e.dropped(session))
+                .filter(|e| !e.dropped(session.status))
                 .and_then(|e| first(&e.text))
         })
         .or_else(|| {
@@ -5797,6 +5835,27 @@ fn ContextMeter(usage: Signal<(Option<u64>, Option<u64>)>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sent_prompt_is_dropped_once_the_session_is_interrupted_again() {
+        // Sent while idle: a stop or restart drops it.
+        let sent = Sent::new("fix the bug", AgentStatus::Idle);
+        assert!(!sent.dropped(AgentStatus::Idle));
+        assert!(!sent.dropped(AgentStatus::Creating));
+        assert!(sent.dropped(AgentStatus::Interrupted));
+
+        // Sent while interrupted: not dropped until the session has been
+        // seen started again by the prompt's turn.
+        let mut sent = Sent::new("fix the bug", AgentStatus::Interrupted);
+        assert!(!sent.dropped(AgentStatus::Interrupted));
+        assert!(!sent.waking(AgentStatus::Interrupted));
+        sent.saw(AgentStatus::Interrupted);
+        assert!(!sent.dropped(AgentStatus::Interrupted));
+        assert!(sent.waking(AgentStatus::Creating));
+        sent.saw(AgentStatus::Creating);
+        assert!(!sent.waking(AgentStatus::Running));
+        assert!(sent.dropped(AgentStatus::Interrupted));
+    }
 
     #[test]
     fn bash_view_splits_command_from_other_fields() {

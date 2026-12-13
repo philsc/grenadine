@@ -8392,6 +8392,9 @@ class AgentTest(ServerTestCase):
             ".agent-item.selected .agent-title"
         )
         expect(title).to_have_text("Terminal session")
+        # Text typed before the session's page has loaded is lost when the
+        # page replaces its box.
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
         # It follows the prompt as it's written, by its first line.
         follow_up = self.page.get_by_label("Follow-up")
         follow_up.fill("\n  look at the logs\nthen fix them")
@@ -8444,6 +8447,7 @@ class AgentTest(ServerTestCase):
         expect(title).to_have_text("Terminal session")
         expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
         session = self.page.url.rsplit("/", 1)[1]
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
 
         # The page hears that the session was stopped before the prompt's
         # turn ran, which drops the prompt without naming the session. What
