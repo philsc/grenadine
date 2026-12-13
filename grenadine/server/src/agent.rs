@@ -4058,12 +4058,21 @@ fn plan_push(
     )?;
     for p in &planned {
         let Some(pr) = &p.pr else { continue };
+        let number = pr.number;
         if !present.contains(&pr.branch) {
+            // A PR the session didn't open may have its branch in a fork;
+            // pushing would make a new branch here that isn't the PR's.
+            if pr.joined {
+                bail!(
+                    "#{number}'s branch {} isn't in this repository: the pull request's branch \
+                     lives in a fork, which Grenadine can't push to, or it was deleted",
+                    pr.branch
+                );
+            }
             // An empty lease: only while it's still not there.
             leases.push((pr.branch.clone(), String::new()));
             continue;
         }
-        let number = pr.number;
         let fetched = format!("{STACK_REF}/{number}");
         let at = repo
             .fetch_branch(&pr.branch, &fetched)
@@ -4071,11 +4080,15 @@ fn plan_push(
         // A branch of this name that holds none of the PR's heads isn't
         // the PR's: its branch lives in a fork, or it moved to a commit
         // no sync has seen yet.
-        if let Some(seen) = &pr.seen
-            && at != *seen
-            && !repo.is_ancestor(seen, &at)
-            && !known.get(&number).is_some_and(|k| k.contains(&at))
-        {
+        let unknown = !known.get(&number).is_some_and(|k| k.contains(&at));
+        let foreign = match &pr.seen {
+            Some(seen) => unknown && at != *seen && !repo.is_ancestor(seen, &at),
+            // Without a head last seen, e.g. a PR the session lost to a
+            // takeover before sessions shared PRs, only the synced heads
+            // tell.
+            None => unknown,
+        };
+        if foreign {
             bail!(
                 "#{number}'s branch {} is at {} in this repository, which isn't a head \
                  Grenadine knows #{number} to have had: it was force-pushed just now, or the \
@@ -9604,6 +9617,83 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             "{text}"
         );
         assert_eq!(upstream_tip(&fx, "pr-branch"), other);
+    }
+
+    /// Sets the head session `id` last saw of each of its PRs to `seen`.
+    fn set_seen(state: &State, id: &str, seen: Option<&str>) {
+        let prs = landed_prs(&state.db.agent(id).unwrap().unwrap())
+            .into_iter()
+            .map(|pr| LandedPr {
+                seen: seen.map(str::to_owned),
+                ..pr
+            })
+            .collect();
+        state
+            .db
+            .set_agent_landed(id, &Landed::from_prs(prs))
+            .unwrap();
+    }
+
+    /// Without a head last seen, as for a PR a session lost to a takeover
+    /// before sessions shared PRs, a branch of the PR's name at a commit
+    /// no sync knows isn't pushed to either: it may be a fork's.
+    #[tokio::test]
+    async fn update_prs_refuses_an_unknown_branch_without_a_head_last_seen() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, _, _) = rebased_source_pr(&fx, dir.path(), 1).await;
+        let id = &session.id;
+        set_seen(&state, id, None);
+        run(&fx.upstream, &["checkout", "-q", "pr-branch"]);
+        let other = commit(&fx.upstream, "q", "2\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        // The tip contains the branch, so only the fork check stops it.
+        let worktree = Path::new(&session.worktree);
+        run(
+            worktree,
+            &[
+                "fetch",
+                "-q",
+                "https://github.com/owner/name.git",
+                "pr-branch",
+            ],
+        );
+        run(worktree, &["merge", "-q", "--no-edit", "FETCH_HEAD"]);
+        let head = run(worktree, &["rev-parse", "HEAD"]);
+
+        let err = push_prs(&state, id, Some(vec![tip(&head, Some(5))]), Vec::new())
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("isn't a head Grenadine knows #5 to have had"),
+            "{text}"
+        );
+        assert_eq!(upstream_tip(&fx, "pr-branch"), other);
+    }
+
+    /// A PR the session didn't open whose branch isn't in the repository
+    /// isn't recreated here: its branch may live in a fork.
+    #[tokio::test]
+    async fn update_prs_refuses_a_joined_pr_whose_branch_is_gone() {
+        use crate::git::tests::run;
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, _, _) = rebased_source_pr(&fx, dir.path(), 1).await;
+        let id = &session.id;
+        let head = run(Path::new(&session.worktree), &["rev-parse", "HEAD"]);
+        run(&fx.upstream, &["branch", "-D", "pr-branch"]);
+
+        let err = push_prs(&state, id, Some(vec![tip(&head, Some(5))]), Vec::new())
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("#5's branch pr-branch isn't in this repository"),
+            "{text}"
+        );
+        assert_eq!(upstream_tip(&fx, "pr-branch"), "");
     }
 
     /// A stack of open PRs `(number, parent, head)`, bottom first.

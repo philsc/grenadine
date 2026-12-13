@@ -1,7 +1,7 @@
 //! The SQLite database: inboxes, the PRs they matched, each PR's versions
 //! and review comments, and the agent sessions with their transcripts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -688,7 +688,11 @@ fn backfill_agent_prs(conn: &Connection) -> Result<()> {
 ///   at.
 /// - A PR it pushed to gets the head of the last sync. Only the session
 ///   could push to it through Grenadine, so that's the head it pushed
-///   unless someone pushed by hand.
+///   unless someone pushed by hand. Pushing cleared a taken-over PR's
+///   lease, so such a PR counts as opened by the session only when its
+///   branch is one the session opens PRs on: a stack branch of its own,
+///   or one its `update_prs` calls named for a new PR. Any other one
+///   counts as joined, so that leaving it out won't close it.
 /// - The PR it started from joins them, with the head it started from
 ///   where that's still one of the PR's heads.
 /// - Its other open PRs, which another session took over, join them
@@ -723,11 +727,30 @@ fn associate_sessions(conn: &Connection) -> Result<()> {
         "SELECT number FROM agent_prs
          WHERE agent_id = ? AND repo = ? AND state = 'OPEN' ORDER BY number",
     )?;
+    let mut events =
+        conn.prepare("SELECT event FROM agent_events WHERE agent_id = ? ORDER BY seq")?;
     for (id, repo, started_on, landed, branch, base_sha) in agents {
         let landed = landed.and_then(|json| serde_json::from_str::<Landed>(&json).ok());
         if matches!(landed, Some(Landed::Checkout { .. })) {
             continue;
         }
+        let mut picked = BTreeSet::new();
+        for json in events.query_map([&id], |r| r.get::<_, String>(0))? {
+            if let Ok(AgentEventKind::ToolUse { name, input, .. }) =
+                serde_json::from_str::<AgentEventKind>(&json?)
+            {
+                picked.extend(picked_branches(&name, &input));
+            }
+        }
+        let opened = |pr_branch: &str| {
+            picked.contains(pr_branch)
+                || pr_branch == branch
+                || pr_branch
+                    .strip_prefix(branch.as_str())
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n >= 2)
+        };
         let mut prs = landed.as_ref().map(Landed::prs).unwrap_or_default();
         for (i, pr) in prs.iter_mut().enumerate() {
             if pr.branch.is_empty() {
@@ -744,7 +767,7 @@ fn associate_sessions(conn: &Connection) -> Result<()> {
                         .query_map(params![repo, pr.number], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                     pr.seen = shas.last().cloned();
-                    pr.joined = Some(pr.number) == started_on;
+                    pr.joined = Some(pr.number) == started_on || !opened(&pr.branch);
                 }
             }
         }
@@ -811,6 +834,24 @@ fn associate_sessions(conn: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The branches that a call of tool `name` with JSON `input` named for
+/// new PRs, if it's an `update_prs` call.
+fn picked_branches(name: &str, input: &str) -> Vec<String> {
+    if name != "update_prs" && !name.ends_with("__update_prs") {
+        return Vec::new();
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(input) else {
+        return Vec::new();
+    };
+    input["prs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["pr"].is_null())
+        .filter_map(|entry| Some(entry["branch"].as_str()?.to_owned()))
+        .collect()
 }
 
 fn backfill_skill_uses(conn: &Connection) -> Result<()> {
@@ -3584,6 +3625,34 @@ mod tests {
         }
         // Landed on the checkout.
         session("c", Some(4), "h4b", Some(r#"{"checkout":{"sha":"s"}}"#));
+        // Took #6 over and pushed to it, which cleared its lease, and
+        // stacked #7 on it on a branch of its own.
+        store(7, "agent-d", "six", &["h7"]);
+        db.create_agent(&AgentSession {
+            branch: "agent-d".into(),
+            ..AgentSession::fixture("d", "o/n")
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agents SET landed = ? WHERE id = 'd'",
+                [r#"{"stack":{"prs":[{"number":6,"url":"u6","branch":"six"},
+                    {"number":7,"url":"u7","branch":"agent-d-2"}]}}"#],
+            )
+            .unwrap();
+        // Session a picked #5's branch when it opened it.
+        let event = AgentEventKind::ToolUse {
+            id: "t".into(),
+            name: "mcp__grenadine__update_prs".into(),
+            input: r#"{"prs":[{"commit":"c5","branch":"five"}]}"#.into(),
+            parent: None,
+        };
+        db.conn()
+            .execute(
+                "INSERT INTO agent_events (agent_id, seq, event, at) VALUES ('a', 1, ?, 0)",
+                [serde_json::to_string(&event).unwrap()],
+            )
+            .unwrap();
         drop(db);
 
         let db = Db::open(path.path()).unwrap();
@@ -3617,6 +3686,31 @@ mod tests {
             db.agent("c").unwrap().unwrap().landed,
             Some(Landed::Checkout { sha: "s".into() })
         );
+        // #6 isn't on a branch d opens PRs on, so leaving it out won't
+        // close it.
+        assert_eq!(
+            prs("d"),
+            [
+                (6, "six".to_owned(), Some("h6".to_owned()), true, false),
+                (
+                    7,
+                    "agent-d-2".to_owned(),
+                    Some("h7".to_owned()),
+                    false,
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn picked_branches_are_the_new_prs_of_update_prs() {
+        let input = r#"{"prs":[{"pr":3,"commit":"a","branch":"x"},{"commit":"b","branch":"y"},
+            {"commit":"c"}]}"#;
+        assert_eq!(picked_branches("mcp__grenadine__update_prs", input), ["y"]);
+        assert_eq!(picked_branches("update_prs", input), ["y"]);
+        assert!(picked_branches("manage_prs", input).is_empty());
+        assert!(picked_branches("update_prs", "not json").is_empty());
     }
 
     /// Rows landed before pull requests recorded their branches still
