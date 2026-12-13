@@ -1623,6 +1623,14 @@ impl Sent {
     /// Whether the prompt was dropped without naming a session that is
     /// now `status`: stopping the session, or the server restarting,
     /// empties its queue and leaves it interrupted.
+    ///
+    /// One prompt is counted as dropped for a moment although it isn't:
+    /// after a Stop during the worktree build, a prompt sent while the
+    /// session is still creating is queued after the Stop emptied the
+    /// queue. When the build ends, the session shows as interrupted
+    /// before the prompt's turn names it, so until then the row falls
+    /// back to the box's text and a send replaces this prompt. Telling
+    /// that apart would take more state than the flicker is worth.
     fn dropped(&self, status: AgentStatus) -> bool {
         self.active && status == AgentStatus::Interrupted
     }
