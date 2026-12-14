@@ -2948,6 +2948,66 @@ pub(crate) async fn skips_approval(
     }
 }
 
+/// Refuses `push` when one of the PRs it keeps or closes was closed,
+/// merged or retargeted since `statuses` were read for its plan, e.g.
+/// while the approval card waited. Nothing is pushed then. PRs whose
+/// status can't be read now, or couldn't then, aren't compared.
+async fn recheck_prs(
+    state: &Arc<State>,
+    session: &AgentSession,
+    push: &Push,
+    statuses: &BTreeMap<PrKey, crate::github::PrStatus>,
+) -> Result<()> {
+    let keys: Vec<PrKey> = push
+        .planned
+        .iter()
+        .filter_map(|p| p.pr.as_ref())
+        .chain(&push.dropped)
+        .map(|pr| PrKey {
+            repo: session.repo.clone(),
+            number: pr.number,
+        })
+        .filter(|key| statuses.contains_key(key))
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let now = match state.github.pr_statuses(&keys).await {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::warn!(
+                "agent {}: can't read the PRs' states again: {e:#}",
+                session.id
+            );
+            return Ok(());
+        }
+    };
+    let changed: Vec<String> = keys
+        .iter()
+        .filter_map(|key| {
+            let (then, now) = (statuses.get(key)?, now.get(key)?);
+            (then.state != now.state || then.base_ref != now.base_ref).then(|| {
+                format!(
+                    "#{} is {} into `{}` now, not {} into `{}`",
+                    key.number,
+                    now.state.to_lowercase(),
+                    now.base_ref,
+                    then.state.to_lowercase(),
+                    then.base_ref
+                )
+            })
+        })
+        .collect();
+    if !changed.is_empty() {
+        bail!(
+            "nothing was pushed: pull requests changed on GitHub while this push waited for \
+             approval: {}. Call update_prs again, which plans the push from how they are now.",
+            changed.join("; ")
+        );
+    }
+    Ok(())
+}
+
 /// The PRs of `planned` (bottom first, the bottom one into `trunk`) that
 /// are open already and whose base branch on GitHub, as `statuses` has
 /// it, isn't the one the plan puts them on, each with its new base.
@@ -3230,6 +3290,10 @@ async fn land(
             left.base.last(),
         )
         .await?;
+        // The card may have waited for minutes. The leases hold the
+        // branches to the heads the plan saw; the PRs' states and bases,
+        // which the plan read too, are read again.
+        recheck_prs(state, &session, &push, &statuses).await?;
     }
     {
         // The leases hold the push to what was planned and, where the
@@ -3348,7 +3412,19 @@ async fn land(
     // The GitHub stack the PRs make, kept in sync where the repository
     // has stacked PRs. Stack work never fails the landing: the PRs are
     // fine either way.
-    let source = left.base.last().map(|pr| pr.number).or(session.pr);
+    // The PR the session started on counts only while the stack still
+    // goes into its branch: a break may have cut the session's PRs off it.
+    let source = match left.base.last() {
+        Some(pr) => Some(pr.number),
+        None => session.pr.filter(|&number| {
+            state
+                .db
+                .pr(&key(number))
+                .ok()
+                .flatten()
+                .is_some_and(|detail| detail.head_ref == trunk)
+        }),
+    };
     let mut stack_op = gh_stack_plan(
         state,
         &session,
@@ -4094,11 +4170,16 @@ fn plan_push(
                 .join(", ")
         ),
     }
-    let refs: Vec<(String, String)> = planned
+    let mut refs: Vec<(String, String)> = planned
         .iter()
         .map(|p| (p.sha.clone(), p.branch.clone()))
         .collect();
-    let mut leases = Vec::new();
+    // A new PR's branch is created only while it's still not there: the
+    // approval card may wait for minutes between this check and the push.
+    let mut leases: Vec<(String, String)> = branches
+        .iter()
+        .map(|b| (b.clone(), String::new()))
+        .collect();
     let mut moved = Vec::new();
     let mut rewrites = Vec::new();
     let mut refused = Vec::new();
@@ -4208,6 +4289,11 @@ fn plan_push(
             .with_context(|| format!("can't fetch #{number}'s branch {}", pr.branch))?;
         match &pr.seen {
             Some(seen) if at == *seen || repo.is_ancestor(&at, seen) => {
+                // Pushed as it is, leased at the head checked here, so a
+                // PR that moves before the push fails it, before it's
+                // closed.
+                leases.push((pr.branch.clone(), at.clone()));
+                refs.push((at.clone(), pr.branch.clone()));
                 drops.push((pr.branch.clone(), at));
             }
             _ => refused.push(format!(
@@ -9840,6 +9926,106 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert!(text.contains("and deleting its branch"), "{text}");
         assert_eq!(upstream_tip(&fx, "pr-branch"), theirs);
         assert_eq!(upstream_tip(&fx, "dev/me/fix"), "");
+    }
+
+    /// What happens on GitHub while the approval card waits can't be
+    /// overwritten or thrown away by the push once it's allowed: a new
+    /// PR's branch that appeared meanwhile, and a PR the call closes that
+    /// moved meanwhile, both fail the whole push.
+    #[tokio::test]
+    async fn the_push_after_the_card_is_leased_at_what_the_plan_saw() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = wrap_up_state(&fx, dir.path());
+        run(&fx.upstream, &["checkout", "-qb", "pr-branch"]);
+        let old = commit(&fx.upstream, "p", "1\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        store_pr(&state, &fx, 5, "pr-branch", &old);
+        let session = start_from_pr(&state, "look around", 5).await;
+        let id = session.id.clone();
+        let mine = commit(Path::new(&session.worktree), "f", "fix\n");
+        // Closes #5, which the session didn't open, so the card shows.
+        let push = || {
+            let state = state.clone();
+            let id = id.clone();
+            let mine = mine.clone();
+            tokio::spawn(async move {
+                let landing = begin_landing(&state, &id).unwrap();
+                let spec = PrSpec {
+                    branch: Some("dev/me/new".into()),
+                    ..tip(&mine, None)
+                };
+                land_now(
+                    &state,
+                    &id,
+                    WrapUpTarget::PullRequest,
+                    Some(vec![spec]),
+                    vec![5],
+                    Some(&approval_id("update_prs")),
+                    &landing,
+                )
+                .await
+            })
+        };
+        let card = |state: Arc<State>, id: String, seen: usize| async move {
+            for _ in 0..500 {
+                let cards: Vec<String> = state
+                    .db
+                    .agent_events(&id)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|e| match e.kind {
+                        AgentEventKind::ApprovalRequested { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(card) = cards.get(seen) {
+                    return card.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("no card showed");
+        };
+        let allow = Decision {
+            allow: true,
+            ..Decision::default()
+        };
+
+        // A new PR's branch that someone pushed meanwhile stays theirs.
+        let task = push();
+        let first = card(state.clone(), id.clone(), 0).await;
+        run(&fx.upstream, &["checkout", "-qb", "dev/me/new"]);
+        let theirs = commit(&fx.upstream, "n", "theirs\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        assert!(approve(&state, &id, &first, allow).unwrap());
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("push didn't go through"),
+            "{err:#}"
+        );
+        assert_eq!(upstream_tip(&fx, "dev/me/new"), theirs);
+        assert_eq!(upstream_tip(&fx, "pr-branch"), old);
+
+        // #5 moving meanwhile fails the push before #5 is closed.
+        run(&fx.upstream, &["branch", "-D", "dev/me/new"]);
+        let task = push();
+        let second = card(state.clone(), id.clone(), 1).await;
+        run(&fx.upstream, &["checkout", "-q", "pr-branch"]);
+        let pushed = commit(&fx.upstream, "q", "pushed\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        let allow = Decision {
+            allow: true,
+            ..Decision::default()
+        };
+        assert!(approve(&state, &id, &second, allow).unwrap());
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("push didn't go through"),
+            "{err:#}"
+        );
+        assert_eq!(upstream_tip(&fx, "pr-branch"), pushed);
+        assert_eq!(upstream_tip(&fx, "dev/me/new"), "");
     }
 
     /// `retargets` lists the open PRs whose base the plan changes, with

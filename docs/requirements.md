@@ -840,6 +840,11 @@ title or description, and the ones it closes.
 A push that doesn't ask must still show the request, marked allowed by the
 setting, in the transcript. When a PR's author or the viewer isn't known,
 it must ask. Unattended reviews must be refused whatever the setting.
+What the push does once allowed must hold to what the plan saw: every
+branch it pushes, creates or closes a PR of is leased at the head the
+plan saw, or at its absence, in one atomic push, and a PR the push keeps
+or closes that was closed, merged or retargeted while the request waited
+must refuse the push.
 _Why:_ the setting lives on the server because the server is what asks,
 so it holds with no page open.
 
