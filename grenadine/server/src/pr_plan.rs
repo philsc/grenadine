@@ -232,14 +232,39 @@ pub struct LeftOut {
     pub base: Vec<LandedPr>,
     /// The ones at the top of the chain, bottom first.
     pub top: Vec<LandedPr>,
+    /// The ones at the bottom that someone else's change cut off from the
+    /// rest of the chain (see `cut_at_breaks`), bottom first: they're no
+    /// longer the base of what the call pushes.
+    pub cut: Vec<LandedPr>,
 }
 
 impl LeftOut {
     pub fn contains(&self, number: u64) -> bool {
-        self.base
-            .iter()
-            .chain(&self.top)
-            .any(|pr| pr.number == number)
+        self.all().any(|pr| pr.number == number)
+    }
+
+    /// Every PR the call leaves out.
+    pub fn all(&self) -> impl Iterator<Item = &LandedPr> {
+        self.cut.iter().chain(&self.base).chain(&self.top)
+    }
+}
+
+/// Moves the PRs that `left` leaves at the bottom of `open`, the
+/// session's open PRs, bottom first, into `left.cut` where they lie
+/// below a break in the chain that `bases`, each PR's base branch on
+/// GitHub now, shows: the PRs above the break aren't stacked on them
+/// anymore, so they can't be the base of what the call pushes. A call
+/// that leaves out the whole side below a break then pushes the side
+/// above it on its own, where GitHub has it.
+pub fn cut_at_breaks(open: &[LandedPr], bases: &BTreeMap<u64, String>, left: &mut LeftOut) {
+    let n = left.base.len().min(open.len().saturating_sub(1));
+    let broken = (1..=n).rev().find(|&i| {
+        bases
+            .get(&open[i].number)
+            .is_some_and(|base| *base != open[i - 1].branch)
+    });
+    if let Some(i) = broken {
+        left.cut = left.base.drain(..i).collect();
     }
 }
 
@@ -298,6 +323,7 @@ pub fn left_out(open: &[LandedPr], kept: Option<&[u64]>, close: &[u64]) -> Resul
     Ok(LeftOut {
         base: open[..base].to_vec(),
         top: rest[rest.len() - top..].to_vec(),
+        cut: Vec::new(),
     })
 }
 
@@ -315,7 +341,8 @@ pub fn check_breaks(
     closed: &[u64],
 ) -> Result<()> {
     // The PRs left at the bottom stay the base of what the call pushes,
-    // so they count as part of it.
+    // so they count as part of it; `cut_at_breaks` took out the ones a
+    // break cuts off.
     let involved = |pr: &LandedPr| match kept {
         None => true,
         Some(kept) => kept.contains(&pr.number) || left.base.iter().any(|b| b.number == pr.number),
@@ -1015,10 +1042,29 @@ mod tests {
         assert!(text.contains("`handoff`"), "{text}");
         let left = left_out(&open, Some(&[12, 13]), &[]).unwrap();
         check_breaks(&open, &now, Some(&[12, 13]), &left, &[]).unwrap();
-        // The pull requests left at the bottom are the base of the one
-        // kept, so that spans the break too.
-        let left = left_out(&open, Some(&[14]), &[]).unwrap();
-        assert!(check_breaks(&open, &now, Some(&[14]), &left, &[]).is_err());
+        // Leaving out the whole side below the break cuts it off: it
+        // isn't the base of the one kept anymore.
+        let mut left = left_out(&open, Some(&[14]), &[]).unwrap();
+        cut_at_breaks(&open, &now, &mut left);
+        assert_eq!(left.cut, open[..2]);
+        assert!(left.base.is_empty());
+        check_breaks(&open, &now, Some(&[14]), &left, &[]).unwrap();
+        assert_eq!(
+            trunk_branch(&left, &open[2..], &[], &now).as_deref(),
+            Some("main")
+        );
+        // A PR left at the bottom above a break stays the base; the ones
+        // below it are cut off.
+        let below = bases(&[(12, "main"), (13, "main"), (14, "b")]);
+        let mut left = left_out(&open, Some(&[14]), &[]).unwrap();
+        cut_at_breaks(&open, &below, &mut left);
+        assert_eq!((left.cut.len(), left.base.len()), (1, 1));
+        check_breaks(&open, &below, Some(&[14]), &left, &[]).unwrap();
+        // Keeping a PR below the break still spans it.
+        let mut left = left_out(&open, Some(&[13, 14]), &[]).unwrap();
+        cut_at_breaks(&open, &now, &mut left);
+        assert!(left.cut.is_empty());
+        assert!(check_breaks(&open, &now, Some(&[13, 14]), &left, &[]).is_err());
         // An intact chain, and one whose bases aren't known, pass.
         let intact = bases(&[(12, "main"), (13, "a"), (14, "b")]);
         check_breaks(&open, &intact, None, &none, &[]).unwrap();

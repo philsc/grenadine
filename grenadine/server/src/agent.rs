@@ -31,8 +31,8 @@ use crate::devin;
 use crate::git::{REF_PREFIX, Repo};
 use crate::github::StackLookup;
 use crate::pr_plan::{
-    Above, LeftOut, Planned, PrSpec, StackOp, chain, chain_above, check_breaks, left_out, plan_prs,
-    plan_stack, trunk_branch,
+    Above, LeftOut, Planned, PrSpec, StackOp, chain, chain_above, check_breaks, cut_at_breaks,
+    left_out, plan_prs, plan_stack, trunk_branch,
 };
 use crate::reflow::reflow;
 use crate::sync::State;
@@ -3165,6 +3165,7 @@ async fn land(
             .as_ref()
             .map(|specs| specs.iter().filter_map(|s| s.pr).collect());
         left = left_out(&open, kept.as_deref(), &close)?;
+        cut_at_breaks(&open, &now, &mut left);
         let closed_numbers: Vec<u64> = closed.iter().map(|pr| pr.number).collect();
         check_breaks(&open, &now, kept.as_deref(), &left, &closed_numbers)?;
         open.retain(|pr| !left.contains(pr.number));
@@ -3392,7 +3393,7 @@ async fn land(
     for pr in &dropped {
         state.resync(key(pr.number));
     }
-    for pr in left.base.iter().chain(&left.top) {
+    for pr in left.all() {
         notes.push(format!(
             "#{} was left out, so it stays open as it is, and this session is no longer \
              associated with it. manage_prs joins it again.",

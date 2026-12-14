@@ -765,8 +765,12 @@ bottom.
 chain, e.g. a PR was retargeted or a PR in the middle was closed, the
 session must keep its associations. Its next `update_prs` that spans the
 break must be refused, say what changed, and tell the agent to leave out
-the PRs on one side of the break or to hand them off.
-_Why:_ nothing should be closed or dropped behind the session's back.
+the PRs on one side of the break or to hand them off. Either side must be
+pushable on its own: PRs the session didn't open that a call leaves out
+below a break aren't the base of what it pushes, so the side above the
+break stays where GitHub has it now.
+_Why:_ nothing should be closed or dropped behind the session's back, and
+advice the agent can't follow would only lead to a second refusal.
 
 **AGENT-STACK-FORK-1.** When the PRs stacked on the session's starting PR
 fork, i.e. some PR of the chain has two open children, the session must be
