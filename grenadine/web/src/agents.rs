@@ -5533,17 +5533,26 @@ fn writes_handoff(events: &[Arc<AgentEvent>]) -> bool {
 
 /// Whether the running turn has answered and takes no more hints, as
 /// the server decides it: its last answer came after its prompt, and
-/// either every hint sent into it has been settled or the answer failed.
-/// A hint Claude gets after the answer makes the turn go on.
+/// either the answer failed, or every hint sent into it has been settled
+/// and no task it started still runs. A hint Claude gets after the
+/// answer makes the turn go on.
 fn answered(events: &[Arc<AgentEvent>]) -> bool {
     let mut answered = false;
     let mut failed = false;
     let mut outstanding = HashSet::new();
+    let mut tasks = HashSet::new();
     for e in events {
         match &e.kind {
             AgentEventKind::Prompt(_) => {
                 answered = false;
                 outstanding.clear();
+                tasks.clear();
+            }
+            AgentEventKind::TaskStarted { id, .. } => {
+                tasks.insert(id.as_str());
+            }
+            AgentEventKind::TaskEnded { id, .. } => {
+                tasks.remove(id.as_str());
             }
             AgentEventKind::Hint { id, .. } => {
                 outstanding.insert(id.as_str());
@@ -5562,7 +5571,7 @@ fn answered(events: &[Arc<AgentEvent>]) -> bool {
             _ => {}
         }
     }
-    answered && (outstanding.is_empty() || failed)
+    answered && (failed || (outstanding.is_empty() && tasks.is_empty()))
 }
 
 thread_local! {
@@ -5638,13 +5647,14 @@ fn Composer(
     // Whether a prompt sent now goes into the running turn as a hint;
     // the server queues it if the turn has ended by then. One starting
     // with a command is queued, to run as a command. So is one sent after
-    // the answer, e.g. while a background subagent asks for approval.
+    // the answer, unless a background task the agent started still runs:
+    // Claude takes the hint as a turn of its own then.
     let steers = move || {
         session.with(|s| {
             s.backend.takes_hints()
                 && matches!(
                     s.status,
-                    AgentStatus::Running | AgentStatus::AwaitingApproval
+                    AgentStatus::Running | AgentStatus::AwaitingApproval | AgentStatus::Background
                 )
         }) && !answered.get()
             && prompt.with(|p| leading_command(p).is_none())
@@ -5749,7 +5759,7 @@ fn Composer(
                 aria-label="Follow-up"
                 prop:readOnly=move || dictation.busy()
                 class:dictating=move || dictation.busy()
-                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if steers() { format!("Steer {}… (Enter sends a hint into this turn, Alt+Enter queues a follow-up, Shift+Enter for a new line)", backend.get().agent_name()) } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
+                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if steers() { format!("Steer {}… (Enter sends a hint into this turn, Alt+Enter queues a follow-up, Shift+Enter for a new line)", backend.get().agent_name()) } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
                 prop:value=move || prompt.get()
                 on:input=move |ev| {
                     prompt.set(event_target_value(&ev));
@@ -5990,6 +6000,30 @@ mod tests {
         events.push(hint("i"));
         events.push(ended(Some("boom")));
         // A failed answer closes the turn even with a hint outstanding.
+        assert!(answered(&events));
+
+        // A task still running in the background keeps taking hints
+        // after the answer, until it ends.
+        let task =
+            |kind: fn(String, String) -> AgentEventKind| event(kind("t1".into(), "b1".into()));
+        events.push(event(AgentEventKind::Prompt("again".into())));
+        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
+        events.push(ended(None));
+        assert!(!answered(&events));
+        events.push(task(|id, task| AgentEventKind::TaskEnded {
+            id,
+            task,
+            status: TaskStatus::Completed,
+        }));
+        assert!(answered(&events));
+        // A failed answer closes it even with a task running.
+        events.push(event(AgentEventKind::Prompt("more".into())));
+        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
+        events.push(ended(Some("boom")));
+        assert!(answered(&events));
+        // A prompt starts a new process, without the tasks of the last.
+        events.push(event(AgentEventKind::Prompt("last".into())));
+        events.push(ended(None));
         assert!(answered(&events));
     }
 

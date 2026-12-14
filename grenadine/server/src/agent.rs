@@ -6167,7 +6167,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.2
 
     /// A claude that goes on after its answer, for a background task,
     /// shows as waiting on it, and as working again when the task wakes it
-    /// up. A prompt sent meanwhile waits for the process to exit.
+    /// up. A prompt sent once no task it said it started runs waits for
+    /// the process to exit.
     #[tokio::test]
     async fn shows_a_wait_for_a_background_task() {
         let fx = crate::git::tests::fixture();
@@ -6189,6 +6190,7 @@ sleep 1
 echo '{{"type":"system","subtype":"task_started","task_id":"b2","tool_use_id":"toolu_2","is_backgrounded":true}}'
 sleep 2
 echo '{{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_1","status":"completed"}}'
+echo '{{"type":"system","subtype":"task_notification","task_id":"b2","tool_use_id":"toolu_2","status":"killed"}}'
 echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Done"}}]}},"parent_tool_use_id":null}}'
 sleep 1
 echo '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5}}'
@@ -6217,6 +6219,11 @@ sleep 3
         .unwrap();
         let id = &session.id;
         wait_for_status(&state, id, AgentStatus::Background).await;
+        wait_for_status(&state, id, AgentStatus::Running).await;
+        wait_for_status(&state, id, AgentStatus::Background).await;
+        // Its tasks are over, so the turn takes no hints: the prompt is a
+        // turn of its own.
+        assert!(state.agents.with_live(id, |l| l.hints.is_none()));
         send(
             &state,
             id,
@@ -6224,8 +6231,6 @@ sleep 3
             PermissionMode::from("auto"),
             None,
         );
-        wait_for_status(&state, id, AgentStatus::Running).await;
-        wait_for_status(&state, id, AgentStatus::Background).await;
         // The prompt is still waiting for the first process.
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
         let transcript = wait_for_turns(&state, id, 3).await;
@@ -6252,6 +6257,11 @@ sleep 3
                     id: "toolu_1".into(),
                     task: "b1".into(),
                     status: grenadine_core::api::TaskStatus::Completed,
+                },
+                AgentEventKind::TaskEnded {
+                    id: "toolu_2".into(),
+                    task: "b2".into(),
+                    status: grenadine_core::api::TaskStatus::Stopped,
                 },
                 AgentEventKind::Text("Done".into()),
                 ended(0.5),
@@ -7286,6 +7296,69 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert!(sent.contains(&format!(r#""uuid":"{id}""#)), "{sent}");
         assert!(sent.contains("use the other file"), "{sent}");
         let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Idle);
+    }
+
+    /// While a background task the agent started runs, its turn takes
+    /// hints even after the answer, and Claude takes one as a turn in the
+    /// same process. Stdin closes once the task is over and the agent has
+    /// answered again. Claude Code is told to wait for the task however
+    /// long it takes.
+    #[tokio::test]
+    async fn a_prompt_during_a_background_task_is_a_hint() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo "ceiling: $CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" >> {log}
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"started"}}'
+read -r hint
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Still on it"}}]}},"parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+sleep 0.5
+echo '{{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Done"}}]}},"parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+# Its stdin closes after this answer.
+read -r more && echo "more: $more" >> {log}
+"#,
+            log = log.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        let id = &session.id;
+        wait_for_status(&state, id, AgentStatus::Background).await;
+        assert!(state.agents.with_live(id, |l| l.hints.is_some()));
+        hint(&state, id, "how far along?");
+        let transcript = wait_for_turns(&state, id, 3).await;
+
+        let hint_id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, prompt, .. } if prompt == "how far along?" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDelivered { id: hint_id }),
+            "{transcript:?}"
+        );
+        // One process, so one prompt.
+        let prompts = transcript
+            .iter()
+            .filter(|e| matches!(e, AgentEventKind::Prompt(_)))
+            .count();
+        assert_eq!(prompts, 1, "{transcript:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ceiling: 0\n");
+        let session = state.db.agent(id).unwrap().unwrap();
         assert_eq!(session.status, AgentStatus::Idle);
     }
 

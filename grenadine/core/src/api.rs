@@ -1521,7 +1521,8 @@ pub enum AgentStatus {
     AwaitingApproval,
     /// The agent has answered, but its process is still running and
     /// waits for a background task, e.g. a long command, to finish.
-    /// Prompts sent meanwhile wait for the process to exit.
+    /// Prompts sent meanwhile go in as hints while a task the agent said
+    /// it started runs, and otherwise wait for the process to exit.
     Background,
     /// The user stopped the last turn, or the server restarted during it.
     Interrupted,

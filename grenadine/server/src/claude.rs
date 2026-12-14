@@ -34,6 +34,12 @@ const MCP_TOOL_TIMEOUT_MS: &str = "2147483647";
 /// page. 0 turns the check off.
 const MCP_TOOL_IDLE_TIMEOUT_MS: &str = "0";
 
+/// How long `claude -p` waits for its background tasks after the last
+/// answer, in milliseconds, before it stops them and exits. It's 10
+/// minutes by default, which cuts off a subagent that implements
+/// something. 0 means as long as they run.
+const PRINT_BG_WAIT_CEILING_MS: &str = "0";
+
 /// How long Claude Code may go on after an answer before the session
 /// shows as waiting on a background task. Without a background task, it
 /// exits right after the answer.
@@ -264,6 +270,10 @@ async fn turn(
     .env(
         "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
         MCP_TOOL_IDLE_TIMEOUT_MS,
+    )
+    .env(
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+        PRINT_BG_WAIT_CEILING_MS,
     );
     if let Some(model) = model.filter(|m| m != "default") {
         cmd.arg("--model").arg(model);
@@ -284,7 +294,8 @@ async fn turn(
     // The prompt goes through stdin so that one starting with `-` isn't
     // taken for a flag. If claude exits without reading it, its exit status
     // and stderr below say why. Stdin stays open for the user's hints
-    // until the turn's answer: Claude Code exits once it's closed.
+    // until the turn's answer, and while a background task of the turn
+    // runs: Claude Code exits once it's closed and its tasks are over.
     let mut stdin = child.stdin.take();
     if let Some(pipe) = &mut stdin
         && let Err(e) = pipe.write_all(input.as_bytes()).await
@@ -317,6 +328,12 @@ async fn turn(
     // Hints of `sent` not in the transcript yet: a hint shows once it's
     // written, so one that can't be is queued without ever showing.
     let mut unshown: HashMap<String, Hint> = HashMap::new();
+    // Whether the agent's last answer came, and was without an error,
+    // since it last got a hint.
+    let mut answered: Option<bool> = None;
+    // The tasks that started and haven't ended, by their tool call's id.
+    // Hints go in while one runs: Claude takes one as a turn of its own.
+    let mut tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let stderr = crate::agent::stderr_tail(child.stderr.take().unwrap());
     let mut lines = OutputLines::new(child.stdout.take().unwrap(), stopper);
@@ -409,6 +426,7 @@ async fn turn(
                         // A hint Claude gets after its answer starts a
                         // turn of its own, which has to end in turn.
                         sink.resumed();
+                        answered = None;
                         sink.event(AgentEventKind::HintDelivered { id: uuid })?;
                     }
                 }
@@ -428,22 +446,34 @@ async fn turn(
                             .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
                             .filter(|_| sent.is_empty());
                     }
-                    let answered = events.iter().find_map(|e| match e {
-                        AgentEventKind::TurnEnded { error, .. } => Some(error.is_none()),
-                        _ => None,
-                    });
+                    for kind in &events {
+                        match kind {
+                            AgentEventKind::TurnEnded { error, .. } => {
+                                answered = Some(error.is_none());
+                            }
+                            AgentEventKind::TaskStarted { id, .. } => {
+                                tasks.insert(id.clone());
+                            }
+                            AgentEventKind::TaskEnded { id, .. } => {
+                                tasks.remove(id);
+                            }
+                            _ => {}
+                        }
+                    }
                     for kind in events {
                         sink.event(kind)?;
                     }
-                    // Once the agent has answered and has every hint, the
-                    // turn takes no more: closing stdin lets Claude Code exit,
-                    // or go on with only its background tasks. Hints sent
+                    // Once the agent has answered, has every hint and has
+                    // no background task left, the turn takes no more:
+                    // closing stdin lets Claude Code exit, or go on with
+                    // only the tasks it didn't say it started. Hints sent
                     // meanwhile wait for the next turn. After a failed
                     // answer Claude may not go on to the hints it hasn't
                     // got, so stdin closes then too: Claude Code takes
                     // them or exits, and those it doesn't take are dropped.
                     let done = match answered {
-                        Some(ok) => sent.is_empty() || !ok,
+                        Some(true) => sent.is_empty() && tasks.is_empty(),
+                        Some(false) => true,
                         None => false,
                     };
                     if done && taking_hints {
@@ -572,8 +602,7 @@ enum Parsed {
 }
 
 /// What a `task_started` or `task_notification` line says about the tool
-/// call that started the task. `None` for a task without a tool call, or
-/// a status that isn't an end.
+/// call that started the task. `None` for a task without a tool call.
 fn task_event(v: &Value) -> Option<AgentEventKind> {
     let id = v["tool_use_id"].as_str()?.to_owned();
     let task = v["task_id"].as_str()?.to_owned();
@@ -583,8 +612,9 @@ fn task_event(v: &Value) -> Option<AgentEventKind> {
     let status = match v["status"].as_str()? {
         "completed" => TaskStatus::Completed,
         "failed" => TaskStatus::Failed,
-        "stopped" | "killed" => TaskStatus::Stopped,
-        _ => return None,
+        // Claude Code reports a task once, at its end, so a status this
+        // doesn't know is an end too.
+        _ => TaskStatus::Stopped,
     };
     Some(AgentEventKind::TaskEnded { id, task, status })
 }
