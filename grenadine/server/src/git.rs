@@ -599,6 +599,45 @@ impl Repo {
             .filter(|s| !s.is_empty())
     }
 
+    /// The stable patch-id of the diff from `from` to `to`, which is the
+    /// same for two diffs that change the same lines in the same way,
+    /// whatever their line numbers. `None` when they don't differ.
+    pub fn diff_patch_id(&self, from: &str, to: &str) -> Result<Option<String>> {
+        // diff-tree is plumbing, so the user's diff settings don't apply.
+        let diff = self.git(&[
+            "diff-tree",
+            "-p",
+            "--full-index",
+            "--no-commit-id",
+            from,
+            to,
+        ])?;
+        let mut child = self
+            .command()
+            .args(["patch-id", "--stable"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        // patch-id writes only once it has read the diff, so a pipe that
+        // fills can't stall it while the diff is written here.
+        let written = stdin.write_all(diff.as_bytes());
+        drop(stdin);
+        let out = child.wait_with_output()?;
+        written?;
+        if !out.status.success() {
+            bail!(
+                "git patch-id failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8(out.stdout)?
+            .split_whitespace()
+            .next()
+            .map(str::to_owned))
+    }
+
     /// The refs under `prefix` with the commits they point at.
     pub fn refs(&self, prefix: &str) -> Result<BTreeMap<String, String>> {
         let out = self.git(&["for-each-ref", "--format=%(refname) %(objectname)", prefix])?;
@@ -873,6 +912,48 @@ pub(crate) mod tests {
             upstream,
             clone,
         }
+    }
+
+    /// A change made on `base`, the same change rebased onto a newer
+    /// `main`, and a different change on that `main`, in `f`'s clone.
+    pub(crate) struct Rebased {
+        pub base: String,
+        pub change: String,
+        pub main: String,
+        pub rebased: String,
+        pub changed: String,
+    }
+
+    pub(crate) fn rebased(f: &Fixture) -> Rebased {
+        let dir = &f.clone.path;
+        let base = run(dir, &["rev-parse", "HEAD"]);
+        let change = commit(dir, "b", "x\n");
+        run(dir, &["checkout", "-q", &base]);
+        let main = commit(dir, "c", "y\n");
+        run(dir, &["cherry-pick", &change]);
+        let rebased = run(dir, &["rev-parse", "HEAD"]);
+        run(dir, &["checkout", "-q", &main]);
+        let changed = commit(dir, "b", "z\n");
+        Rebased {
+            base,
+            change,
+            main,
+            rebased,
+            changed,
+        }
+    }
+
+    #[test]
+    fn patch_ids_of_diffs() {
+        let f = fixture();
+        let r = rebased(&f);
+        let id = |from: &str, to: &str| f.clone.diff_patch_id(from, to).unwrap();
+        let change = id(&r.base, &r.change);
+        assert!(change.is_some());
+        assert_eq!(change, id(&r.main, &r.rebased));
+        assert_ne!(change, id(&r.main, &r.changed));
+        assert_eq!(id(&r.main, &r.main), None);
+        assert!(f.clone.diff_patch_id(&r.main, "0000").is_err());
     }
 
     #[test]

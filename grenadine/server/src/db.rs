@@ -575,6 +575,13 @@ const MIGRATIONS: &[Migration] = &[
         WHERE id IN (SELECT agent_id FROM agent_events WHERE event = '"terminal_only"');
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- For a skipped review, the earlier reviewed head whose changes are
+    -- the same as this one's.
+    ALTER TABLE auto_reviews ADD COLUMN same_as TEXT;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -2165,6 +2172,30 @@ impl Db {
         Ok((n > 0).then(|| conn.last_insert_rowid()))
     }
 
+    /// Records that `key` at `head_oid` needs no review, since its
+    /// changes are the same as at `same_as`, which was reviewed. Returns
+    /// its id.
+    pub fn skip_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        title: &str,
+        url: &str,
+        same_as: &str,
+        now: i64,
+    ) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO auto_reviews (repo, number, head_oid, title, url, state, started_at,
+                                       finished_at, same_as)
+             VALUES (?, ?, ?, ?, ?, 'skipped', ?, ?, ?)",
+            params![
+                key.repo, key.number, head_oid, title, url, now, now, same_as
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
     /// The queued reviews, oldest first.
     pub fn queued_auto_reviews(&self) -> Result<Vec<AutoReviewEntry>> {
         let conn = self.conn();
@@ -2648,7 +2679,7 @@ fn agent_from_row_unchecked(r: &rusqlite::Row) -> rusqlite::Result<(AgentSession
 
 const AUTO_REVIEW_COLUMNS: &str = "r.id, r.repo, r.number, r.title, r.url, r.head_oid, r.state, \
      r.agent_id, a.status, r.started_at, r.finished_at, COALESCE(a.cost, r.cost), \
-     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual \
+     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual, r.same_as \
      FROM auto_reviews r LEFT JOIN agents a ON a.id = r.agent_id";
 
 fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> {
@@ -2670,6 +2701,7 @@ fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> 
         cost_unit: CostUnit::parse(&r.get::<_, String>(12)?).unwrap_or_default(),
         error: r.get(13)?,
         manual: r.get(14)?,
+        same_as: r.get(15)?,
     })
 }
 
@@ -2681,6 +2713,7 @@ fn auto_review_state_str(s: AutoReviewState) -> &'static str {
         AutoReviewState::Unposted => "unposted",
         AutoReviewState::Failed => "failed",
         AutoReviewState::Cancelled => "cancelled",
+        AutoReviewState::Skipped => "skipped",
     }
 }
 
@@ -2691,6 +2724,7 @@ fn parse_auto_review_state(s: &str) -> AutoReviewState {
         "posted" => AutoReviewState::Posted,
         "unposted" => AutoReviewState::Unposted,
         "cancelled" => AutoReviewState::Cancelled,
+        "skipped" => AutoReviewState::Skipped,
         _ => AutoReviewState::Failed,
     }
 }

@@ -151,6 +151,10 @@ pub enum AutoReviewState {
     /// It was cancelled while queued, or its session was deleted before
     /// it finished.
     Cancelled,
+    /// No session ran: the PR's changes at this head are the same as at
+    /// an earlier reviewed head, `AutoReviewEntry::same_as`, e.g. after a
+    /// rebase.
+    Skipped,
 }
 
 /// A review of one of the viewer's PRs that the server started, by
@@ -179,6 +183,9 @@ pub struct AutoReviewEntry {
     pub cost_unit: CostUnit,
     /// Why it failed, for `Failed`.
     pub error: Option<String>,
+    /// For `Skipped`, the earlier reviewed head whose changes are the same.
+    #[serde(default)]
+    pub same_as: Option<String>,
 }
 
 /// A review's page: the review, and once its session is deleted, what

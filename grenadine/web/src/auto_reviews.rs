@@ -33,6 +33,7 @@ fn state_label(s: AutoReviewState) -> &'static str {
         AutoReviewState::Unposted => "didn't post",
         AutoReviewState::Failed => "failed",
         AutoReviewState::Cancelled => "cancelled",
+        AutoReviewState::Skipped => "skipped",
     }
 }
 
@@ -43,7 +44,7 @@ fn state_class(s: AutoReviewState) -> &'static str {
         AutoReviewState::Posted => "agent-status posted",
         AutoReviewState::Unposted => "agent-status waiting",
         AutoReviewState::Failed => "agent-status failed",
-        AutoReviewState::Cancelled => "agent-status",
+        AutoReviewState::Cancelled | AutoReviewState::Skipped => "agent-status",
     }
 }
 
@@ -94,6 +95,12 @@ fn Entry(review: AutoReviewEntry, route: Signal<Route>) -> impl IntoView {
     ];
     if review.manual {
         meta.push("asked for".into());
+    }
+    if let Some(same_as) = &review.same_as {
+        meta.push(format!(
+            "same changes as {}",
+            same_as.chars().take(8).collect::<String>()
+        ));
     }
     let meta = meta.join(" · ");
     view! {
@@ -234,6 +241,12 @@ fn ended(d: AutoReviewDetail) -> AnyView {
         review.head_oid.chars().take(8).collect::<String>(),
         cost(review.cost, review.cost_unit),
     ];
+    if let Some(same_as) = &review.same_as {
+        meta.push(format!(
+            "same changes as {}",
+            same_as.chars().take(8).collect::<String>()
+        ));
+    }
     meta.push(match review.finished_at {
         Some(t) => ago(now, t),
         None if review.state == AutoReviewState::Queued => {
@@ -252,6 +265,9 @@ fn ended(d: AutoReviewDetail) -> AnyView {
             Some("Waits to start until one of the running reviews ends.")
         }
         (None, AutoReviewState::Running) => Some("Starting its session…"),
+        (None, AutoReviewState::Skipped) => Some(
+            "No session ran: the PR changes what it did at an earlier reviewed commit, e.g. after a rebase.",
+        ),
         (None, _) => Some("This review's session was deleted, and its transcript wasn't kept."),
     };
     view! {
@@ -515,6 +531,7 @@ mod tests {
             cost: 0.0,
             cost_unit: CostUnit::Usd,
             error: None,
+            same_as: None,
         }
     }
 
