@@ -308,17 +308,18 @@ impl Repo {
     }
 
     /// Deletes the GitHub repository's `branches`, all or none of them.
-    pub fn delete_branches(&self, branches: &[String]) -> Result<()> {
+    pub fn delete_branches(&self, branches: &[(String, String)]) -> Result<()> {
         if branches.is_empty() {
             return Ok(());
         }
-        let mut args = vec![
-            "push".to_owned(),
-            "--quiet".into(),
-            "--atomic".into(),
-            self.fetch_url(),
-        ];
-        args.extend(branches.iter().map(|b| format!(":refs/heads/{b}")));
+        let mut args = vec!["push".to_owned(), "--quiet".into(), "--atomic".into()];
+        args.extend(
+            branches
+                .iter()
+                .map(|(b, sha)| format!("--force-with-lease=refs/heads/{b}:{sha}")),
+        );
+        args.push(self.fetch_url());
+        args.extend(branches.iter().map(|(b, _)| format!(":refs/heads/{b}")));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.git(&args)?;
         Ok(())
@@ -877,6 +878,22 @@ pub(crate) mod tests {
             upstream,
             clone,
         }
+    }
+
+    /// A branch is deleted only while it's still at the head it's
+    /// leased at.
+    #[test]
+    fn delete_branches_is_leased() {
+        let f = fixture();
+        run(&f.upstream, &["checkout", "-qb", "b"]);
+        let old = commit(&f.upstream, "x", "1\n");
+        let new = commit(&f.upstream, "y", "2\n");
+        run(&f.upstream, &["checkout", "-q", "main"]);
+        let branch = vec![("b".to_owned(), old)];
+        assert!(f.clone.delete_branches(&branch).is_err());
+        assert_eq!(run(&f.upstream, &["rev-parse", "b"]), new);
+        f.clone.delete_branches(&[("b".to_owned(), new)]).unwrap();
+        assert_eq!(run(&f.upstream, &["branch", "--list", "b"]), "");
     }
 
     #[test]

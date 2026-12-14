@@ -819,9 +819,13 @@ out must be closed and its branch deleted. A PR it didn't open must stay
 open and untouched when left out, and the session stops being associated
 with it; it's closed only when named in `close`, which keeps its branch.
 Leaving out PRs at the bottom of the chain keeps them as the base of the
-rest. Leaving out a PR in the middle of the chain must be refused.
+rest. Leaving out a PR in the middle of the chain must be refused. A PR
+the call closes must be closed, and its branch deleted, only while its
+branch is at a head the session saw; the deletion must be leased at that
+head, and the call refused, as a push would be, when the PR moved.
 _Why:_ closing someone else's PR isn't the session's to do unless it
-says so.
+says so, and closing a PR must not throw away commits another session
+pushed to it.
 
 **AGENT-STACK-APPROVE-1.** An interactive session must ask the user before
 its `update_prs` pushes to, sets the title or description of, closes or

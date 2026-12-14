@@ -138,6 +138,10 @@ struct Push {
     moved: Vec<u64>,
     /// Those of `moved` whose commits it replaces: a rewrite.
     rewrites: Vec<u64>,
+    /// The branch of each PR in `dropped` that's on GitHub with the head
+    /// it was fetched at, a head the session saw: it's deleted only while
+    /// it's still there.
+    drops: Vec<(String, String)>,
 }
 
 /// The user's answer to a permission request.
@@ -3245,6 +3249,7 @@ async fn land(
         planned,
         dropped,
         rebased,
+        drops,
         ..
     } = *push;
     // The push updated the PRs already open: the session saw the heads
@@ -3372,11 +3377,11 @@ async fn land(
         return Err(e);
     }
     // Only the branches of the PRs the session opened are its to delete:
-    // one it closes through `close` keeps its branch.
-    let branches: Vec<String> = dropped
-        .iter()
-        .filter(|pr| !pr.joined)
-        .map(|pr| pr.branch.clone())
+    // one it closes through `close` keeps its branch. A branch that isn't
+    // on GitHub has nothing to delete.
+    let branches: Vec<(String, String)> = drops
+        .into_iter()
+        .filter(|(branch, _)| dropped.iter().any(|pr| !pr.joined && pr.branch == *branch))
         .collect();
     if !branches.is_empty() {
         let _guard = cloned.git_lock.lock().await;
@@ -4103,6 +4108,7 @@ fn plan_push(
         &planned
             .iter()
             .filter_map(|p| Some(p.pr.as_ref()?.branch.clone()))
+            .chain(dropped.iter().map(|pr| pr.branch.clone()))
             .collect::<Vec<_>>(),
     )?;
     for p in &planned {
@@ -4187,6 +4193,37 @@ fn plan_push(
             )),
         }
     }
+    // A PR the call closes may hold commits another session pushed to it:
+    // it's closed, and its branch deleted, only at a head this session
+    // saw, and the deletion is leased at it.
+    let mut drops = Vec::new();
+    for pr in &dropped {
+        if !present.contains(&pr.branch) {
+            continue;
+        }
+        let number = pr.number;
+        let fetched = format!("{STACK_REF}/{number}");
+        let at = repo
+            .fetch_branch(&pr.branch, &fetched)
+            .with_context(|| format!("can't fetch #{number}'s branch {}", pr.branch))?;
+        match &pr.seen {
+            Some(seen) if at == *seen || repo.is_ancestor(&at, seen) => {
+                drops.push((pr.branch.clone(), at));
+            }
+            _ => refused.push(format!(
+                "- #{number}, which this call closes, moved to {at} (fetched as {fetched}): it \
+                 holds commits this session hasn't seen, which closing it{} would throw away. \
+                 Keep an entry for #{number} in `prs` with that head merged into this session's \
+                 work for it. To close it anyway once the user agrees, push to it like that \
+                 first, which makes its new head the one this session last saw, and then leave \
+                 it out or name it in `close` again.",
+                match pr.joined {
+                    true => "",
+                    false => " and deleting its branch",
+                }
+            )),
+        }
+    }
     if !refused.is_empty() {
         bail!(
             "nothing was pushed: pull requests moved on GitHub since this session last saw \
@@ -4246,6 +4283,7 @@ fn plan_push(
         leases,
         moved,
         rewrites,
+        drops,
     })))
 }
 
@@ -9749,6 +9787,59 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             .await
             .unwrap();
         assert_eq!(upstream_tip(&fx, "pr-branch"), amended);
+    }
+
+    /// A PR the session opened that a call leaves out isn't closed, and
+    /// its branch isn't deleted, while it holds commits the session
+    /// hasn't seen, e.g. ones another session pushed to it.
+    #[tokio::test]
+    async fn update_prs_doesnt_drop_a_pr_with_commits_it_hasnt_seen() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = wrap_up_state(&fx, dir.path());
+        run(&fx.upstream, &["checkout", "-qb", "pr-branch"]);
+        let old = commit(&fx.upstream, "p", "1\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        store_pr(&state, &fx, 5, "pr-branch", &old);
+        let session = start_from_pr(&state, "look around", 5).await;
+        let id = &session.id;
+        // As if the session had opened #5.
+        let prs = landed_prs(&state.db.agent(id).unwrap().unwrap())
+            .into_iter()
+            .map(|pr| LandedPr {
+                joined: false,
+                unpushed: false,
+                ..pr
+            })
+            .collect();
+        state
+            .db
+            .set_agent_landed(id, &Landed::from_prs(prs))
+            .unwrap();
+        let mine = commit(Path::new(&session.worktree), "f", "fix\n");
+        // Another session pushes to #5.
+        run(&fx.upstream, &["checkout", "-q", "pr-branch"]);
+        let theirs = commit(&fx.upstream, "q", "theirs\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+
+        let spec = PrSpec {
+            branch: Some("dev/me/fix".into()),
+            ..tip(&mine, None)
+        };
+        let err = push_prs(&state, id, Some(vec![spec]), Vec::new())
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!(
+                "#5, which this call closes, moved to {theirs} (fetched as {STACK_REF}/5)"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("and deleting its branch"), "{text}");
+        assert_eq!(upstream_tip(&fx, "pr-branch"), theirs);
+        assert_eq!(upstream_tip(&fx, "dev/me/fix"), "");
     }
 
     /// `retargets` lists the open PRs whose base the plan changes, with
