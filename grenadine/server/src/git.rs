@@ -20,6 +20,13 @@ pub const REF_PREFIX: &str = "refs/grenadine/pr";
 /// Blobs larger than this are sent to the page as binary, without contents.
 const MAX_TEXT_BLOB: u64 = 4 << 20;
 
+/// git gives up on an HTTP transfer that stays slower than this many
+/// bytes a second for `Repo::low_speed_time` seconds.
+const LOW_SPEED_LIMIT: u32 = 1000;
+
+/// How long an HTTP transfer may stay below `LOW_SPEED_LIMIT`.
+const LOW_SPEED_TIME: u32 = 60;
+
 /// A `git fetch` credential header, redacted in `Debug` output so a
 /// `Repo` can be logged without leaking the token.
 #[derive(Clone)]
@@ -39,6 +46,11 @@ pub struct Repo {
     pub slug: String,
     /// The `http.https://github.com/.extraHeader` value sent on fetches.
     auth: Option<AuthHeader>,
+    /// Seconds before git gives up on a stalled HTTP transfer. Without
+    /// it, a fetch on a dead connection hangs until TCP gives up, which
+    /// takes many minutes, while holding the repository's git lock: the
+    /// sync poll and every push or worktree of the repository wait for it.
+    low_speed_time: u32,
 }
 
 /// Parses `owner/name` out of a GitHub remote URL.
@@ -67,6 +79,7 @@ impl Repo {
                 .with_context(|| format!("no such directory: {}", path.display()))?,
             slug: String::new(),
             auth: None,
+            low_speed_time: LOW_SPEED_TIME,
         };
         // Read the configured URL rather than `git remote get-url`, which
         // applies `url.*.insteadOf` rewrites.
@@ -96,12 +109,19 @@ impl Repo {
         c.arg("-C").arg(&self.path);
         // Never prompt for credentials; a fetch that needs them should fail.
         c.env("GIT_TERMINAL_PROMPT", "0");
+        let mut config = vec![
+            ("http.lowSpeedLimit", LOW_SPEED_LIMIT.to_string()),
+            ("http.lowSpeedTime", self.low_speed_time.to_string()),
+        ];
         if let Some(auth) = &self.auth {
             // Pass the credential through the environment so the token
             // never appears in argv, a URL, or a file.
-            c.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-                .env("GIT_CONFIG_VALUE_0", &auth.0);
+            config.push(("http.https://github.com/.extraHeader", auth.0.clone()));
+        }
+        c.env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (key, value)) in config.into_iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
         }
         // A new session has no controlling terminal, so ssh or askpass
         // helpers can't open /dev/tty to prompt and stop the process with
@@ -797,6 +817,74 @@ pub(crate) mod tests {
             Some("a/b")
         );
         assert_eq!(github_slug("https://gitlab.com/a/b"), None);
+    }
+
+    /// The `GIT_CONFIG_*` settings `command()` passes to git.
+    fn config_env(repo: &Repo) -> BTreeMap<String, String> {
+        repo.command()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                let k = k.to_str()?;
+                let v = v?.to_str()?;
+                k.starts_with("GIT_CONFIG_")
+                    .then(|| (k.to_owned(), v.to_owned()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_gives_up_on_stalled_transfers_and_keeps_the_token() {
+        let f = fixture();
+        let env = config_env(&f.clone);
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("GIT_CONFIG_COUNT".into(), "2".into()),
+                ("GIT_CONFIG_KEY_0".into(), "http.lowSpeedLimit".into()),
+                ("GIT_CONFIG_VALUE_0".into(), "1000".into()),
+                ("GIT_CONFIG_KEY_1".into(), "http.lowSpeedTime".into()),
+                ("GIT_CONFIG_VALUE_1".into(), "60".into()),
+            ])
+        );
+        let env = config_env(&f.clone.clone().with_token("tok"));
+        assert_eq!(env["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "http.lowSpeedLimit");
+        assert_eq!(env["GIT_CONFIG_KEY_1"], "http.lowSpeedTime");
+        assert_eq!(
+            env["GIT_CONFIG_KEY_2"],
+            "http.https://github.com/.extraHeader"
+        );
+        assert!(env["GIT_CONFIG_VALUE_2"].starts_with("Authorization: Basic "));
+    }
+
+    #[test]
+    fn a_fetch_from_a_server_that_never_answers_fails() {
+        // Accepts connections and never answers, like a dead connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(stream);
+        });
+        let f = fixture();
+        let mut repo = f.clone.clone();
+        repo.low_speed_time = 2;
+        let start = std::time::Instant::now();
+        let result = repo.git(&[
+            "fetch",
+            "--quiet",
+            &format!("http://127.0.0.1:{port}/owner/name.git"),
+            "main",
+        ]);
+        let took = start.elapsed();
+        assert!(result.is_err(), "the fetch succeeded");
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "the fetch took {took:?}"
+        );
+        // The server thread is still asleep; let it go.
+        drop(accepted);
     }
 
     pub(crate) struct Fixture {
