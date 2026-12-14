@@ -448,6 +448,12 @@ pub fn backend_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // `gh` posts a review to its own repository even from another
+    // directory, so the commands `auto_review::posts_review` lets through
+    // can leave the repository out.
+    if session.kind == SessionKind::AutoReview {
+        cmd.env("GH_REPO", &session.repo);
+    }
     // Keep it out of the terminal's process group, like git in
     // `Repo::command`, so Ctrl-C on the server doesn't reach it directly.
     // SAFETY: setsid is async-signal-safe and the closure touches no
@@ -2123,7 +2129,34 @@ pub async fn await_approval(
     input: &Value,
     options: Vec<ApprovalOption>,
 ) -> Option<Decision> {
+    await_approval_of(state, id, tool_use, tool_name, input, &[], options).await
+}
+
+/// `await_approval`, for a request that gives `also` as other accounts
+/// of the command `input` runs, as some agents' requests do. An
+/// unattended review lets the command through only if each of them
+/// posts its review too.
+pub async fn await_approval_of(
+    state: &State,
+    id: &str,
+    tool_use: &str,
+    tool_name: &str,
+    input: &Value,
+    also: &[String],
+    options: Vec<ApprovalOption>,
+) -> Option<Decision> {
     if matches!(state.db.agent(id), Ok(Some(s)) if s.kind == SessionKind::AutoReview) {
+        if posts_own_review(state, id, tool_name, input, also) {
+            return Some(answer_unasked(
+                state,
+                id,
+                tool_use,
+                tool_name,
+                input,
+                true,
+                crate::auto_review::POST_ALLOWED,
+            ));
+        }
         return Some(deny_unattended(state, id, tool_use, tool_name, input));
     }
     let rx = match request_approval(state, id, tool_use, tool_name, input, options) {
@@ -2148,6 +2181,27 @@ pub async fn await_approval(
 /// What an unattended session is told when it asks for a tool.
 pub const UNATTENDED_DENIAL: &str = "This is an unattended review that nobody can answer or \
      approve tools for. Go on without this tool.";
+
+/// Whether the unattended review `id` asks to run a command that only
+/// posts it on its pull request, by every account of the command.
+fn posts_own_review(
+    state: &State,
+    id: &str,
+    tool_name: &str,
+    input: &Value,
+    also: &[String],
+) -> bool {
+    let Ok(Some(review)) = state.db.auto_review_of(id) else {
+        return false;
+    };
+    let Some(command) = input["command"].as_str() else {
+        return false;
+    };
+    tool_name == "Bash"
+        && std::iter::once(command)
+            .chain(also.iter().map(String::as_str))
+            .all(|c| crate::auto_review::posts_review(c, &review.key))
+}
 
 /// Denies a request of an unattended session right away, showing the
 /// request and its denial in the transcript as if the user had answered.
