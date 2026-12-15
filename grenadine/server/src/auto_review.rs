@@ -47,8 +47,24 @@ static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// end isn't diffed again on every poll.
 static DIFFERENT: Mutex<BTreeSet<[String; 5]>> = Mutex::new(BTreeSet::new());
 
-/// How many pairs `DIFFERENT` holds before it's emptied.
+/// The pairs of ranges, keyed like `DIFFERENT`, whose comparison failed
+/// and was warned about. They're compared again, as an error may pass,
+/// but a lasting one, e.g. a git too old for `patch-id --verbatim`,
+/// is logged at debug from then on instead of on every poll.
+static WARNED: Mutex<BTreeSet<[String; 5]>> = Mutex::new(BTreeSet::new());
+
+/// How many pairs `DIFFERENT` or `WARNED` holds before it's emptied.
 const MAX_DIFFERENT: usize = 1000;
+
+/// Adds `pair` to `set`, emptying it first when it's full. Whether
+/// `pair` is new.
+fn remember(set: &Mutex<BTreeSet<[String; 5]>>, pair: [String; 5]) -> bool {
+    let mut set = set.lock().unwrap();
+    if set.len() >= MAX_DIFFERENT && !set.contains(&pair) {
+        set.clear();
+    }
+    set.insert(pair)
+}
 
 /// How long the rows of finished reviews are kept.
 const KEEP: i64 = 30 * 24 * 60 * 60;
@@ -284,6 +300,11 @@ fn gone(detail: &PrDetail, sha: &str) -> bool {
 /// whose review posted, and the merge-base `head`'s changes are taken
 /// from. `None` when there's none, or when it can't be told: the review
 /// then runs.
+///
+/// Only the PR's own diff counts, not the code it's based on. When a PR
+/// stacked on another one is restacked after its parent was amended, its
+/// diff usually stays the same, so it's skipped; the parent gets its own
+/// review.
 async fn same_changes(
     state: &State,
     key: &PrKey,
@@ -336,11 +357,7 @@ async fn same_changes(
     })
     .await;
     if let Ok(Ok(false)) = compared {
-        let mut different = DIFFERENT.lock().unwrap();
-        if different.len() >= MAX_DIFFERENT {
-            different.clear();
-        }
-        different.insert(pair);
+        remember(&DIFFERENT, pair.clone());
     }
     match compared {
         // Point at the head whose review posted, not at one skipped for it.
@@ -354,11 +371,19 @@ async fn same_changes(
         )),
         Ok(Ok(false)) => None,
         Ok(Err(e)) => {
-            tracing::warn!(
-                "{}#{}: can't compare {head} with the reviewed {reviewed_head}: {e:#}",
-                key.repo,
-                key.number
-            );
+            if remember(&WARNED, pair) {
+                tracing::warn!(
+                    "{}#{}: can't compare {head} with the reviewed {reviewed_head}: {e:#}",
+                    key.repo,
+                    key.number
+                );
+            } else {
+                tracing::debug!(
+                    "{}#{}: still can't compare {head} with the reviewed {reviewed_head}: {e:#}",
+                    key.repo,
+                    key.number
+                );
+            }
             None
         }
         Err(e) => {
@@ -2368,6 +2393,30 @@ sleep 30
         agent::delete(&state, r.session.as_ref().unwrap())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn remembering_pairs() {
+        let set = Mutex::new(BTreeSet::new());
+        let pair = |n: usize| {
+            [
+                n.to_string(),
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+            ]
+        };
+        assert!(remember(&set, pair(0)));
+        assert!(!remember(&set, pair(0)));
+        for n in 1..MAX_DIFFERENT {
+            assert!(remember(&set, pair(n)));
+        }
+        // A pair it has is kept when it's full; a new one empties it.
+        assert!(!remember(&set, pair(0)));
+        assert_eq!(set.lock().unwrap().len(), MAX_DIFFERENT);
+        assert!(remember(&set, pair(MAX_DIFFERENT)));
+        assert_eq!(set.lock().unwrap().len(), 1);
     }
 
     #[test]
