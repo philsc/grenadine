@@ -1842,17 +1842,24 @@ impl Db {
     /// prompt, if it wrote any.
     pub fn last_agent_text(&self, id: &str) -> Result<Option<String>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT event FROM agent_events WHERE agent_id = ? ORDER BY seq DESC")?;
-        let mut rows = stmt.query([id])?;
-        while let Some(row) = rows.next()? {
-            match serde_json::from_str(&row.get::<_, String>(0)?)? {
-                AgentEventKind::Text(text) => return Ok(Some(text)),
-                AgentEventKind::Prompt(_) => return Ok(None),
-                _ => {}
-            }
-        }
-        Ok(None)
+        // Only the last text or prompt decides, so only that row is read
+        // and parsed. Events are stored with their kind as the only key.
+        let event: Option<String> = conn
+            .query_row(
+                r#"SELECT event FROM agent_events WHERE agent_id = ?
+                 AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%')
+                 ORDER BY seq DESC LIMIT 1"#,
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str(&event)? {
+            AgentEventKind::Text(text) => Some(text),
+            _ => None,
+        })
     }
 
     pub fn set_agent_summary(&self, id: &str, summary: &str) -> Result<()> {
