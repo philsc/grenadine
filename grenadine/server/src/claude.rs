@@ -34,6 +34,12 @@ const MCP_TOOL_TIMEOUT_MS: &str = "2147483647";
 /// page. 0 turns the check off.
 const MCP_TOOL_IDLE_TIMEOUT_MS: &str = "0";
 
+/// How long `claude -p` waits for its background tasks after the last
+/// answer, in milliseconds, before it stops them and exits. It's 10
+/// minutes by default, which cuts off a subagent that implements
+/// something. 0 means as long as they run.
+const PRINT_BG_WAIT_CEILING_MS: &str = "0";
+
 /// How long Claude Code may go on after an answer before the session
 /// shows as waiting on a background task. Without a background task, it
 /// exits right after the answer.
@@ -264,6 +270,10 @@ async fn turn(
     .env(
         "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
         MCP_TOOL_IDLE_TIMEOUT_MS,
+    )
+    .env(
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+        PRINT_BG_WAIT_CEILING_MS,
     );
     if let Some(model) = model.filter(|m| m != "default") {
         cmd.arg("--model").arg(model);
@@ -284,7 +294,8 @@ async fn turn(
     // The prompt goes through stdin so that one starting with `-` isn't
     // taken for a flag. If claude exits without reading it, its exit status
     // and stderr below say why. Stdin stays open for the user's hints
-    // until the turn's answer: Claude Code exits once it's closed.
+    // until the turn's answer, and while a background task of the turn
+    // runs: Claude Code exits once it's closed and its tasks are over.
     let mut stdin = child.stdin.take();
     if let Some(pipe) = &mut stdin
         && let Err(e) = pipe.write_all(input.as_bytes()).await
@@ -317,6 +328,13 @@ async fn turn(
     // Hints of `sent` not in the transcript yet: a hint shows once it's
     // written, so one that can't be is queued without ever showing.
     let mut unshown: HashMap<String, Hint> = HashMap::new();
+    // Whether the agent's last answer came, and was without an error,
+    // since it last got a hint.
+    let mut answered: Option<bool> = None;
+    // The tasks that started with a tool call and haven't ended, by
+    // their task id, which their end carries even without the tool call.
+    // Hints go in while one runs: Claude takes one as a turn of its own.
+    let mut tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let stderr = crate::agent::stderr_tail(child.stderr.take().unwrap());
     let mut lines = OutputLines::new(child.stdout.take().unwrap(), stopper);
@@ -409,6 +427,7 @@ async fn turn(
                         // A hint Claude gets after its answer starts a
                         // turn of its own, which has to end in turn.
                         sink.resumed();
+                        answered = None;
                         sink.event(AgentEventKind::HintDelivered { id: uuid })?;
                     }
                 }
@@ -417,6 +436,9 @@ async fn turn(
                     if let Some(commands) = commands {
                         sink.commands(AgentBackend::Claude, &commands)?;
                     }
+                }
+                Parsed::TaskOver { task } => {
+                    tasks.remove(&task);
                 }
                 Parsed::Events(events) => {
                     // A task starting or ending isn't the agent working, so
@@ -428,30 +450,41 @@ async fn turn(
                             .then(|| tokio::time::Instant::now() + BACKGROUND_GRACE)
                             .filter(|_| sent.is_empty());
                     }
-                    let answered = events.iter().find_map(|e| match e {
-                        AgentEventKind::TurnEnded { error, .. } => Some(error.is_none()),
-                        _ => None,
-                    });
+                    for kind in &events {
+                        match kind {
+                            AgentEventKind::TurnEnded { error, .. } => {
+                                answered = Some(error.is_none());
+                            }
+                            AgentEventKind::TaskStarted { task, .. } => {
+                                tasks.insert(task.clone());
+                            }
+                            AgentEventKind::TaskEnded { task, .. } => {
+                                tasks.remove(task);
+                            }
+                            _ => {}
+                        }
+                    }
                     for kind in events {
                         sink.event(kind)?;
                     }
-                    // Once the agent has answered and has every hint, the
-                    // turn takes no more: closing stdin lets Claude Code exit,
-                    // or go on with only its background tasks. Hints sent
-                    // meanwhile wait for the next turn. After a failed
-                    // answer Claude may not go on to the hints it hasn't
-                    // got, so stdin closes then too: Claude Code takes
-                    // them or exits, and those it doesn't take are dropped.
-                    let done = match answered {
-                        Some(ok) => sent.is_empty() || !ok,
-                        None => false,
-                    };
-                    if done && taking_hints {
-                        taking_hints = false;
-                        crate::agent::close_hints(state, id, &mut hints);
-                        writer = None;
-                    }
                 }
+            }
+            // Once the agent has answered, has every hint and has no
+            // background task left, the turn takes no more: closing stdin
+            // lets Claude Code exit, or go on with only the tasks it didn't
+            // say it started. Hints sent meanwhile wait for the next turn.
+            // After a failed answer Claude may not go on to the hints it
+            // hasn't got, so stdin closes then too: Claude Code takes them
+            // or exits, and those it doesn't take are dropped.
+            let done = match answered {
+                Some(true) => sent.is_empty() && tasks.is_empty(),
+                Some(false) => true,
+                None => false,
+            };
+            if done && taking_hints {
+                taking_hints = false;
+                crate::agent::close_hints(state, id, &mut hints);
+                writer = None;
             }
         }
         anyhow::Ok(())
@@ -472,6 +505,11 @@ async fn turn(
     }
     looped?;
     let exit = child.wait().await?;
+    if !tasks.is_empty() {
+        // Claude Code waits for its tasks before it exits, so their ends
+        // went unnoticed: while one is open, stdin stays open too.
+        tracing::debug!("agent {id}: claude exited with tasks not ended: {tasks:?}");
+    }
     let stderr = stderr.await.unwrap_or_default();
     sink.finish(|| {
         let mut message = format!("claude exited without finishing the turn ({exit})");
@@ -569,22 +607,27 @@ enum Parsed {
         uuid: String,
     },
     Events(Vec<AgentEventKind>),
+    /// The task `task`, which has no tool call, ended. It has no row to
+    /// change, but may be one the turn waits on.
+    TaskOver {
+        task: String,
+    },
 }
 
 /// What a `task_started` or `task_notification` line says about the tool
-/// call that started the task. `None` for a task without a tool call, or
-/// a status that isn't an end.
+/// call that started the task. `None` for a task without a tool call.
 fn task_event(v: &Value) -> Option<AgentEventKind> {
     let id = v["tool_use_id"].as_str()?.to_owned();
     let task = v["task_id"].as_str()?.to_owned();
     if v["subtype"] == "task_started" {
         return Some(AgentEventKind::TaskStarted { id, task });
     }
-    let status = match v["status"].as_str()? {
+    let status = match v["status"].as_str().unwrap_or_default() {
         "completed" => TaskStatus::Completed,
         "failed" => TaskStatus::Failed,
-        "stopped" | "killed" => TaskStatus::Stopped,
-        _ => return None,
+        // Claude Code reports a task once, at its end, so a status this
+        // doesn't know, or none, is an end too.
+        _ => TaskStatus::Stopped,
     };
     Some(AgentEventKind::TaskEnded { id, task, status })
 }
@@ -688,7 +731,17 @@ fn parse_line(line: &str) -> Parsed {
                 Some("task_started" | "task_notification")
             ) && v["owned_by_subagent"].as_bool() != Some(true) =>
         {
-            task_event(&v).into_iter().collect()
+            match (task_event(&v), v["task_id"].as_str()) {
+                (Some(event), _) => vec![event],
+                // An end without a tool call may still be that of a task
+                // that started with one.
+                (None, Some(task)) if v["subtype"] == "task_notification" => {
+                    return Parsed::TaskOver {
+                        task: task.to_owned(),
+                    };
+                }
+                (None, _) => Vec::new(),
+            }
         }
         Some("stream_event") => {
             let delta = &v["event"]["delta"];
@@ -899,6 +952,7 @@ pub(crate) mod tests {
             Parsed::Events(e) => e,
             Parsed::Started { .. } => panic!("{line} started a session"),
             Parsed::Replayed { .. } => panic!("{line} is a replay"),
+            Parsed::TaskOver { .. } => panic!("{line} is a task's end"),
         }
     }
 
@@ -1090,11 +1144,23 @@ pub(crate) mod tests {
             ),
             []
         );
+        // An end without a tool call still names its task, which may be
+        // one the turn waits on, and an end without a status is an end.
         assert_eq!(
-            events(
+            parse_line(
                 r#"{"type":"system","subtype":"task_notification","task_id":"b3","status":"completed"}"#
             ),
-            []
+            Parsed::TaskOver { task: "b3".into() }
+        );
+        assert_eq!(
+            events(
+                r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_4"}"#
+            ),
+            [AgentEventKind::TaskEnded {
+                id: "toolu_4".into(),
+                task: "b1".into(),
+                status: TaskStatus::Stopped,
+            }]
         );
         assert_eq!(
             events(

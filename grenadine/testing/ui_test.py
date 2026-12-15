@@ -10409,19 +10409,19 @@ class AgentTest(ServerTestCase):
             )
         )
         expect(count).to_have_text(str(base + 1))
+        # While the task runs, the agent still takes hints.
         follow_up = self.page.get_by_label("Follow-up")
-        expect(follow_up).to_have_attribute(
-            "placeholder",
-            re.compile("^Queue a follow-up for when the background task finishes"),
-        )
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
         expect(self.page.get_by_role("button", name="Stop")).to_be_visible()
 
-        # A follow-up waits for the process, then runs.
+        # A hint goes to the same process, which takes it as a turn of its
+        # own.
         follow_up.fill("after it")
         follow_up.press("Enter")
-        expect(transcript.locator(".turn-prompt").last).to_have_text(
-            "after it", timeout=20_000
-        )
+        hint = transcript.locator(".turn-hint")
+        expect(hint.locator(".turn-hint-label")).to_have_text(["Hint"], timeout=20_000)
+        expect(hint.locator(".turn-prompt")).to_have_text("after it")
+        expect(transcript.locator(".turn-prompt")).to_have_count(2)
         # The task is over, and its row says how it went.
         expect(row.get_by_role("img", name="Succeeded")).to_be_visible()
         expect(row.locator(".spinner")).to_have_count(0)
