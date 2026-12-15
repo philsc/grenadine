@@ -606,14 +606,29 @@ impl Repo {
     /// indentation.
     pub fn diff_patch_id(&self, from: &str, to: &str) -> Result<Option<String>> {
         // diff-tree is plumbing, so the user's diff settings don't apply.
-        let diff = self.git(&[
+        // Read as bytes: a file that isn't UTF-8 still has a patch-id.
+        let args = [
             "diff-tree",
             "-p",
             "--full-index",
             "--no-commit-id",
             from,
             to,
-        ])?;
+        ];
+        let out = self
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let diff = out.stdout;
         let mut child = self
             .command()
             .args(["patch-id", "--verbatim"])
@@ -624,7 +639,7 @@ impl Repo {
         let mut stdin = child.stdin.take().unwrap();
         // patch-id writes only once it has read the diff, so a pipe that
         // fills can't stall it while the diff is written here.
-        let written = stdin.write_all(diff.as_bytes());
+        let written = stdin.write_all(&diff);
         drop(stdin);
         let out = child.wait_with_output()?;
         written?;
@@ -960,6 +975,12 @@ pub(crate) mod tests {
         run(dir, &["checkout", "-q", &r.main]);
         let spaced = commit(dir, "b", " x\n");
         assert_ne!(change, id(&r.main, &spaced));
+        // A file that isn't UTF-8 has one too.
+        std::fs::write(dir.join("latin1"), b"caf\xe9\n").unwrap();
+        run(dir, &["add", "latin1"]);
+        run(dir, &["commit", "-qm", "latin1"]);
+        let latin1 = run(dir, &["rev-parse", "HEAD"]);
+        assert!(id(&spaced, &latin1).is_some());
         assert!(f.clone.diff_patch_id(&r.main, "0000").is_err());
     }
 
