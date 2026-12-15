@@ -647,6 +647,66 @@ impl Repo {
             .filter(|s| !s.is_empty())
     }
 
+    /// The stable patch-id of the diff from `from` to `to`, which is the
+    /// same for two diffs that change the same lines in the same way,
+    /// whatever their line numbers. `None` when they don't differ.
+    /// Whitespace counts: it can change what code does, e.g. Python's
+    /// indentation. `--verbatim` implies `--stable`, whatever the user's
+    /// `patchid.stable`.
+    pub fn diff_patch_id(&self, from: &str, to: &str) -> Result<Option<String>> {
+        // diff-tree is plumbing, so the user's diff settings don't apply.
+        // Read as bytes: a file that isn't UTF-8 still has a patch-id.
+        // `--full-index` is needed: patch-id hashes a binary diff's
+        // `index` line, and abbreviated blob ids could make two different
+        // edits of one binary file look the same.
+        let args = [
+            "diff-tree",
+            "-p",
+            "--full-index",
+            "--no-commit-id",
+            from,
+            to,
+        ];
+        let out = self
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let diff = out.stdout;
+        let mut child = self
+            .command()
+            .args(["patch-id", "--verbatim"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        // patch-id writes only once it has read the diff, so a pipe that
+        // fills can't stall it while the diff is written here.
+        let written = stdin.write_all(&diff);
+        drop(stdin);
+        let out = child.wait_with_output()?;
+        written?;
+        if !out.status.success() {
+            bail!(
+                "git patch-id failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8(out.stdout)?
+            .split_whitespace()
+            .next()
+            .map(str::to_owned))
+    }
+
     /// The refs under `prefix` with the commits they point at.
     pub fn refs(&self, prefix: &str) -> Result<BTreeMap<String, String>> {
         let out = self.git(&["for-each-ref", "--format=%(refname) %(objectname)", prefix])?;
@@ -1032,6 +1092,59 @@ pub(crate) mod tests {
             upstream,
             clone,
         }
+    }
+
+    /// A change made on `base`, the same change rebased onto a newer
+    /// `main`, and a different change on that `main`, in `f`'s clone.
+    pub(crate) struct Rebased {
+        pub base: String,
+        pub change: String,
+        pub main: String,
+        pub rebased: String,
+        pub changed: String,
+    }
+
+    pub(crate) fn rebased(f: &Fixture) -> Rebased {
+        let dir = &f.clone.path;
+        let base = run(dir, &["rev-parse", "HEAD"]);
+        let change = commit(dir, "b", "x\n");
+        run(dir, &["checkout", "-q", &base]);
+        let main = commit(dir, "c", "y\n");
+        run(dir, &["cherry-pick", &change]);
+        let rebased = run(dir, &["rev-parse", "HEAD"]);
+        run(dir, &["checkout", "-q", &main]);
+        let changed = commit(dir, "b", "z\n");
+        Rebased {
+            base,
+            change,
+            main,
+            rebased,
+            changed,
+        }
+    }
+
+    #[test]
+    fn patch_ids_of_diffs() {
+        let f = fixture();
+        let r = rebased(&f);
+        let id = |from: &str, to: &str| f.clone.diff_patch_id(from, to).unwrap();
+        let change = id(&r.base, &r.change);
+        assert!(change.is_some());
+        assert_eq!(change, id(&r.main, &r.rebased));
+        assert_ne!(change, id(&r.main, &r.changed));
+        assert_eq!(id(&r.main, &r.main), None);
+        // A change that differs only in whitespace is another change.
+        let dir = &f.clone.path;
+        run(dir, &["checkout", "-q", &r.main]);
+        let spaced = commit(dir, "b", " x\n");
+        assert_ne!(change, id(&r.main, &spaced));
+        // A file that isn't UTF-8 has one too.
+        std::fs::write(dir.join("latin1"), b"caf\xe9\n").unwrap();
+        run(dir, &["add", "latin1"]);
+        run(dir, &["commit", "-qm", "latin1"]);
+        let latin1 = run(dir, &["rev-parse", "HEAD"]);
+        assert!(id(&spaced, &latin1).is_some());
+        assert!(f.clone.diff_patch_id(&r.main, "0000").is_err());
     }
 
     #[test]
