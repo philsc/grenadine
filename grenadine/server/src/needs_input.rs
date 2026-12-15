@@ -47,6 +47,16 @@ pub fn start(state: &Arc<State>, id: &str, asks: u64) {
     if !state.agents.summaries.load(Ordering::Relaxed) {
         return;
     }
+    // Only interactive sessions whose agent wrote something have a
+    // message to check. One that can't be read is taken as asking.
+    let found = match message(state, id) {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("agent {id}: {e:#}");
+            None
+        }
+    };
     // Something that settled the ask already leaves nothing to check.
     let Some(pending) = state
         .agents
@@ -59,18 +69,14 @@ pub fn start(state: &Arc<State>, id: &str, asks: u64) {
     }
     let (state, id) = (state.clone(), id.to_owned());
     tokio::spawn(async move {
-        let needs_input = match message(&state, &id) {
-            Ok(Some((backend, message))) => run(&state, backend, &input(&message))
+        let needs_input = match found {
+            Some((backend, message)) => run(&state, backend, &input(&message))
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!("checking whether agent {id} needs input: {e:#}");
                     true
                 }),
-            Ok(None) => false,
-            Err(e) => {
-                tracing::warn!("agent {id}: {e:#}");
-                false
-            }
+            None => true,
         };
         // What settled the ask meanwhile has settled the check too.
         let changed = state.agents.if_unsettled(&id, asks, || {
