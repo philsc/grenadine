@@ -5,7 +5,6 @@
 //! syncing or what went wrong.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use grenadine_core::api::{
     AgentSession, AgentStatus, AutoReviewEntry, AutoReviewState, PrKey, SessionKind, SyncPhase,
@@ -175,16 +174,7 @@ pub fn Topbar(
             .unwrap_or(0)
     };
 
-    let now = RwSignal::new((js_sys::Date::now() / 1000.0) as i64);
-    let handle = set_interval_with_handle(
-        move || now.set((js_sys::Date::now() / 1000.0) as i64),
-        Duration::from_secs(30),
-    );
-    on_cleanup(move || {
-        if let Ok(h) = handle {
-            h.clear();
-        }
-    });
+    let clock = crate::timestamps::clock();
 
     // The page each tab last showed decides what it links to; a
     // remembered session that's gone or a draft that's started or was
@@ -238,7 +228,7 @@ pub fn Topbar(
             <span class="topbar-right">
             {move || {
                 let status = updates.sync.get();
-                let at = now.get();
+                let at = clock.now();
                 let error = status.phase == SyncPhase::Idle && status.last_error.is_some();
                 let reviews_paused = status.reviews_paused_until.is_some_and(|t| t > at);
                 // Auto-reviews only wait below 2% of the GraphQL limit, by

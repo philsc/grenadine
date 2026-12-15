@@ -515,6 +515,12 @@ fn local_fields(secs: i64) -> (i64, i64, i64, i64, i64) {
     }
 }
 
+/// The local (year, month, day) `secs` falls on.
+pub(crate) fn local_date(secs: i64) -> (i64, i64, i64) {
+    let (y, m, d, ..) = local_fields(secs);
+    (y, m, d)
+}
+
 /// A compact local "10:34" for `then_secs`, prefixed with the date when
 /// it isn't on `now_secs`' local day: "Nov 9, 10:34" in the same year,
 /// "2025-11-09 10:34" in a different one.

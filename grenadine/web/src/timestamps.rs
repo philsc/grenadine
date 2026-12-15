@@ -50,9 +50,21 @@ pub fn signal() -> RwSignal<Timestamps> {
 }
 
 /// The app's clock in Unix seconds, ticking so that relative times stay
-/// fresh and all tick together.
+/// fresh and all tick together. `day` is the local date it's on, so
+/// absolute times, which only change when the day does, can follow that
+/// instead of every tick.
 #[derive(Clone, Copy)]
-pub(crate) struct Clock(RwSignal<i64>);
+pub(crate) struct Clock {
+    now: RwSignal<i64>,
+    day: Memo<(i64, i64, i64)>,
+}
+
+impl Clock {
+    /// The current Unix seconds, tracked, so a caller re-runs on each tick.
+    pub(crate) fn now(self) -> i64 {
+        self.now.get()
+    }
+}
 
 fn now_secs() -> i64 {
     (js_sys::Date::now() / 1000.0) as i64
@@ -67,7 +79,13 @@ pub(crate) fn provide_clock() {
             h.clear();
         }
     });
-    provide_context(Clock(now));
+    let day = Memo::new(move |_| crate::local_date(now.get()));
+    provide_context(Clock { now, day });
+}
+
+/// The app's clock that `provide_clock` started.
+pub(crate) fn clock() -> Clock {
+    expect_context::<Clock>()
 }
 
 /// `secs` as `choice` words it at `now`.
@@ -79,13 +97,22 @@ fn format(choice: Timestamps, now: i64, secs: i64) -> String {
 }
 
 /// `secs` (Unix seconds) as the Timestamps setting words it, following
-/// the setting and the app's clock.
+/// the setting and the app's clock. Relative times follow every tick;
+/// absolute ones only the day, so a long transcript's times don't all
+/// re-render every 30 s for nothing.
 pub(crate) fn text(secs: i64) -> impl Fn() -> String + Clone + Send + Sync + 'static {
     let clock = use_context::<Clock>();
     let choice = use_context::<GlobalSettings>().map(|s| s.timestamps);
     move || {
-        let now = clock.map_or_else(now_secs, |c| c.0.get());
         let choice = choice.map_or(Timestamps::Relative, |c| c.get());
+        let now = match (clock, choice) {
+            (None, _) => now_secs(),
+            (Some(c), Timestamps::Relative) => c.now.get(),
+            (Some(c), Timestamps::Absolute) => {
+                c.day.track();
+                c.now.get_untracked()
+            }
+        };
         format(choice, now, secs)
     }
 }
