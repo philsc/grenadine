@@ -7,11 +7,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use grenadine_core::api::{
-    AgentBackend, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession, AgentStatus,
-    AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings, Inbox,
-    InboxEdit, Landed, Person, PrDetail, PrKey, PrSummary, RepoSettings, ReviewComment,
-    ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts, Version,
-    VersionKind, leading_command,
+    AgentBackend, AgentDot, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession,
+    AgentStatus, AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings,
+    Inbox, InboxEdit, Landed, Person, PrAgentDots, PrDetail, PrKey, PrSummary, RepoSettings,
+    ReviewComment, ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts,
+    Version, VersionKind, leading_command,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -1689,6 +1689,47 @@ impl Db {
                 known.then_some(session)
             })
             .collect())
+    }
+
+    /// The sessions associated with each PR, as `pr_agents` has them, for
+    /// every PR that has any; PRs in key order, sessions oldest first.
+    /// Unlike `pr_agents`, sessions with a backend or cost unit this build
+    /// doesn't know are kept: a dot doesn't run them.
+    pub fn inbox_agents(&self) -> Result<Vec<PrAgentDots>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.repo, p.number, a.id, COALESCE(a.summary, a.title), a.status,
+                    a.needs_input
+             FROM agent_prs p JOIN agents a ON a.id = p.agent_id
+             WHERE a.kind = 'interactive' AND a.repo = p.repo
+             ORDER BY p.repo, p.number, a.created_at ASC, a.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                PrKey {
+                    repo: r.get(0)?,
+                    number: r.get(1)?,
+                },
+                AgentDot {
+                    id: r.get(2)?,
+                    name: r.get(3)?,
+                    status: parse_status(&r.get::<_, String>(4)?),
+                    needs_input: r.get(5)?,
+                },
+            ))
+        })?;
+        let mut out: Vec<PrAgentDots> = Vec::new();
+        for row in rows {
+            let (key, dot) = row?;
+            match out.last_mut() {
+                Some(last) if last.key == key => last.agents.push(dot),
+                _ => out.push(PrAgentDots {
+                    key,
+                    agents: vec![dot],
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// Every agent session, newest first, with whether this build knows

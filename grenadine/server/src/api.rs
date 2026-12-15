@@ -18,9 +18,9 @@ use grenadine_core::api::{
     AutoMerge, AutoReviewDetail, AutoReviewEntry, BlobsRequest, BlobsResponse, Changes,
     CleanupState, DictationInfo, EditPr, Enqueue, GENERAL, GlobalSettings, InboxEdit, InboxWithPrs,
     MERGE_POLL_LIMIT, MergeProgress, MergeRequest, MergeStatus, Merged, NewAgent,
-    NewCleanupSession, NewComment, NewReply, NewThread, PING, PermissionMode, PrDetail, PrKey,
-    PrMissing, RepoSettings, ReviewerCandidates, ReviewerChange, ServerEvent, Side, SubmitReview,
-    WorktreeChanges, WrapUp, WriteHandoff, submit_blocker,
+    NewCleanupSession, NewComment, NewReply, NewThread, PING, PermissionMode, PrAgentDots,
+    PrDetail, PrKey, PrMissing, RepoSettings, ReviewerCandidates, ReviewerChange, ServerEvent,
+    Side, SubmitReview, WorktreeChanges, WrapUp, WriteHandoff, submit_blocker,
 };
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -111,6 +111,7 @@ fn api_routes() -> Router<Arc<State>> {
             get(merge_progress),
         )
         .route("/api/pr/{owner}/{name}/{number}/agents", get(pr_agents))
+        .route("/api/inbox-agents", get(inbox_agents))
         .route(
             "/api/pr/{owner}/{name}/{number}/auto-reviews",
             get(pr_auto_reviews).post(ask_auto_review),
@@ -1605,6 +1606,12 @@ async fn pr_agents(
     Ok(Json(sessions))
 }
 
+/// The sessions associated with each PR that has any, for the inbox
+/// rows.
+async fn inbox_agents(AxState(state): St) -> ApiResult<Json<Vec<PrAgentDots>>> {
+    Ok(Json(state.db.inbox_agents()?))
+}
+
 /// The PRs the session started from or opened, as of the last poll.
 async fn agent_prs(AxState(state): St, Path(id): Path<String>) -> ApiResult<Response> {
     if find_agent(&state, &id)?.is_none() {
@@ -2836,6 +2843,98 @@ mod tests {
         assert_eq!(ids, [opened, started]);
         let Json(list) = get(8).await.map_err(|e| e.0).unwrap();
         assert!(list.is_empty());
+    }
+
+    /// The inbox's dots are each PR's `pr_agents`, grouped by PR; PRs
+    /// without any are left out.
+    #[tokio::test]
+    async fn inbox_agents_are_each_prs_sessions() {
+        use grenadine_core::api::{AgentDot, SessionKind};
+        let state = crate::sync::test_state();
+        let key = |repo: &str, number| PrKey {
+            repo: repo.into(),
+            number,
+        };
+        let add = |id: &str, repo: &str, session: AgentSession, prs: &[PrKey]| {
+            state
+                .db
+                .create_agent(&AgentSession {
+                    id: id.into(),
+                    repo: repo.into(),
+                    ..session
+                })
+                .unwrap();
+            for pr in prs {
+                state.db.add_agent_pr(id, pr, "OPEN").unwrap();
+            }
+        };
+        let base = AgentSession::fixture("", "");
+        add(
+            "working",
+            "o/n",
+            AgentSession {
+                status: AgentStatus::Running,
+                title: "Fix it".into(),
+                created_at: 1,
+                ..base.clone()
+            },
+            &[key("o/n", 7), key("o/n", 8)],
+        );
+        add(
+            "asking",
+            "o/n",
+            AgentSession {
+                title: "ask".into(),
+                created_at: 2,
+                ..base.clone()
+            },
+            &[key("o/n", 7)],
+        );
+        state
+            .db
+            .set_agent_summary("asking", "Ask about it")
+            .unwrap();
+        state.db.set_agent_needs_input("asking", true).unwrap();
+        // An auto-review, and a session in another repository that names
+        // the PR, aren't the PR's agents.
+        add(
+            "review",
+            "o/n",
+            AgentSession {
+                kind: SessionKind::AutoReview,
+                ..base.clone()
+            },
+            &[key("o/n", 9)],
+        );
+        add("elsewhere", "x/y", base.clone(), &[key("o/n", 9)]);
+        add("unrelated", "o/n", base, &[]);
+
+        let Json(list) = inbox_agents(AxState(state.clone()))
+            .await
+            .map_err(|e| e.0)
+            .unwrap();
+        let dot = |id: &str, name: &str, status, needs_input| AgentDot {
+            id: id.into(),
+            name: name.into(),
+            status,
+            needs_input,
+        };
+        assert_eq!(
+            list,
+            [
+                PrAgentDots {
+                    key: key("o/n", 7),
+                    agents: vec![
+                        dot("working", "Fix it", AgentStatus::Running, false),
+                        dot("asking", "Ask about it", AgentStatus::Idle, true),
+                    ],
+                },
+                PrAgentDots {
+                    key: key("o/n", 8),
+                    agents: vec![dot("working", "Fix it", AgentStatus::Running, false)],
+                },
+            ]
+        );
     }
 
     async fn body(response: Response) -> String {

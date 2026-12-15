@@ -515,8 +515,9 @@ input[type="text"] {
   padding: 5px 8px 5px 30px;
   pointer-events: none;
 }
-/* The icon sits above the row's overlay link. */
+/* The icons sit above the row's overlay link. */
 .pr-item-body .gh-link,
+.pr-item-body .agent-dot,
 .agent-item-body .gh-link {
   position: relative;
   z-index: 1;
@@ -551,6 +552,24 @@ input[type="text"] {
   gap: 8px;
   font-size: 12px;
   color: var(--fg-muted);
+}
+/* The PR's agents, one dot each; a PR nobody works on has none. */
+.agent-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.agent-dot {
+  display: inline-flex;
+  /* Bigger than the dot, to be easier to hit. */
+  padding: 3px;
+  border-radius: 50%;
+}
+.agent-dot:hover {
+  background: var(--border);
+}
+.agent-dots-more {
+  margin-left: 2px;
 }
 .pr-status .threads,
 .pr-status .review,
@@ -2970,8 +2989,10 @@ body.resizing-sidebar * {
   min-width: 0;
   overflow: hidden;
 }
-/* The session's status as a dot, coloured like its badge. */
-.pr-agents-tab .agent-status {
+/* The session's status as a dot, coloured like its badge, in the PR
+   page's agent tabs and in inbox rows. */
+.pr-agents-tab .agent-status,
+.agent-dot .agent-status {
   flex: none;
   width: 8px;
   height: 8px;
@@ -2980,15 +3001,18 @@ body.resizing-sidebar * {
   font-size: 0;
   border-radius: 50%;
 }
-.pr-agents-tab .agent-status.running {
+.pr-agents-tab .agent-status.running,
+.agent-dot .agent-status.running {
   background: var(--accent);
   animation: pulse 1.2s ease-in-out infinite;
 }
-.pr-agents-tab .agent-status.running::before {
+.pr-agents-tab .agent-status.running::before,
+.agent-dot .agent-status.running::before {
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .pr-agents-tab .agent-status.running {
+  .pr-agents-tab .agent-status.running,
+  .agent-dot .agent-status.running {
     animation: none;
   }
 }
