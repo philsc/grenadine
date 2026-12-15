@@ -591,6 +591,20 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE auto_reviews ADD COLUMN base TEXT;
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- Whether each session's last message asks the user for something;
+    -- see api::AgentSession::needs_input.
+    ALTER TABLE agents ADD COLUMN needs_input INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- Whether a check of whether the session needs input is running; see
+    -- Db::fail_open_needs_input_checks.
+    ALTER TABLE agents ADD COLUMN needs_input_check INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -1803,6 +1817,70 @@ impl Db {
         Ok(())
     }
 
+    /// Records whether the session's last message asks the user for
+    /// something. Returns whether that changed anything.
+    /// Settles any check that is still running, too.
+    pub fn set_agent_needs_input(&self, id: &str, needs_input: bool) -> Result<bool> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE agents SET needs_input_check = 0 WHERE id = ? AND needs_input_check",
+            [id],
+        )?;
+        let changed = conn.execute(
+            "UPDATE agents SET needs_input = ?1 WHERE id = ?2 AND needs_input != ?1",
+            params![needs_input, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records whether a check of whether the session needs input is
+    /// running.
+    pub fn set_agent_needs_input_check(&self, id: &str, running: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input_check = ? WHERE id = ?",
+            params![running, id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks the sessions whose check was still running when the server
+    /// stopped as needing input, as a check that fails does: better to
+    /// show a session that doesn't wait than to hide one that does.
+    pub fn fail_open_needs_input_checks(&self) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input = 1, needs_input_check = 0 WHERE needs_input_check",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The last block of text the agent wrote since the session's last
+    /// prompt or delivered hint, if it wrote any. A text from before a
+    /// hint isn't the last message: the hint may have answered it.
+    pub fn last_agent_text(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        // Only the last text, prompt or delivered hint decides, so only
+        // that row is read and parsed. Events are stored with their kind
+        // as the only key.
+        let event: Option<String> = conn
+            .query_row(
+                r#"SELECT event FROM agent_events WHERE agent_id = ?
+                 AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%'
+                      OR event LIKE '{"hint_delivered":%')
+                 ORDER BY seq DESC LIMIT 1"#,
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str(&event)? {
+            AgentEventKind::Text(text) => Some(text),
+            _ => None,
+        })
+    }
+
     pub fn set_agent_summary(&self, id: &str, summary: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE agents SET summary = ? WHERE id = ?",
@@ -2665,7 +2743,7 @@ const AGENT_COLUMNS: &str = "id, backend, repo, pr_number, title, branch, worktr
      (SELECT COUNT(*) FROM agent_prs p \
       WHERE p.agent_id = agents.id AND p.state = 'OPEN' AND NOT p.conflicting \
       AND NOT p.queued AND p.ci = 'failing'), \
-     kind, draft_id, handed_off_from, terminal_only";
+     kind, draft_id, handed_off_from, terminal_only, needs_input";
 
 /// The session in `r`, and whether this build knows its backend and cost
 /// unit; unknown ones read as the defaults.
@@ -2705,6 +2783,7 @@ fn agent_from_row_unchecked(r: &rusqlite::Row) -> rusqlite::Result<(AgentSession
         draft: r.get(23)?,
         handed_off_from: r.get(24)?,
         terminal_only: r.get(25)?,
+        needs_input: r.get(26)?,
     };
     Ok((session, known))
 }
@@ -3949,6 +4028,56 @@ mod tests {
         let mut dup = agent("c", AgentStatus::Idle);
         dup.draft = Some("d1".into());
         assert!(db.create_agent(&dup).is_err());
+    }
+
+    /// Whether a session needs input is kept, and its last message is
+    /// the agent's last text since the last prompt.
+    #[test]
+    fn needs_input_and_last_text_round_trip() {
+        let db = Db::in_memory();
+        let a = AgentSession {
+            pr: None,
+            ..agent("a", AgentStatus::Idle)
+        };
+        db.create_agent(&a).unwrap();
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", true).unwrap());
+        assert!(!db.set_agent_needs_input("a", true).unwrap());
+        assert!(db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", false).unwrap());
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+        assert!(!db.set_agent_needs_input("missing", true).unwrap());
+
+        // A check the server stopped during marks the session once it's
+        // back; setting the mark settles a check.
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", false).unwrap());
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.set_agent_needs_input("a", false).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        let add = |kind| db.append_agent_event("a", &kind, 0).unwrap();
+        add(AgentEventKind::Prompt("go".into()));
+        add(AgentEventKind::Text("First".into()));
+        add(AgentEventKind::Text("Second".into()));
+        add(AgentEventKind::Thinking("Hm".into()));
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Second"));
+        // A turn that wrote nothing has no last message.
+        add(AgentEventKind::Prompt("again".into()));
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        // Nor does one whose text came only before a delivered hint; a
+        // dropped hint never reached the agent.
+        add(AgentEventKind::Text("Third".into()));
+        add(AgentEventKind::HintDropped { id: "h1".into() });
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Third"));
+        add(AgentEventKind::HintDelivered { id: "h2".into() });
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        add(AgentEventKind::Text("Fourth".into()));
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Fourth"));
     }
 
     #[test]

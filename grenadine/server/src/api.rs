@@ -184,6 +184,10 @@ fn api_routes() -> Router<Arc<State>> {
             "/api/agents/{id}/approvals",
             post(approve).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
         )
+        .route(
+            "/api/agents/{id}/needs-input",
+            axum::routing::delete(clear_needs_input),
+        )
         .route("/api/agents/{id}/wrap-up", post(wrap_up_agent))
         .route("/api/agents/{id}/handoff", post(write_handoff))
         .route(
@@ -1908,6 +1912,16 @@ async fn interrupt_agent(AxState(state): St, Path(id): Path<String>) -> ApiResul
         return Ok(StatusCode::NOT_FOUND);
     }
     agent::interrupt(&state, &id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Marks the session as not waiting for the user, when the user says
+/// that what its agent last asked is done with.
+async fn clear_needs_input(AxState(state): St, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    if find_agent(&state, &id)?.is_none() {
+        return Ok(StatusCode::NOT_FOUND);
+    }
+    crate::needs_input::clear(&state, &id);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -47,7 +47,7 @@ impl Devin {
     /// The model `kind` of job runs on.
     fn job_model(&self, kind: JobKind) -> &str {
         match kind {
-            JobKind::Summary | JobKind::Scan => &self.config.job_model,
+            JobKind::Summary | JobKind::Scan | JobKind::NeedsInput => &self.config.job_model,
             JobKind::Prune | JobKind::Handoff => &self.config.prune_model,
         }
     }
