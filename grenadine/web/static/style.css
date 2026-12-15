@@ -571,6 +571,10 @@ input[type="text"] {
 .agent-dots-more {
   margin-left: 2px;
 }
+/* Takes the pointer, so its tooltip naming the hidden sessions shows. */
+.pr-item-body .agent-dots-more {
+  pointer-events: auto;
+}
 .pr-status .threads,
 .pr-status .review,
 .pr-status .ci {

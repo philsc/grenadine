@@ -9044,6 +9044,15 @@ class AgentTest(ServerTestCase):
         # The rest are a count that names them.
         expect(more).to_have_text("+1")
         expect(more).to_have_attribute("title", re.compile(r"say 3: idle$"))
+        # The pointer reaches the count, not the row's link, so its
+        # tooltip shows.
+        more.hover()
+        box = more.bounding_box()
+        assert box is not None
+        assert more.evaluate(
+            "(el, [x, y]) => el.contains(document.elementFromPoint(x, y))",
+            [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2],
+        )
 
     def hold_pr_sessions(self) -> tuple[list[Route], Callable[[], None]]:
         """Stashes the routes of the requests for the PR's sessions; calling
