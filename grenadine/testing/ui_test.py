@@ -10632,6 +10632,8 @@ class AutoReviewTest(ServerTestCase):
     ANTIGRAVITY_REPO = "test/antigravity"
     # Reviews are only asked for from the PRs' pages.
     MANUAL_REPO = "test/manual"
+    # Reviews again after new pushes.
+    REREVIEW_REPO = "test/rereview"
     REPOS: ClassVar[list[str]] = [
         scenarios.REPO,
         QUIET_REPO,
@@ -10639,6 +10641,7 @@ class AutoReviewTest(ServerTestCase):
         DEVIN_REPO,
         ANTIGRAVITY_REPO,
         MANUAL_REPO,
+        REREVIEW_REPO,
     ]
     POLL_INTERVAL: ClassVar[int] = 1
 
@@ -11041,6 +11044,37 @@ class AutoReviewTest(ServerTestCase):
         self.page.once("dialog", lambda dialog: dialog.accept())
         self.page.get_by_role("button", name="Delete", exact=True).click()
         expect(self.page).to_have_url(re.compile(r"#/auto-reviews$"))
+
+    def test_a_rebase_isnt_reviewed_again(self) -> None:
+        dialog = self.settings(self.REREVIEW_REPO)
+        dialog.get_by_label("Review again after new pushes").check()
+        dialog.get_by_role("button", name="Save").click()
+        expect(dialog).to_have_count(0)
+        pr = self.open_pr(self.REREVIEW_REPO, "Rebased change")
+        reviewed = pr.head_oid
+        self.page.goto(self.url + "#/auto-reviews")
+        entry = self.review_entry("Rebased change")
+        expect(entry.locator(".agent-status")).to_have_text("posted", timeout=60_000)
+
+        # Rebased onto a newer main, it changes what it did.
+        repo = self.gh.repo(self.REREVIEW_REPO)
+        repo.checkout("main")
+        repo.commit("Elsewhere", {"elsewhere.txt": "elsewhere"})
+        repo.push("main")
+        repo.checkout(pr.head)
+        repo.rebase("main")
+        repo.push(pr.head)
+        expect(entry).to_have_count(2, timeout=30_000)
+        skipped = entry.first
+        expect(skipped.locator(".agent-status")).to_have_text("skipped")
+        meta = skipped.locator(".agent-meta")
+        expect(meta).to_contain_text(pr.head_oid[:8])
+        expect(meta).to_contain_text(f"same changes as {reviewed[:8]}")
+        self.assertEqual(len(pr.issue_comments), 1)
+        skipped.locator("a.agent-item").click()
+        expect(self.page.locator(".agent-page")).to_contain_text(
+            "No session ran: the PR changes what it did at an earlier reviewed commit"
+        )
 
     def test_a_review_that_posts_when_asked_again(self) -> None:
         pr = self.open_pr(scenarios.REPO, "Retried change")

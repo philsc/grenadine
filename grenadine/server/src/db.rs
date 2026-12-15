@@ -577,6 +577,22 @@ const MIGRATIONS: &[Migration] = &[
     ),
     Migration::Sql(
         r#"
+    -- For a skipped review, the earlier reviewed head whose changes are
+    -- the same as this one's.
+    ALTER TABLE auto_reviews ADD COLUMN same_as TEXT;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- The merge-base the PR's changes at head_oid were taken from when
+    -- it was reviewed or skipped. A later sync recomputes the version's
+    -- merge-base against the target branch's tip then, which for a PR
+    -- stacked on another one moves when the stack is restacked.
+    ALTER TABLE auto_reviews ADD COLUMN base TEXT;
+"#,
+    ),
+    Migration::Sql(
+        r#"
     -- Whether each session's last message asks the user for something;
     -- see api::AgentSession::needs_input.
     ALTER TABLE agents ADD COLUMN needs_input INTEGER NOT NULL DEFAULT 0;
@@ -2240,6 +2256,53 @@ impl Db {
         Ok((n > 0).then(|| conn.last_insert_rowid()))
     }
 
+    /// Records that `key` at `head_oid`, whose changes are taken from
+    /// `base`, needs no review, since its changes are the same as at
+    /// `same_as`, which was reviewed. Returns its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn skip_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        base: &str,
+        title: &str,
+        url: &str,
+        same_as: &str,
+        now: i64,
+    ) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO auto_reviews (repo, number, head_oid, base, title, url, state,
+                                       started_at, finished_at, same_as)
+             VALUES (?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?)",
+            params![
+                key.repo, key.number, head_oid, base, title, url, now, now, same_as
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Records that the review `id` takes the PR's changes from `base`.
+    pub fn set_auto_review_base(&self, id: i64, base: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE auto_reviews SET base = ? WHERE id = ?",
+            params![base, id],
+        )?;
+        Ok(())
+    }
+
+    /// The merge-base the review `id` took the PR's changes from, if
+    /// it's known.
+    pub fn auto_review_base(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT base FROM auto_reviews WHERE id = ?", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
     /// The queued reviews, oldest first.
     pub fn queued_auto_reviews(&self) -> Result<Vec<AutoReviewEntry>> {
         let conn = self.conn();
@@ -2724,7 +2787,7 @@ fn agent_from_row_unchecked(r: &rusqlite::Row) -> rusqlite::Result<(AgentSession
 
 const AUTO_REVIEW_COLUMNS: &str = "r.id, r.repo, r.number, r.title, r.url, r.head_oid, r.state, \
      r.agent_id, a.status, r.started_at, r.finished_at, COALESCE(a.cost, r.cost), \
-     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual \
+     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual, r.same_as \
      FROM auto_reviews r LEFT JOIN agents a ON a.id = r.agent_id";
 
 fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> {
@@ -2746,6 +2809,7 @@ fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> 
         cost_unit: CostUnit::parse(&r.get::<_, String>(12)?).unwrap_or_default(),
         error: r.get(13)?,
         manual: r.get(14)?,
+        same_as: r.get(15)?,
     })
 }
 
@@ -2757,6 +2821,7 @@ fn auto_review_state_str(s: AutoReviewState) -> &'static str {
         AutoReviewState::Unposted => "unposted",
         AutoReviewState::Failed => "failed",
         AutoReviewState::Cancelled => "cancelled",
+        AutoReviewState::Skipped => "skipped",
     }
 }
 
@@ -2767,6 +2832,7 @@ fn parse_auto_review_state(s: &str) -> AutoReviewState {
         "posted" => AutoReviewState::Posted,
         "unposted" => AutoReviewState::Unposted,
         "cancelled" => AutoReviewState::Cancelled,
+        "skipped" => AutoReviewState::Skipped,
         _ => AutoReviewState::Failed,
     }
 }

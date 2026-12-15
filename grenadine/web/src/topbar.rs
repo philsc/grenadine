@@ -113,7 +113,8 @@ fn reviews_waiting(reviews: &[AutoReviewEntry]) -> usize {
                     AutoReviewState::Queued
                     | AutoReviewState::Running
                     | AutoReviewState::Posted
-                    | AutoReviewState::Cancelled => false,
+                    | AutoReviewState::Cancelled
+                    | AutoReviewState::Skipped => false,
                 }
         })
         .count()
@@ -410,6 +411,7 @@ mod tests {
             cost: 0.0,
             cost_unit: CostUnit::Usd,
             error: None,
+            same_as: None,
         }
     }
 

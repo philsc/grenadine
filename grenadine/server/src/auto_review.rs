@@ -17,8 +17,8 @@
 //! than `MAX_RUNNING` reviews run, before the poller starts any. A PR has
 //! at most one review queued or running at a time.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -40,6 +40,31 @@ const MAX_RUNNING: usize = 3;
 /// Held while reviews start, so that the poller and the queue don't
 /// both start one when only one more may run.
 static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The pairs of ranges, as `[repo, old base, old head, new base, new
+/// head]`, that `same_changes` found to change different things. Their
+/// diffs can't change, so a PR waiting for a free slot or for a pause to
+/// end isn't diffed again on every poll.
+static DIFFERENT: Mutex<BTreeSet<[String; 5]>> = Mutex::new(BTreeSet::new());
+
+/// The pairs of ranges, keyed like `DIFFERENT`, whose comparison failed
+/// and was warned about. They're compared again, as an error may pass,
+/// but a lasting one, e.g. a git too old for `patch-id --verbatim`,
+/// is logged at debug from then on instead of on every poll.
+static WARNED: Mutex<BTreeSet<[String; 5]>> = Mutex::new(BTreeSet::new());
+
+/// How many pairs `DIFFERENT` or `WARNED` holds before it's emptied.
+const MAX_DIFFERENT: usize = 1000;
+
+/// Adds `pair` to `set`, emptying it first when it's full. Whether
+/// `pair` is new.
+fn remember(set: &Mutex<BTreeSet<[String; 5]>>, pair: [String; 5]) -> bool {
+    let mut set = set.lock().unwrap();
+    if set.len() >= MAX_DIFFERENT && !set.contains(&pair) {
+        set.clear();
+    }
+    set.insert(pair)
+}
 
 /// How long the rows of finished reviews are kept.
 const KEEP: i64 = 30 * 24 * 60 * 60;
@@ -461,6 +486,161 @@ fn due(
     wanted && hit.state == "OPEN" && new && !reviewed && !busy && running < MAX_RUNNING
 }
 
+/// The latest review of `reviews`, newest first, that a review of
+/// `head` could be skipped for: one that posted, or was itself skipped
+/// for one that did, at another head.
+fn reviewed_head<'a>(reviews: &'a [AutoReviewEntry], head: &str) -> Option<&'a AutoReviewEntry> {
+    reviews
+        .iter()
+        .find(|r| matches!(r.state, AutoReviewState::Posted | AutoReviewState::Skipped))
+        .filter(|r| r.head_oid != head)
+}
+
+/// The merge-base and commit of the version of `detail` at `sha`: the
+/// diff between them is what the PR changed at that version.
+fn version_range(detail: &PrDetail, sha: &str) -> Option<(String, String)> {
+    detail
+        .versions
+        .iter()
+        .rev()
+        .find(|v| v.sha == sha && !v.missing)
+        .and_then(|v| Some((v.merge_base.clone()?, v.sha.clone())))
+}
+
+/// Whether the commit of `detail`'s latest version at `sha` is gone, as
+/// a sync found it. A head that no version has isn't known to be gone.
+fn gone(detail: &PrDetail, sha: &str) -> bool {
+    detail
+        .versions
+        .iter()
+        .rev()
+        .find(|v| v.sha == sha)
+        .is_some_and(|v| v.missing)
+}
+
+/// An earlier review of `key` whose changes are the same as those at
+/// `head`, e.g. because `head` is that review's head rebased: the head
+/// whose review posted, and the merge-base `head`'s changes are taken
+/// from. `None` when there's none, or when it can't be told: the review
+/// then runs.
+///
+/// Only the PR's own diff counts, not the code it's based on. When a PR
+/// stacked on another one is restacked after its parent was amended, its
+/// diff usually stays the same, so it's skipped; the parent gets its own
+/// review.
+async fn same_changes(
+    state: &State,
+    key: &PrKey,
+    head: &str,
+    detail: &PrDetail,
+    reviews: &[AutoReviewEntry],
+) -> Option<(String, String)> {
+    let reviewed = reviewed_head(reviews, head)?;
+    let reviewed_head = reviewed.head_oid.as_str();
+    // The range the review saw. The version's merge-base is recomputed
+    // against the target branch's tip on every sync, so for a PR stacked
+    // on another one it moves when the stack is restacked; reviews that
+    // didn't record theirs fall back to it.
+    // A reviewed head whose commit is gone can't be diffed until a fetch
+    // brings it back, so git isn't run, and warns, on every poll.
+    let old = match state.db.auto_review_base(reviewed.id) {
+        Ok(Some(_)) if gone(detail, reviewed_head) => None,
+        Ok(Some(base)) => Some((base, reviewed_head.to_owned())),
+        Ok(None) => version_range(detail, reviewed_head),
+        Err(e) => {
+            tracing::warn!("{}#{}: {e:#}", key.repo, key.number);
+            None
+        }
+    };
+    let Some((old, new)) = old.zip(version_range(detail, head)) else {
+        // Logged at debug: a waiting PR gets here on every poll.
+        tracing::debug!(
+            "{}#{}: can't compare {head} with the reviewed {reviewed_head}: a version is missing",
+            key.repo,
+            key.number
+        );
+        return None;
+    };
+    let pair = [
+        key.repo.clone(),
+        old.0.clone(),
+        old.1.clone(),
+        new.0.clone(),
+        new.1.clone(),
+    ];
+    if DIFFERENT.lock().unwrap().contains(&pair) {
+        return None;
+    }
+    let repo = state.repos.get(&key.repo)?.repo.clone();
+    let base = new.0.clone();
+    let compared = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let old = repo.diff_patch_id(&old.0, &old.1)?;
+        let new = repo.diff_patch_id(&new.0, &new.1)?;
+        Ok(old.is_some() && old == new)
+    })
+    .await;
+    if let Ok(Ok(false)) = compared {
+        remember(&DIFFERENT, pair.clone());
+    }
+    match compared {
+        // Point at the head whose review posted, not at one skipped for it.
+        Ok(Ok(true)) => Some((
+            reviewed
+                .same_as
+                .as_deref()
+                .unwrap_or(reviewed_head)
+                .to_owned(),
+            base,
+        )),
+        Ok(Ok(false)) => None,
+        Ok(Err(e)) => {
+            if remember(&WARNED, pair) {
+                tracing::warn!(
+                    "{}#{}: can't compare {head} with the reviewed {reviewed_head}: {e:#}",
+                    key.repo,
+                    key.number
+                );
+            } else {
+                tracing::debug!(
+                    "{}#{}: still can't compare {head} with the reviewed {reviewed_head}: {e:#}",
+                    key.repo,
+                    key.number
+                );
+            }
+            None
+        }
+        Err(e) => {
+            tracing::warn!("{}#{}: {e}", key.repo, key.number);
+            None
+        }
+    }
+}
+
+/// Records that `hit`, whose changes are taken from `base`, needs no
+/// review, as its changes are the same as at `same_as`.
+fn skip(state: &State, hit: &Candidate, detail: &PrDetail, same_as: &str, base: &str) {
+    let key = &hit.key;
+    tracing::info!(
+        "{}#{}: skipping the review of {}, which changes what {same_as} did",
+        key.repo,
+        key.number,
+        hit.head_oid
+    );
+    let skipped = state.db.skip_auto_review(
+        key,
+        &hit.head_oid,
+        base,
+        &detail.summary.title,
+        &detail.summary.url,
+        same_as,
+        agent::now(),
+    );
+    match skipped {
+        Ok(_) => state.send(ServerEvent::AutoReviewsChanged),
+        Err(e) => tracing::warn!("{}#{}: can't record a review: {e:#}", key.repo, key.number),
+    }
+}
+
 /// The commit a session on the PR would start from, as `add_worktree`
 /// picks it.
 fn synced_head(detail: &PrDetail) -> Option<&str> {
@@ -496,9 +676,11 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
     if let Err(e) = start_queued_locked(state).await {
         tracing::warn!("can't start the queued reviews: {e:#}");
     }
-    if let Some(until) = state.github.reviews_paused_until() {
+    // A paused review still gets skipped when it can be: that compares
+    // stored versions and calls no GitHub API.
+    let paused = state.github.reviews_paused_until();
+    if let Some(until) = paused {
         tracing::debug!("reviews wait for GitHub's rate limit until {until}");
-        return;
     }
     let mut running = match running(&state.db) {
         Ok(n) => n,
@@ -510,7 +692,7 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
     let mut settings = BTreeMap::new();
     for hit in hits {
         let key = &hit.key;
-        let checked = (|| -> Result<Option<(RepoSettings, PrDetail)>> {
+        let checked = (|| -> Result<Option<(RepoSettings, PrDetail, Vec<AutoReviewEntry>)>> {
             let s = match settings.get(&key.repo) {
                 Some(s) => s,
                 None => settings
@@ -521,7 +703,9 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                 return Ok(None);
             };
             let reviews = state.db.auto_reviews_of(key)?;
-            if !due(hit, s, github::unix(&created_at)?, &reviews, running) {
+            // Whether a session can start is checked below, as a skip
+            // needs none.
+            if !due(hit, s, github::unix(&created_at)?, &reviews, 0) {
                 return Ok(None);
             }
             // A sync that failed or is behind the search waits for the
@@ -530,10 +714,20 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                 .db
                 .pr(key)?
                 .filter(|d| synced_head(d) == Some(hit.head_oid.as_str()))
-                .map(|d| (s.clone(), d)))
+                .map(|d| (s.clone(), d, reviews)))
         })();
         match checked {
-            Ok(Some((s, detail))) => {
+            Ok(Some((s, detail, reviews))) => {
+                if s.rereview_on_push
+                    && let Some((same_as, base)) =
+                        same_changes(state, key, &hit.head_oid, &detail, &reviews).await
+                {
+                    skip(state, hit, &detail, &same_as, &base);
+                    continue;
+                }
+                if paused.is_some() || running >= MAX_RUNNING {
+                    continue;
+                }
                 if start(state, hit, &s, &detail).await {
                     running += 1;
                 }
@@ -821,6 +1015,13 @@ async fn launch(
         return false;
     }
     tracing::info!("{}#{}: starting a review of {head}", key.repo, key.number);
+    // What the session takes as the PR's changes, for comparing a later
+    // head with.
+    if let Some((base, _)) = version_range(detail, head)
+        && let Err(e) = state.db.set_auto_review_base(id, &base)
+    {
+        tracing::warn!("{}#{}: can't record a review: {e:#}", key.repo, key.number);
+    }
     let req = NewAgent {
         terminal_only: false,
         backend: settings.review_backend,
@@ -1181,6 +1382,7 @@ mod tests {
             cost: 0.0,
             cost_unit: CostUnit::Usd,
             error: None,
+            same_as: None,
         }
     }
 
@@ -2325,6 +2527,29 @@ sleep 30
         author: &str,
         pr_state: &str,
     ) {
+        let version = Version {
+            number: 1,
+            sha: synced.into(),
+            merge_base: None,
+            kind: VersionKind::Initial,
+            pushed_at: None,
+            pushed_by: None,
+            pushed_by_is_guess: false,
+            missing: false,
+        };
+        store_pr_with(state, slug, number, head, author, pr_state, &[version]);
+    }
+
+    /// Like `store_pr`, with `versions` as the PR's versions.
+    fn store_pr_with(
+        state: &State,
+        slug: &str,
+        number: u64,
+        head: &str,
+        author: &str,
+        pr_state: &str,
+        versions: &[Version],
+    ) {
         state.fresh.lock().unwrap().insert(
             PrKey {
                 repo: slug.into(),
@@ -2356,16 +2581,7 @@ sleep 30
                     review: Some(review_info("me")),
                     review_error: None,
                 },
-                &[Version {
-                    number: 1,
-                    sha: synced.into(),
-                    merge_base: None,
-                    kind: VersionKind::Initial,
-                    pushed_at: None,
-                    pushed_by: None,
-                    pushed_by_is_guess: false,
-                    missing: false,
-                }],
+                versions,
                 &[],
                 None,
                 false,
@@ -2609,6 +2825,332 @@ sleep 30
             .unwrap();
     }
 
+    #[test]
+    fn remembering_pairs() {
+        let set = Mutex::new(BTreeSet::new());
+        let pair = |n: usize| {
+            [
+                n.to_string(),
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+            ]
+        };
+        assert!(remember(&set, pair(0)));
+        assert!(!remember(&set, pair(0)));
+        for n in 1..MAX_DIFFERENT {
+            assert!(remember(&set, pair(n)));
+        }
+        // A pair it has is kept when it's full; a new one empties it.
+        assert!(!remember(&set, pair(0)));
+        assert_eq!(set.lock().unwrap().len(), MAX_DIFFERENT);
+        assert!(remember(&set, pair(MAX_DIFFERENT)));
+        assert_eq!(set.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn which_heads_are_gone() {
+        let mut d = detail(1, None);
+        let mut missing = version(2, "a", None);
+        missing.missing = true;
+        d.versions = vec![version(1, "a", Some("m")), missing, version(3, "b", None)];
+        assert!(gone(&d, "a"));
+        assert!(!gone(&d, "b"));
+        // A head without a version isn't known to be gone.
+        assert!(!gone(&d, "c"));
+    }
+
+    #[test]
+    fn the_reviewed_head_to_compare_with() {
+        use AutoReviewState::*;
+        let head =
+            |reviews: &[AutoReviewEntry]| reviewed_head(reviews, "b").map(|r| r.head_oid.clone());
+        assert_eq!(head(&[]), None);
+        // The latest that posted or was skipped, newest first.
+        let reviews = [entry("c", Failed), entry("a", Posted), entry("z", Posted)];
+        assert_eq!(head(&reviews).as_deref(), Some("a"));
+        assert_eq!(head(&[entry("a", Skipped)]).as_deref(), Some("a"));
+        for state in [Queued, Running, Unposted, Failed, Cancelled] {
+            assert_eq!(head(&[entry("a", state)]), None, "{state:?}");
+        }
+        // Not the head itself, which is reviewed already.
+        assert_eq!(head(&[entry("b", Posted)]), None);
+    }
+
+    fn version(number: u32, sha: &str, merge_base: Option<&str>) -> Version {
+        Version {
+            number,
+            sha: sha.into(),
+            merge_base: merge_base.map(Into::into),
+            kind: VersionKind::ForcePush,
+            pushed_at: None,
+            pushed_by: None,
+            pushed_by_is_guess: false,
+            missing: false,
+        }
+    }
+
+    /// The reviews of PR 2 once its review at the head `old`, a change
+    /// whose version's merge-base is `old_base` and which the review
+    /// took from `reviewed_base` if that's given, posted, and with
+    /// reviews `paused` for GitHub's rate limit or not and the PR moved to `new`, made on
+    /// `new_base`, as `start_due` leaves them, newest first. The state
+    /// is returned too, with the running review's session deleted.
+    async fn rereview(
+        fx: &crate::git::tests::Fixture,
+        dir: &std::path::Path,
+        earlier: AutoReviewState,
+        old: (&str, &str),
+        reviewed_base: Option<&str>,
+        new: (&str, Option<&str>),
+        paused: bool,
+    ) -> (Arc<State>, Vec<AutoReviewEntry>) {
+        let state = crate::agent::tests::state_with_claude(fx, dir, STALL);
+        if paused {
+            pause(&state);
+        }
+        let slug = fx.clone.slug.clone();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        let (old_base, old) = old;
+        let (new, new_base) = new;
+        let versions = [version(1, old, Some(old_base)), version(2, new, new_base)];
+        store_pr_with(&state, &slug, 2, new, "me", "OPEN", &versions);
+        let key = PrKey {
+            repo: slug,
+            number: 2,
+        };
+        // Recent, so that it isn't pruned.
+        let now = agent::now();
+        let id = state
+            .db
+            .start_auto_review(&key, old, "t", "u", now - 2)
+            .unwrap()
+            .unwrap();
+        if let Some(base) = reviewed_base {
+            state.db.set_auto_review_base(id, base).unwrap();
+        }
+        state
+            .db
+            .finish_auto_review(id, earlier, None, now - 1)
+            .unwrap();
+        let hit = Candidate {
+            key: key.clone(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_oid: new.into(),
+        };
+        start_due(&state, &[hit]).await;
+        let reviews = state.db.auto_reviews_of(&key).unwrap();
+        for r in &reviews {
+            if let Some(session) = &r.session {
+                agent::delete(&state, session).await.unwrap();
+            }
+        }
+        (state, reviews)
+    }
+
+    /// A head whose changes are those of the reviewed one, rebased, gets
+    /// no session. Its row counts as reviewed, and a review can still be
+    /// asked for.
+    #[tokio::test]
+    async fn a_rebase_isnt_reviewed_again() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        let dir = tempfile::tempdir().unwrap();
+        let (state, reviews) = rereview(
+            &fx,
+            dir.path(),
+            AutoReviewState::Posted,
+            (&r.base, &r.change),
+            None,
+            (&r.rebased, Some(&r.main)),
+            false,
+        )
+        .await;
+        assert_eq!(reviews.len(), 2, "{reviews:?}");
+        let skipped = &reviews[0];
+        assert_eq!(skipped.state, AutoReviewState::Skipped);
+        assert_eq!(skipped.head_oid, r.rebased);
+        assert_eq!(skipped.same_as.as_deref(), Some(r.change.as_str()));
+        let base = state.db.auto_review_base(skipped.id).unwrap();
+        assert_eq!(base.as_deref(), Some(r.main.as_str()));
+        assert_eq!(skipped.session, None);
+        assert!(skipped.finished_at.is_some());
+        assert!(!skipped.manual);
+
+        let s = settings(AutoReview::NonDraft, true);
+        assert!(!due(&hit(false, &r.rebased), &s, 100, &reviews, 0));
+
+        let key = skipped.key.clone();
+        let asked = ask(&state, &key).await.unwrap().unwrap();
+        let review = state.db.auto_review(asked).unwrap().unwrap();
+        assert_eq!(review.state, AutoReviewState::Running);
+        assert!(review.manual);
+        // A review that runs records the merge-base it took the changes
+        // from.
+        let base = state.db.auto_review_base(asked).unwrap();
+        assert_eq!(base.as_deref(), Some(r.main.as_str()));
+        agent::delete(&state, review.session.as_ref().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// Changed changes, a reviewed head that didn't post, or a version
+    /// without its merge-base: the review runs.
+    #[tokio::test]
+    async fn other_heads_are_reviewed_again() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        let cases = [
+            (AutoReviewState::Posted, (&r.changed, Some(&r.main))),
+            (AutoReviewState::Failed, (&r.rebased, Some(&r.main))),
+            (AutoReviewState::Posted, (&r.rebased, None)),
+        ];
+        for (earlier, (new, new_base)) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (_state, reviews) = rereview(
+                &fx,
+                dir.path(),
+                earlier,
+                (&r.base, &r.change),
+                None,
+                (new, new_base.map(String::as_str)),
+                false,
+            )
+            .await;
+            assert_eq!(reviews.len(), 2, "{earlier:?} {new}: {reviews:?}");
+            assert_eq!(reviews[0].head_oid, *new);
+            assert_eq!(
+                reviews[0].state,
+                AutoReviewState::Running,
+                "{earlier:?} {new}"
+            );
+            assert_eq!(reviews[0].same_as, None);
+        }
+    }
+
+    /// A PR stacked on another one: once the stack is restacked, a sync
+    /// recomputes the reviewed version's merge-base against the parent's
+    /// new tip, which isn't where the review took its changes from. The
+    /// merge-base the review recorded is compared with instead.
+    #[tokio::test]
+    async fn a_restacked_head_is_compared_with_the_reviewed_range() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        let dir = tempfile::tempdir().unwrap();
+        // `main..change` also undoes `main`'s own change, as the old
+        // head's diff against a moved parent includes the parent's.
+        let (_state, reviews) = rereview(
+            &fx,
+            dir.path(),
+            AutoReviewState::Posted,
+            (&r.main, &r.change),
+            Some(&r.base),
+            (&r.rebased, Some(&r.main)),
+            false,
+        )
+        .await;
+        assert_eq!(reviews[0].state, AutoReviewState::Skipped, "{reviews:?}");
+        assert_eq!(reviews[0].same_as.as_deref(), Some(r.change.as_str()));
+
+        // Without the recorded merge-base, the moved one is compared with.
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, reviews) = rereview(
+            &fx,
+            dir.path(),
+            AutoReviewState::Posted,
+            (&r.main, &r.change),
+            None,
+            (&r.rebased, Some(&r.main)),
+            false,
+        )
+        .await;
+        assert_eq!(reviews[0].state, AutoReviewState::Running, "{reviews:?}");
+    }
+
+    /// A head skipped for a skipped one points at the head whose review
+    /// posted.
+    #[tokio::test]
+    async fn a_skip_points_at_the_posted_review() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::agent::tests::state_with_claude(&fx, dir.path(), STALL);
+        let slug = fx.clone.slug.clone();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        let versions = [version(1, &r.rebased, Some(&r.main))];
+        store_pr_with(&state, &slug, 2, &r.rebased, "me", "OPEN", &versions);
+        let key = PrKey {
+            repo: slug,
+            number: 2,
+        };
+        // `change` was skipped for the review of `posted`.
+        state
+            .db
+            .skip_auto_review(&key, &r.change, &r.base, "t", "u", "posted", agent::now())
+            .unwrap();
+        let hit = Candidate {
+            key: key.clone(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_oid: r.rebased.clone(),
+        };
+        start_due(&state, &[hit]).await;
+        let reviews = state.db.auto_reviews_of(&key).unwrap();
+        assert_eq!(reviews[0].state, AutoReviewState::Skipped, "{reviews:?}");
+        assert_eq!(reviews[0].same_as.as_deref(), Some("posted"));
+    }
+
+    /// Nearly spends GitHub's GraphQL limit, so that reviews pause.
+    fn pause(state: &State) {
+        let now = agent::now();
+        let spent = crate::ratelimit::LimitState {
+            limit: 5000,
+            remaining: 100,
+            used: 4900,
+            reset: now + 3600,
+            seen: now,
+        };
+        state
+            .github
+            .saw_limit(grenadine_core::api::ApiResource::GraphQl, spent);
+        assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
+    }
+
+    /// While reviews pause for the rate limit, a rebased head is still
+    /// skipped, as that calls no GitHub API, but a changed one waits.
+    #[tokio::test]
+    async fn a_rebase_is_skipped_while_reviews_pause() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        for (new, skipped) in [(&r.rebased, true), (&r.changed, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_state, reviews) = rereview(
+                &fx,
+                dir.path(),
+                AutoReviewState::Posted,
+                (&r.base, &r.change),
+                None,
+                (new, Some(&r.main)),
+                true,
+            )
+            .await;
+            if skipped {
+                assert_eq!(reviews.len(), 2, "{reviews:?}");
+                assert_eq!(reviews[0].state, AutoReviewState::Skipped);
+            } else {
+                assert_eq!(reviews.len(), 1, "{reviews:?}");
+            }
+        }
+    }
+
     /// While GitHub's GraphQL limit is nearly spent, due PRs wait, but a
     /// review that was asked for still starts.
     #[tokio::test]
@@ -2625,18 +3167,8 @@ sleep 30
         state.set_viewer("me");
         store_pr(&state, &slug, 2, &head, "me", "OPEN");
         store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        pause(&state);
         let now = agent::now();
-        let spent = crate::ratelimit::LimitState {
-            limit: 5000,
-            remaining: 100,
-            used: 4900,
-            reset: now + 3600,
-            seen: now,
-        };
-        state
-            .github
-            .saw_limit(grenadine_core::api::ApiResource::GraphQl, spent);
-        assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
         let pr3 = PrKey {
             repo: slug.clone(),
             number: 3,
