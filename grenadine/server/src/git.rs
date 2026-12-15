@@ -20,6 +20,13 @@ pub const REF_PREFIX: &str = "refs/grenadine/pr";
 /// Blobs larger than this are sent to the page as binary, without contents.
 const MAX_TEXT_BLOB: u64 = 4 << 20;
 
+/// git gives up on an HTTP transfer that stays slower than this many
+/// bytes a second for `Repo::low_speed_time` seconds.
+const LOW_SPEED_LIMIT: u32 = 1000;
+
+/// How long an HTTP transfer may stay below `LOW_SPEED_LIMIT`.
+const LOW_SPEED_TIME: u32 = 60;
+
 /// A `git fetch` credential header, redacted in `Debug` output so a
 /// `Repo` can be logged without leaking the token.
 #[derive(Clone)]
@@ -39,6 +46,30 @@ pub struct Repo {
     pub slug: String,
     /// The `http.https://github.com/.extraHeader` value sent on fetches.
     auth: Option<AuthHeader>,
+    /// Seconds before git gives up on a stalled HTTP transfer. Without
+    /// it, a fetch on a dead connection hangs until TCP gives up, which
+    /// takes many minutes, while holding the repository's git lock: the
+    /// sync poll and every push or worktree of the repository wait for it.
+    /// It applies to pushes too: a `--quiet` push gets no progress from
+    /// GitHub while it checks and applies the uploaded pack, so a push
+    /// whose server side takes longer than this fails, possibly after
+    /// its refs landed. The next sync retries it. The same goes for a
+    /// `--quiet` fetch whose server takes longer than this to build the
+    /// pack, such as the first fetch of a very large repository; that one
+    /// fails again on every retry. Keepalive packets don't help: they're
+    /// a few bytes every few seconds, far below `LOW_SPEED_LIMIT`.
+    low_speed_time: u32,
+}
+
+/// Whether a failed fetch's error came from a stalled or unreachable
+/// connection rather than from a commit the server doesn't have. A stall
+/// mid-transfer shows as `RPC failed; curl 28 Operation too slow`.
+/// Other `RPC failed` errors, such as an HTTP 5xx, don't count, so that a
+/// missing commit can never block its whole batch on every sync.
+fn is_transport_error(err: &str) -> bool {
+    ["too slow", "unable to access"]
+        .iter()
+        .any(|m| err.contains(m))
 }
 
 /// Parses `owner/name` out of a GitHub remote URL.
@@ -67,6 +98,7 @@ impl Repo {
                 .with_context(|| format!("no such directory: {}", path.display()))?,
             slug: String::new(),
             auth: None,
+            low_speed_time: LOW_SPEED_TIME,
         };
         // Read the configured URL rather than `git remote get-url`, which
         // applies `url.*.insteadOf` rewrites.
@@ -96,12 +128,19 @@ impl Repo {
         c.arg("-C").arg(&self.path);
         // Never prompt for credentials; a fetch that needs them should fail.
         c.env("GIT_TERMINAL_PROMPT", "0");
+        let mut config = vec![
+            ("http.lowSpeedLimit", LOW_SPEED_LIMIT.to_string()),
+            ("http.lowSpeedTime", self.low_speed_time.to_string()),
+        ];
         if let Some(auth) = &self.auth {
             // Pass the credential through the environment so the token
             // never appears in argv, a URL, or a file.
-            c.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-                .env("GIT_CONFIG_VALUE_0", &auth.0);
+            config.push(("http.https://github.com/.extraHeader", auth.0.clone()));
+        }
+        c.env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (key, value)) in config.into_iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
         }
         // A new session has no controlling terminal, so ssh or askpass
         // helpers can't open /dev/tty to prompt and stop the process with
@@ -180,8 +219,17 @@ impl Repo {
             args.extend_from_slice(shas);
             self.git(&args)
         };
-        if fetch(&wanted).is_ok() {
-            return Vec::new();
+        let err = match fetch(&wanted) {
+            Ok(_) => return Vec::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        // A stalled or unreachable connection fails every fetch the same
+        // way, and each would wait out `low_speed_time` again under the
+        // repository's git lock. Give up on the whole batch and let the
+        // next sync retry it.
+        if wanted.len() == 1 || is_transport_error(&err) {
+            tracing::warn!("{}: can't fetch {}: {err}", self.slug, wanted.join(" "));
+            return wanted.into_iter().map(str::to_owned).collect();
         }
         // One unavailable commit fails the whole fetch; find out which.
         wanted
@@ -797,6 +845,117 @@ pub(crate) mod tests {
             Some("a/b")
         );
         assert_eq!(github_slug("https://gitlab.com/a/b"), None);
+    }
+
+    /// The `GIT_CONFIG_*` settings `command()` passes to git.
+    fn config_env(repo: &Repo) -> BTreeMap<String, String> {
+        repo.command()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                let k = k.to_str()?;
+                let v = v?.to_str()?;
+                k.starts_with("GIT_CONFIG_")
+                    .then(|| (k.to_owned(), v.to_owned()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_gives_up_on_stalled_transfers_and_keeps_the_token() {
+        let f = fixture();
+        let env = config_env(&f.clone);
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("GIT_CONFIG_COUNT".into(), "2".into()),
+                ("GIT_CONFIG_KEY_0".into(), "http.lowSpeedLimit".into()),
+                ("GIT_CONFIG_VALUE_0".into(), "1000".into()),
+                ("GIT_CONFIG_KEY_1".into(), "http.lowSpeedTime".into()),
+                ("GIT_CONFIG_VALUE_1".into(), "60".into()),
+            ])
+        );
+        let env = config_env(&f.clone.clone().with_token("tok"));
+        assert_eq!(env["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "http.lowSpeedLimit");
+        assert_eq!(env["GIT_CONFIG_KEY_1"], "http.lowSpeedTime");
+        assert_eq!(
+            env["GIT_CONFIG_KEY_2"],
+            "http.https://github.com/.extraHeader"
+        );
+        assert!(env["GIT_CONFIG_VALUE_2"].starts_with("Authorization: Basic "));
+    }
+
+    /// Listens on a local port that accepts connections and never
+    /// answers, like a dead connection, and returns the port. The
+    /// listener thread is left running; it ends with the test process.
+    fn silent_server() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                open.push(stream);
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_fetch_from_a_server_that_never_answers_fails() {
+        let port = silent_server();
+        let f = fixture();
+        let mut repo = f.clone.clone();
+        repo.low_speed_time = 2;
+        let start = std::time::Instant::now();
+        let result = repo.git(&[
+            "fetch",
+            "--quiet",
+            &format!("http://127.0.0.1:{port}/owner/name.git"),
+            "main",
+        ]);
+        let took = start.elapsed();
+        // Check that it was the stall abort, not some other quick failure
+        // such as git being unable to reach the listener at all.
+        let err = format!("{:#}", result.expect_err("the fetch succeeded"));
+        assert!(err.contains("too slow"), "{err}");
+        assert!(
+            took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(20),
+            "the fetch took {took:?}"
+        );
+    }
+
+    #[test]
+    fn fetching_commits_from_a_server_that_never_answers_gives_up_once() {
+        let port = silent_server();
+        let f = fixture();
+        let mut repo = f.clone.clone();
+        repo.low_speed_time = 3;
+        // Send the GitHub URL that fetch_commits uses to the silent server
+        // instead of the fixture's upstream.
+        repo.git(&[
+            "config",
+            "--unset",
+            &format!("url.{}.insteadOf", f.upstream.display()),
+        ])
+        .unwrap();
+        repo.git(&[
+            "config",
+            &format!("url.http://127.0.0.1:{port}/.insteadOf"),
+            "https://github.com/",
+        ])
+        .unwrap();
+        let a = "1234567890123456789012345678901234567890".to_owned();
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+        let start = std::time::Instant::now();
+        let failed = repo.fetch_commits(&[a.clone(), b.clone()]);
+        let took = start.elapsed();
+        assert_eq!(failed, [a, b]);
+        // One stalled fetch, not one more for each commit, which would
+        // take at least three times `low_speed_time`.
+        assert!(
+            took < std::time::Duration::from_secs(2 * u64::from(repo.low_speed_time)),
+            "fetch_commits took {took:?}"
+        );
     }
 
     pub(crate) struct Fixture {
