@@ -17,8 +17,8 @@
 //! than `MAX_RUNNING` reviews run, before the poller starts any. A PR has
 //! at most one review queued or running at a time.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -40,6 +40,15 @@ const MAX_RUNNING: usize = 3;
 /// Held while reviews start, so that the poller and the queue don't
 /// both start one when only one more may run.
 static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The pairs of ranges, as `[repo, old base, old head, new base, new
+/// head]`, that `same_changes` found to change different things. Their
+/// diffs can't change, so a PR waiting for a free slot or for a pause to
+/// end isn't diffed again on every poll.
+static DIFFERENT: Mutex<BTreeSet<[String; 5]>> = Mutex::new(BTreeSet::new());
+
+/// How many pairs `DIFFERENT` holds before it's emptied.
+const MAX_DIFFERENT: usize = 1000;
 
 /// How long the rows of finished reviews are kept.
 const KEEP: i64 = 30 * 24 * 60 * 60;
@@ -286,13 +295,24 @@ async fn same_changes(
         }
     };
     let Some((old, new)) = old.zip(version_range(detail, head)) else {
-        tracing::info!(
+        // Logged at debug: a waiting PR gets here on every poll.
+        tracing::debug!(
             "{}#{}: can't compare {head} with the reviewed {reviewed_head}: a version is missing",
             key.repo,
             key.number
         );
         return None;
     };
+    let pair = [
+        key.repo.clone(),
+        old.0.clone(),
+        old.1.clone(),
+        new.0.clone(),
+        new.1.clone(),
+    ];
+    if DIFFERENT.lock().unwrap().contains(&pair) {
+        return None;
+    }
     let repo = state.repos.get(&key.repo)?.repo.clone();
     let base = new.0.clone();
     let compared = tokio::task::spawn_blocking(move || -> Result<bool> {
@@ -301,6 +321,13 @@ async fn same_changes(
         Ok(old.is_some() && old == new)
     })
     .await;
+    if let Ok(Ok(false)) = compared {
+        let mut different = DIFFERENT.lock().unwrap();
+        if different.len() >= MAX_DIFFERENT {
+            different.clear();
+        }
+        different.insert(pair);
+    }
     match compared {
         // Point at the head whose review posted, not at one skipped for it.
         Ok(Ok(true)) => Some((
