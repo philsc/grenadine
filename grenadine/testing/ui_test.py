@@ -5396,6 +5396,69 @@ class AgentTest(ServerTestCase):
         expect(self.page).to_have_url(re.compile(DRAFT_URL))
         expect(self.page.get_by_label("Repository")).to_have_value(self.OTHER_REPO)
 
+    def test_repo_header_stays_at_the_top_while_its_sessions_scroll(self) -> None:
+        # Short enough that the sidebar scrolls.
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        expect(other.locator(".agent-none")).to_be_visible()
+
+        # Scroll the section's top a little past the sidebar's, so that its
+        # header would be out of sight if it scrolled with the rest.
+        scrolled = sidebar.evaluate(
+            """(s, section) => {
+                const top = section.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top;
+                s.scrollTop += top + 8;
+                return s.scrollTop;
+            }""",
+            other.element_handle(),
+        )
+        self.assertGreater(scrolled, 0)
+        offset = header.evaluate(
+            """(h) => h.getBoundingClientRect().top
+                - h.closest('.agent-sidebar').getBoundingClientRect().top
+                - h.closest('.agent-sidebar').clientTop"""
+        )
+        self.assertAlmostEqual(offset, 0, delta=1)
+
+    def test_focused_row_scrolls_clear_of_the_repo_header(self) -> None:
+        self.page.set_viewport_size({"width": 1000, "height": 160})
+        self.page.goto(self.url + "#/agents")
+        sidebar = self.page.locator(".agent-sidebar")
+        other = self.section(self.OTHER_REPO)
+        header = other.locator(".agent-repo-name")
+        link = other.get_by_role("link", name="Start one")
+        expect(link).to_be_visible()
+
+        # Scroll the link to just below the sidebar's top, where the
+        # section's sticky header covers it.
+        sidebar.evaluate(
+            """(s, link) => {
+                s.scrollTop += link.getBoundingClientRect().top
+                    - s.getBoundingClientRect().top - 4;
+            }""",
+            link.element_handle(),
+        )
+        link.focus()
+        gap = link.evaluate(
+            """(l) => l.getBoundingClientRect().top - l.closest('.agent-repo')
+                .querySelector('.agent-repo-name').getBoundingClientRect().bottom"""
+        )
+        self.assertGreaterEqual(gap, 0)
+        expect(header).to_be_visible()
+
+        # Every header, with or without a settings button, is exactly as
+        # tall as the padding that keeps focused rows clear of it.
+        padding = sidebar.evaluate("(s) => getComputedStyle(s).scrollPaddingTop")
+        heights = self.page.locator(".agent-repo-name").evaluate_all(
+            "(hs) => hs.map((h) => h.getBoundingClientRect().height + 'px')"
+        )
+        self.assertGreater(len(heights), 1)
+        self.assertEqual(set(heights), {padding})
+
     def test_repo_settings_dialog(self) -> None:
         self.page.goto(self.url + "#/agents")
         # Sessions in no repository have no settings.
@@ -8301,10 +8364,11 @@ class AgentTest(ServerTestCase):
         expect(hint).to_have_text(
             "No agent yet. Send a message to start one in this worktree."
         )
+        # The sidebar names it after the prompt, as it named the draft.
         title = self.section(self.OTHER_REPO).locator(
             ".agent-item.selected .agent-title"
         )
-        expect(title).to_have_text("Terminal session")
+        expect(title).to_have_text("write a note")
         session = Path(self.page.locator(".agent-worktree").inner_text()).name
         tabs = self.page.get_by_role("tab", name=re.compile("^Terminal"))
         expect(tabs).to_have_text(["Terminal 1"])
@@ -8340,6 +8404,118 @@ class AgentTest(ServerTestCase):
         expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
             "notes.txt"
         )
+        # A follow-up being written doesn't rename it.
+        follow_up.fill("and another")
+        expect(title).to_have_text("Task: write a note")
+
+    def test_terminal_only_session_is_named_after_its_unsent_prompt(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        # Text typed before the session's page has loaded is lost when the
+        # page replaces its box.
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
+        # It follows the prompt as it's written, by its first line.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("\n  look at the logs\nthen fix them")
+        expect(title).to_have_text("look at the logs")
+        expect(title).to_have_attribute("title", "look at the logs")
+        follow_up.fill("look at the build")
+        expect(title).to_have_text("look at the build")
+        # Away from its page too.
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        href = "#" + self.page.url.split("#", 1)[1]
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        row = self.page.locator(f".agent-item[href='{href}'] .agent-title")
+        expect(row).to_have_text("look at the build")
+        row.click()
+        follow_up.fill("   ")
+        expect(title).to_have_text("Terminal session")
+
+        # Once it's sent, it goes on naming the session until the server's
+        # title arrives, however long that takes. Holding the page's
+        # session list back stands in for a turn queued behind something.
+        held: list[Route] = []
+        holding = True
+
+        def hold(route: Route) -> None:
+            if holding and route.request.method == "GET":
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        self.wait_held(held)
+        expect(title).to_have_text("look at the build")
+        # Nor does a follow-up being written meanwhile rename it.
+        follow_up.fill("and the tests")
+        expect(title).to_have_text("look at the build")
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(title).to_have_text("Task: look at the build")
+
+    def test_a_dropped_prompt_stops_naming_a_terminal_only_session(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        session = self.page.url.rsplit("/", 1)[1]
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
+
+        # The page hears that the session was stopped before the prompt's
+        # turn ran, which drops the prompt without naming the session. What
+        # the page fetches is held until the send has been answered, and
+        # then says so.
+        held: list[Route] = []
+        stopped = False
+
+        def fake(route: Route) -> None:
+            response = route.fetch()
+            data = response.json()
+            for s in data if isinstance(data, list) else [data]:
+                if s["id"] == session:
+                    s["title"] = "Terminal session"
+                    s["summary"] = None
+                    s["status"] = "interrupted"
+            route.fulfill(response=response, json=data)
+
+        def drop(route: Route) -> None:
+            if route.request.method != "GET":
+                route.continue_()
+            elif stopped:
+                fake(route)
+            else:
+                held.append(route)
+
+        # The sidebar reads the list, the session's page the session.
+        self.page.route("**/api/agents", drop)
+        self.page.route(f"**/api/agents/{session}", drop)
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        stopped = True
+        for route in held:
+            fake(route)
+        expect(title).to_have_text("Terminal session")
+        # What's written next names it again, and so does the next send.
+        follow_up.fill("look at the tests")
+        expect(title).to_have_text("look at the tests")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        expect(title).to_have_text("look at the tests")
+        follow_up.fill("and the logs")
+        expect(title).to_have_text("look at the tests")
 
     def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
         held = self.hold_agent_posts()
@@ -10251,19 +10427,19 @@ class AgentTest(ServerTestCase):
         )
         # It doesn't wait on the user meanwhile.
         expect_tab_count(count, base)
+        # While the task runs, the agent still takes hints.
         follow_up = self.page.get_by_label("Follow-up")
-        expect(follow_up).to_have_attribute(
-            "placeholder",
-            re.compile("^Queue a follow-up for when the background task finishes"),
-        )
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
         expect(self.page.get_by_role("button", name="Stop")).to_be_visible()
 
-        # A follow-up waits for the process, then runs.
+        # A hint goes to the same process, which takes it as a turn of its
+        # own.
         follow_up.fill("after it")
         follow_up.press("Enter")
-        expect(transcript.locator(".turn-prompt").last).to_have_text(
-            "after it", timeout=20_000
-        )
+        hint = transcript.locator(".turn-hint")
+        expect(hint.locator(".turn-hint-label")).to_have_text(["Hint"], timeout=20_000)
+        expect(hint.locator(".turn-prompt")).to_have_text("after it")
+        expect(transcript.locator(".turn-prompt")).to_have_count(2)
         # The task is over, and its row says how it went.
         expect(row.get_by_role("img", name="Succeeded")).to_be_visible()
         expect(row.locator(".spinner")).to_have_count(0)
@@ -10709,6 +10885,40 @@ class AutoReviewTest(ServerTestCase):
         self.page.goto(self.url + "#/agents")
         self.page.get_by_role("button", name=f"Settings for {slug}").click()
         return self.page.get_by_role("dialog", name=f"{slug} settings")
+
+    def test_the_reviews_header_stays_over_the_rows_scrolled_under_it(self) -> None:
+        # Enough rows for the first one to scroll under the header.
+        titles = [f"Banded change {i}" for i in range(8)]
+        for title in titles:
+            self.open_pr(scenarios.REPO, title)
+        self.page.set_viewport_size({"width": 1000, "height": 240})
+        self.page.goto(self.url + "#/auto-reviews")
+        sidebar = self.page.locator(".agent-sidebar")
+        expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
+        icon = self.review_entry(titles[0]).locator(".gh-link")
+        expect(icon).to_be_visible()
+
+        # Scroll the row's GitHub icon under the sticky header, and see
+        # what's painted at the icon's centre.
+        seen = sidebar.evaluate(
+            """(s, icon) => {
+                const band = s.querySelector('.agent-repo-name')
+                    .getBoundingClientRect();
+                const r = icon.getBoundingClientRect();
+                s.scrollTop += r.top + r.height / 2
+                    - (band.top + band.height / 2);
+                const now = icon.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                    now.left + now.width / 2, now.top + now.height / 2);
+                const mid = now.top + now.height / 2;
+                return {
+                    under: band.top < mid && mid < band.bottom,
+                    hidden: hit.closest('.agent-repo-name') !== null,
+                };
+            }""",
+            icon.element_handle(),
+        )
+        self.assertEqual(seen, {"under": True, "hidden": True})
 
     def test_a_posted_review_keeps_its_transcript(self) -> None:
         pr = self.open_pr(scenarios.REPO, "Paced feature")

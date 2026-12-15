@@ -187,13 +187,15 @@ Grenadine's text boxes have a Record button for dictating instead of typing. Age
 
 While recording, the box is read-only. Grenadine cuts the speech into phrases at pauses and inserts each finished phrase where the cursor was. The phrase being spoken shows greyed out under the box until you pause. Stop finishes the last phrase and makes the box editable again, so you can edit the text before you send it.
 
-Dictation is off unless the server gets a Whisper model. The easiest way to turn it on is to start the server with:
+Dictation needs a Whisper model. The easiest way to turn it on is to start the server once with:
 
 ```sh
 bazel run //grenadine/server:with_dictation -- --repo=PATH
 ```
 
 It takes the same flags as `//grenadine/server`, except the model flags. On its first run, Bazel downloads two models, about 240 MB: `ggml-small.en-q5_1.bin` for the finished phrases and `ggml-base.en-q5_1.bin` for the preview of the phrase being spoken. The server uses them from `~/.local/share/grenadine/whisper`, hard-linked or copied from Bazel's cache, so that they stay when Bazel cleans its cache while the server runs and updates itself.
+
+After that, `//grenadine/server` uses the models kept there by itself, without any model flags, as long as its database is in the default place too. So dictation stays on when you later start the server without the wrapper. Pass `--no-dictation` to turn it off.
 
 To use other models, download them from [whisper.cpp's models](https://huggingface.co/ggerganov/whisper.cpp/tree/main) and pass them to `//grenadine/server` yourself:
 

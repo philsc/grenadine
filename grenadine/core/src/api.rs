@@ -1521,7 +1521,8 @@ pub enum AgentStatus {
     AwaitingApproval,
     /// The agent has answered, but its process is still running and
     /// waits for a background task, e.g. a long command, to finish.
-    /// Prompts sent meanwhile wait for the process to exit.
+    /// Prompts sent meanwhile go in as hints while a task the agent said
+    /// it started runs, and otherwise wait for the process to exit.
     Background,
     /// The user stopped the last turn, or the server restarted during it.
     Interrupted,
@@ -1638,6 +1639,12 @@ impl SessionKind {
 }
 
 impl AgentSession {
+    /// Whether it started terminal-only and still has the title it
+    /// started with, because no prompt of the user's has named it yet.
+    pub fn unnamed_terminal(&self) -> bool {
+        self.terminal_only && self.title == TERMINAL_TITLE
+    }
+
     /// An idle Claude session `id` in `repo` that has done nothing yet,
     /// for tests to change the fields they care about.
     #[doc(hidden)]
@@ -2018,6 +2025,9 @@ pub fn leading_command(prompt: &str) -> Option<&str> {
 /// a plain directory of their own, with no git. Repositories are
 /// `owner/name`, so it can't name one.
 pub const GENERAL: &str = "general";
+
+/// What a terminal-only session is called until the user's first prompt.
+pub const TERMINAL_TITLE: &str = "Terminal session";
 
 /// The body of a request that starts an agent session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -319,6 +319,8 @@ pub fn delete_session(
                     let _ = s.remove_item(&mode_key(&id));
                     let _ = s.remove_item(&session_model_key(&id));
                 }
+                forget_unsent(&id);
+                forget_sent(&id);
                 forget_question_drafts(&id);
                 crate::terminal::forget(&id);
                 image_drafts::forget(&image_drafts::agent_key(&id));
@@ -1023,9 +1025,31 @@ fn SessionEntry(
             move |e| error.set(Some(e)),
         );
     };
-    let title = Memo::new(move |_| session.with(|s| s.title.clone()));
-    let label =
-        Memo::new(move |_| session.with(|s| s.summary.clone().unwrap_or_else(|| s.title.clone())));
+    // A terminal-only session that no prompt has named yet is named after
+    // the one being written in it, as a draft is.
+    let unsent = Memo::new(move |_| {
+        session.with(|s| s.unnamed_terminal().then(|| unsent_line(s)).flatten())
+    });
+    // Whether a prompt sent to it was dropped depends on the statuses it
+    // has been seen with since. The sidebar is shown wherever it can be
+    // stopped.
+    Effect::new(move |_| {
+        session.with(|s| {
+            if s.unnamed_terminal() {
+                saw_sent(s);
+            }
+        })
+    });
+    let title = Memo::new(move |_| {
+        unsent
+            .get()
+            .unwrap_or_else(|| session.with(|s| s.title.clone()))
+    });
+    let label = Memo::new(move |_| {
+        unsent.get().unwrap_or_else(|| {
+            session.with(|s| s.summary.clone().unwrap_or_else(|| s.title.clone()))
+        })
+    });
     let status =
         Memo::new(move |_| session.with(|s| (session_status_class(s), session_status_label(s))));
     let unstaged = Memo::new(move |_| session.with(|s| s.unstaged));
@@ -1304,6 +1328,7 @@ fn adopt_start(from: &StartedFrom, session: &str) {
         let prompt = drafts::stored_prompt(draft).unwrap_or(carried);
         if !prompt.is_empty() {
             let _ = s.set_item(&draft_key(session), &prompt);
+            set_unsent(session, &prompt);
         }
         let (from, to) = (
             image_drafts::new_session_key(draft),
@@ -1583,6 +1608,149 @@ struct SessionPick {
 /// switching to another session and back.
 fn draft_key(id: &str) -> String {
     format!("grenadine.agent-draft.{id}")
+}
+
+thread_local! {
+    /// What each session's follow-up box holds, as far as this page has
+    /// seen, so that the sidebar can name a terminal-only session after
+    /// the prompt it hasn't sent yet, as it names a draft. A session that
+    /// isn't in it has what `draft_key` keeps.
+    static UNSENT: ArcRwSignal<HashMap<String, String>> = ArcRwSignal::new(HashMap::new());
+}
+
+/// Notes that session `id`'s follow-up box holds `text`.
+fn set_unsent(id: &str, text: &str) {
+    let unsent = UNSENT.with(Clone::clone);
+    if unsent.with_untracked(|u| u.get(id).map(String::as_str) != Some(text)) {
+        unsent.update(|u| {
+            u.insert(id.to_owned(), text.to_owned());
+        });
+    }
+}
+
+/// Forgets what session `id`'s follow-up box held.
+fn forget_unsent(id: &str) {
+    let unsent = UNSENT.with(Clone::clone);
+    if unsent.with_untracked(|u| u.contains_key(id)) {
+        unsent.update(|u| {
+            u.remove(id);
+        });
+    }
+}
+
+thread_local! {
+    /// The prompt that was sent first to each terminal-only session that
+    /// no prompt had named yet. The server names the session after it
+    /// only when its turn comes, which may be after a worktree build or
+    /// whatever else is queued ahead of it, so the sidebar goes on naming
+    /// the session after the prompt until then instead of going back to
+    /// "Terminal session".
+    static SENT: ArcRwSignal<HashMap<String, Sent>> = ArcRwSignal::new(HashMap::new());
+}
+
+/// A prompt sent to a terminal-only session that no prompt had named yet.
+#[derive(Clone, Debug, PartialEq)]
+struct Sent {
+    text: String,
+    /// Whether the session has been seen other than interrupted since the
+    /// prompt was sent. A session that was interrupted when it was sent
+    /// stays so until the prompt's turn starts it again.
+    active: bool,
+}
+
+impl Sent {
+    fn new(text: &str, status: AgentStatus) -> Sent {
+        Sent {
+            text: text.to_owned(),
+            active: status != AgentStatus::Interrupted,
+        }
+    }
+
+    /// Whether seeing the session with `status` changes `active`.
+    fn waking(&self, status: AgentStatus) -> bool {
+        !self.active && status != AgentStatus::Interrupted
+    }
+
+    /// Notes that the session was seen with `status`.
+    fn saw(&mut self, status: AgentStatus) {
+        self.active |= status != AgentStatus::Interrupted;
+    }
+
+    /// Whether the prompt was dropped without naming a session that is
+    /// now `status`: stopping the session, or the server restarting,
+    /// empties its queue and leaves it interrupted.
+    ///
+    /// One prompt is counted as dropped for a moment although it isn't:
+    /// after a Stop during the worktree build, a prompt sent while the
+    /// session is still creating is queued after the Stop emptied the
+    /// queue. When the build ends, the session shows as interrupted
+    /// before the prompt's turn names it, so until then the row falls
+    /// back to the box's text and a send replaces this prompt. Telling
+    /// that apart would take more state than the flicker is worth.
+    fn dropped(&self, status: AgentStatus) -> bool {
+        self.active && status == AgentStatus::Interrupted
+    }
+}
+
+/// Notes that `text` was sent to `session`, which no prompt has named
+/// yet. Only the first counts, as its turn is the one that names it,
+/// unless it was dropped.
+fn set_sent(session: &AgentSession, text: &str) {
+    let sent = SENT.with(Clone::clone);
+    if sent.with_untracked(|s| s.get(&session.id).is_none_or(|e| e.dropped(session.status))) {
+        sent.update(|s| {
+            s.insert(session.id.clone(), Sent::new(text, session.status));
+        });
+    }
+}
+
+/// Notes that `session` was seen with its status, for the prompt sent to
+/// it, if any.
+fn saw_sent(session: &AgentSession) {
+    let sent = SENT.with(Clone::clone);
+    // Only when it changes something, so the rows aren't redrawn on
+    // every refetch.
+    if sent.with_untracked(|s| s.get(&session.id).is_some_and(|e| e.waking(session.status))) {
+        sent.update(|s| {
+            if let Some(e) = s.get_mut(&session.id) {
+                e.saw(session.status);
+            }
+        });
+    }
+}
+
+/// Forgets what was sent to session `id`.
+fn forget_sent(id: &str) {
+    let sent = SENT.with(Clone::clone);
+    if sent.with_untracked(|s| s.contains_key(id)) {
+        sent.update(|s| {
+            s.remove(id);
+        });
+    }
+}
+
+/// The first line of the prompt that was sent to `session` and will name
+/// it, or else of what its follow-up box holds, if anything's written
+/// there yet, tracked like a draft's prompt.
+fn unsent_line(session: &AgentSession) -> Option<String> {
+    let id = &session.id;
+    let first = |t: &str| t.trim().lines().next().map(str::to_owned);
+    SENT.with(Clone::clone)
+        .with(|s| {
+            s.get(id)
+                .filter(|e| !e.dropped(session.status))
+                .and_then(|e| first(&e.text))
+        })
+        .or_else(|| {
+            UNSENT
+                .with(Clone::clone)
+                .with(|u| u.get(id).map(|t| first(t)))
+                .unwrap_or_else(|| {
+                    storage()
+                        .and_then(|s| s.get_item(&draft_key(id)).ok().flatten())
+                        .and_then(|t| first(&t))
+                })
+        })
 }
 
 /// The model a request asks for; `None` leaves it to the backend: its
@@ -5423,17 +5591,26 @@ fn writes_handoff(events: &[Arc<AgentEvent>]) -> bool {
 
 /// Whether the running turn has answered and takes no more hints, as
 /// the server decides it: its last answer came after its prompt, and
-/// either every hint sent into it has been settled or the answer failed.
-/// A hint Claude gets after the answer makes the turn go on.
+/// either the answer failed, or every hint sent into it has been settled
+/// and no task it started still runs. A hint Claude gets after the
+/// answer makes the turn go on.
 fn answered(events: &[Arc<AgentEvent>]) -> bool {
     let mut answered = false;
     let mut failed = false;
     let mut outstanding = HashSet::new();
+    let mut tasks = HashSet::new();
     for e in events {
         match &e.kind {
             AgentEventKind::Prompt(_) => {
                 answered = false;
                 outstanding.clear();
+                tasks.clear();
+            }
+            AgentEventKind::TaskStarted { id, .. } => {
+                tasks.insert(id.as_str());
+            }
+            AgentEventKind::TaskEnded { id, .. } => {
+                tasks.remove(id.as_str());
             }
             AgentEventKind::Hint { id, .. } => {
                 outstanding.insert(id.as_str());
@@ -5452,7 +5629,7 @@ fn answered(events: &[Arc<AgentEvent>]) -> bool {
             _ => {}
         }
     }
-    answered && (outstanding.is_empty() || failed)
+    answered && (failed || (outstanding.is_empty() && tasks.is_empty()))
 }
 
 thread_local! {
@@ -5480,6 +5657,8 @@ fn Composer(
     let backend = Signal::derive(move || session.with(|s| s.backend));
     // The follow-up being written in this session.
     let prompt = id.with_value(|id| draft_signal(draft_key(id)));
+    // The sidebar may name the session after it.
+    Effect::new(move |_| prompt.with(|p| id.with_value(|id| set_unsent(id, p))));
     let textarea = NodeRef::<leptos::html::Textarea>::new();
     let suggest = Suggest::new(
         textarea,
@@ -5526,13 +5705,14 @@ fn Composer(
     // Whether a prompt sent now goes into the running turn as a hint;
     // the server queues it if the turn has ended by then. One starting
     // with a command is queued, to run as a command. So is one sent after
-    // the answer, e.g. while a background subagent asks for approval.
+    // the answer, unless a background task the agent started still runs:
+    // Claude takes the hint as a turn of its own then.
     let steers = move || {
         session.with(|s| {
             s.backend.takes_hints()
                 && matches!(
                     s.status,
-                    AgentStatus::Running | AgentStatus::AwaitingApproval
+                    AgentStatus::Running | AgentStatus::AwaitingApproval | AgentStatus::Background
                 )
         }) && !answered.get()
             && prompt.with(|p| leading_command(p).is_none())
@@ -5555,12 +5735,19 @@ fn Composer(
         let model = model_arg(model);
         // Read here because the task outlives the composer, which owns it.
         let id = id.get_value();
+        // The session as it was when sent, if no prompt has named it yet.
+        let naming = session.with_untracked(|s| s.unnamed_terminal().then(|| s.clone()));
         spawn_local(async move {
             let sent = text.clone();
             match api::send_agent_message(&id, text, sent_images, ids.clone(), mode, model, queue)
                 .await
             {
                 Ok(()) => {
+                    // The sidebar names the session after it until the
+                    // server does.
+                    if let Some(session) = &naming {
+                        set_sent(session, &sent);
+                    }
                     // The session may have been left by now. This box's
                     // signals are gone then, and with them what keeps the
                     // draft in step, so the kept draft is emptied here as
@@ -5591,6 +5778,7 @@ fn Composer(
                                 && s.get_item(&key).ok().flatten().as_deref() == Some(&*sent)
                             {
                                 let _ = s.remove_item(&key);
+                                forget_unsent(&id);
                             }
                         }
                     }
@@ -5629,7 +5817,7 @@ fn Composer(
                 aria-label="Follow-up"
                 prop:readOnly=move || dictation.busy()
                 class:dictating=move || dictation.busy()
-                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if steers() { format!("Steer {}… (Enter sends a hint into this turn, Alt+Enter queues a follow-up, Shift+Enter for a new line)", backend.get().agent_name()) } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
+                placeholder=move || if writing_handoff.get() { "Writing a handoff… You can reply once it's written.".to_owned() } else if steers() { format!("Steer {}… (Enter sends a hint into this turn, Alt+Enter queues a follow-up, Shift+Enter for a new line)", backend.get().agent_name()) } else if session.with(|s| s.status == AgentStatus::Background) { "Queue a follow-up for when the background task finishes… (Enter sends, Shift+Enter for a new line)".to_owned() } else if working() { "Queue a follow-up… (Enter sends, Shift+Enter for a new line)".to_owned() } else { format!("Reply to {}… (Enter sends, Shift+Enter for a new line)", backend.get().agent_name()) }
                 prop:value=move || prompt.get()
                 on:input=move |ev| {
                     prompt.set(event_target_value(&ev));
@@ -5723,6 +5911,27 @@ fn ContextMeter(usage: Signal<(Option<u64>, Option<u64>)>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sent_prompt_is_dropped_once_the_session_is_interrupted_again() {
+        // Sent while idle: a stop or restart drops it.
+        let sent = Sent::new("fix the bug", AgentStatus::Idle);
+        assert!(!sent.dropped(AgentStatus::Idle));
+        assert!(!sent.dropped(AgentStatus::Creating));
+        assert!(sent.dropped(AgentStatus::Interrupted));
+
+        // Sent while interrupted: not dropped until the session has been
+        // seen started again by the prompt's turn.
+        let mut sent = Sent::new("fix the bug", AgentStatus::Interrupted);
+        assert!(!sent.dropped(AgentStatus::Interrupted));
+        assert!(!sent.waking(AgentStatus::Interrupted));
+        sent.saw(AgentStatus::Interrupted);
+        assert!(!sent.dropped(AgentStatus::Interrupted));
+        assert!(sent.waking(AgentStatus::Creating));
+        sent.saw(AgentStatus::Creating);
+        assert!(!sent.waking(AgentStatus::Running));
+        assert!(sent.dropped(AgentStatus::Interrupted));
+    }
 
     #[test]
     fn bash_view_splits_command_from_other_fields() {
@@ -5849,6 +6058,30 @@ mod tests {
         events.push(hint("i"));
         events.push(ended(Some("boom")));
         // A failed answer closes the turn even with a hint outstanding.
+        assert!(answered(&events));
+
+        // A task still running in the background keeps taking hints
+        // after the answer, until it ends.
+        let task =
+            |kind: fn(String, String) -> AgentEventKind| event(kind("t1".into(), "b1".into()));
+        events.push(event(AgentEventKind::Prompt("again".into())));
+        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
+        events.push(ended(None));
+        assert!(!answered(&events));
+        events.push(task(|id, task| AgentEventKind::TaskEnded {
+            id,
+            task,
+            status: TaskStatus::Completed,
+        }));
+        assert!(answered(&events));
+        // A failed answer closes it even with a task running.
+        events.push(event(AgentEventKind::Prompt("more".into())));
+        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
+        events.push(ended(Some("boom")));
+        assert!(answered(&events));
+        // A prompt starts a new process, without the tasks of the last.
+        events.push(event(AgentEventKind::Prompt("last".into())));
+        events.push(ended(None));
         assert!(answered(&events));
     }
 
