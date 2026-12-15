@@ -603,10 +603,14 @@ impl Repo {
     /// same for two diffs that change the same lines in the same way,
     /// whatever their line numbers. `None` when they don't differ.
     /// Whitespace counts: it can change what code does, e.g. Python's
-    /// indentation.
+    /// indentation. `--verbatim` implies `--stable`, whatever the user's
+    /// `patchid.stable`.
     pub fn diff_patch_id(&self, from: &str, to: &str) -> Result<Option<String>> {
         // diff-tree is plumbing, so the user's diff settings don't apply.
         // Read as bytes: a file that isn't UTF-8 still has a patch-id.
+        // `--full-index` is needed: patch-id hashes a binary diff's
+        // `index` line, and abbreviated blob ids could make two different
+        // edits of one binary file look the same.
         let args = [
             "diff-tree",
             "-p",
