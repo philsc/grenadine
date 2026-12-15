@@ -50,6 +50,10 @@ pub struct Repo {
     /// it, a fetch on a dead connection hangs until TCP gives up, which
     /// takes many minutes, while holding the repository's git lock: the
     /// sync poll and every push or worktree of the repository wait for it.
+    /// It applies to pushes too: a `--quiet` push gets no progress from
+    /// GitHub while it checks and applies the uploaded pack, so a push
+    /// whose server side takes longer than this fails, possibly after
+    /// its refs landed. The next sync retries it.
     low_speed_time: u32,
 }
 
