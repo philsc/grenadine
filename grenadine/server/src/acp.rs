@@ -32,8 +32,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agent::{
-    Budget, Decision, JobSpec, JobTools, Stopper, Turn, TurnSink, await_approval, backend_command,
-    queue_next, stderr_tail,
+    Budget, Decision, JobSpec, JobTools, Stopper, Turn, TurnSink, await_approval,
+    await_approval_of, backend_command, queue_next, stderr_tail,
 };
 use crate::mcp::ALLOWED_TOOLS;
 use crate::sync::State;
@@ -1462,12 +1462,29 @@ async fn permission(
             ..Decision::default()
         })
     } else {
-        await_approval(
+        // The request's own accounts of a command, which an unattended
+        // review checks as well as the one the transcript shows.
+        let also: Vec<String> = if tool.name == EXEC {
+            dialect
+                .editable_command(&request.tool_call.meta)
+                .into_iter()
+                .chain(exec_command(
+                    dialect,
+                    &request.tool_call.raw_input,
+                    &request.tool_call.meta,
+                ))
+                .filter(|c| !c.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        await_approval_of(
             &state,
             &id,
             tool_call,
             &tool.name,
             &tool.input,
+            &also,
             options.clone(),
         )
         .await
