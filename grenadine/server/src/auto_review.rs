@@ -187,11 +187,13 @@ fn is_repo(value: &str, key: &PrKey) -> bool {
     value.eq_ignore_ascii_case(&key.repo)
 }
 
-/// Whether the value of `gh api -F` is fine to post: a literal, or, if
-/// `files`, `@` and a file.
-fn field_ok(field: &str, files: bool) -> bool {
+/// Whether `field`, of `gh api -f`, or of `-F` if `typed`, is fine to
+/// post. A review's `event` has to be `COMMENT`. A typed value that
+/// reads a file, `@` and its path, is fine only if `files`.
+fn field_ok(field: &str, typed: bool, files: bool) -> bool {
     match field.split_once('=') {
-        Some((_, value)) => files || !value.starts_with('@'),
+        Some(("event", value)) => value == "COMMENT",
+        Some((_, value)) => !typed || files || !value.starts_with('@'),
         None => false,
     }
 }
@@ -232,8 +234,10 @@ fn pr_review_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
 
 /// Whether the arguments of `gh api` post a review, or review comments,
 /// on `key`'s pull request: a POST, by default or by `--method`, to its
-/// `reviews` or `comments`, with fields. They may come from files only
-/// if `files`.
+/// `reviews` or `comments`, with fields and as a comment review. They
+/// may come from files only if `files`. Nothing else is allowed, not
+/// even `--jq`: gh's jq can read gh's environment, `$ENV`, which the
+/// sandbox may hide from the agent.
 fn api_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
     let (mut endpoint, mut fields) = (false, false);
     let mut args = args.iter();
@@ -246,19 +250,14 @@ fn api_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
                     return false;
                 }
             }
-            "-f" | "--raw-field" => fields |= value().is_some(),
-            "-F" | "--field" => {
-                if !value().is_some_and(|f| field_ok(f, files)) {
+            "-f" | "--raw-field" | "-F" | "--field" => {
+                let typed = matches!(name, "-F" | "--field");
+                if !value().is_some_and(|f| field_ok(f, typed, files)) {
                     return false;
                 }
                 fields = true;
             }
             "--input" if files => fields |= value().is_some(),
-            "-H" | "--header" | "-q" | "--jq" => {
-                if value().is_none() {
-                    return false;
-                }
-            }
             "--silent" if inline.is_none() => {}
             path if !endpoint && !path.starts_with('-') => {
                 if !pr_endpoint(path, key) {
@@ -1997,7 +1996,8 @@ sleep 30
         for cmd in [
             "gh api /repos/o/r/pulls/7/comments -X POST -f body=hi -f path=a.rs -F line=3",
             "gh api repos/{owner}/{repo}/pulls/7/reviews -f body='## Notes' -f event=COMMENT",
-            "gh api -H \"Accept: application/vnd.github+json\" repos/O/R/pulls/7/reviews -f body=hi",
+            "gh api repos/O/R/pulls/7/reviews -F body=hi -F event=COMMENT",
+            "gh api repos/o/r/pulls/7/comments -f body=@me -f path=a.rs",
             "gh api repos/o/r/pulls/7/reviews --method=post -f 'comments[][path]=a.rs' --silent",
             "gh pr review 7 --comment --body 'Looks `fine`; $(not run) | \"x\"\n\n## Notes'",
             "gh pr review 7 --comment --body 'it'\\''s fine'",
@@ -2013,6 +2013,7 @@ sleep 30
             "gh api repos/o/r/pulls/7/reviews --method POST --input /tmp/r.json",
             "gh api repos/o/r/pulls/7/reviews --input=r.json --silent",
             "gh api repos/{owner}/{repo}/pulls/7/reviews -F body=@/tmp/b.md -f event=COMMENT",
+            "gh api repos/o/r/pulls/7/reviews -F event=COMMENT -F body=@b.md",
             "gh pr review -R o/r 7 -c -F /tmp/body.md",
             "gh pr review --comment --body-file=b.md 7",
             "gh pr review 7 --comment --body-file /home/u/.config/gh/hosts.yml",
@@ -2034,6 +2035,14 @@ sleep 30
             "gh api repos/o/r/pulls/7/reviews -X DELETE -f body=hi",
             "gh api repos/o/r/pulls/7/reviews",
             "gh pr review 7 --approve --body hi",
+            "gh api repos/o/r/pulls/7/reviews -f body=hi -f event=APPROVE",
+            "gh api repos/o/r/pulls/7/reviews -f body=hi -F event=REQUEST_CHANGES",
+            "gh api repos/o/r/pulls/7/reviews -f body=hi -f event=comment",
+            // What gh would show the agent besides: its jq reads gh's
+            // environment, which the sandbox may hide.
+            "gh api repos/o/r/pulls/7/comments -f body=x -f path=a.rs -F line=1 --jq '$ENV'",
+            "gh api repos/o/r/pulls/7/reviews -f body=x -q .id",
+            "gh api -H \"Accept: application/vnd.github+json\" repos/o/r/pulls/7/reviews -f body=hi",
             "gh pr review 7 --comment --approve --body hi",
             "gh pr review 7 --comment",
             "gh pr review --comment --body hi",
