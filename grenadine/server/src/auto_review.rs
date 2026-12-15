@@ -387,9 +387,11 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
     if let Err(e) = start_queued_locked(state).await {
         tracing::warn!("can't start the queued reviews: {e:#}");
     }
-    if let Some(until) = state.github.reviews_paused_until() {
+    // A paused review still gets skipped when it can be: that compares
+    // stored versions and calls no GitHub API.
+    let paused = state.github.reviews_paused_until();
+    if let Some(until) = paused {
         tracing::debug!("reviews wait for GitHub's rate limit until {until}");
-        return;
     }
     let mut running = match running(&state.db) {
         Ok(n) => n,
@@ -412,7 +414,9 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                 return Ok(None);
             };
             let reviews = state.db.auto_reviews_of(key)?;
-            if !due(hit, s, github::unix(&created_at)?, &reviews, running) {
+            // Whether a session can start is checked below, as a skip
+            // needs none.
+            if !due(hit, s, github::unix(&created_at)?, &reviews, 0) {
                 return Ok(None);
             }
             // A sync that failed or is behind the search waits for the
@@ -430,6 +434,9 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                         same_changes(state, key, &hit.head_oid, &detail, &reviews).await
                 {
                     skip(state, hit, &detail, &same_as, &base);
+                    continue;
+                }
+                if paused.is_some() || running >= MAX_RUNNING {
                     continue;
                 }
                 if start(state, hit, &s, &detail).await {
@@ -2354,7 +2361,8 @@ sleep 30
 
     /// The reviews of PR 2 once its review at the head `old`, a change
     /// whose version's merge-base is `old_base` and which the review
-    /// took from `reviewed_base` if that's given, posted and the PR moved to `new`, made on
+    /// took from `reviewed_base` if that's given, posted, and with
+    /// reviews `paused` for GitHub's rate limit or not and the PR moved to `new`, made on
     /// `new_base`, as `start_due` leaves them, newest first. The state
     /// is returned too, with the running review's session deleted.
     async fn rereview(
@@ -2364,8 +2372,12 @@ sleep 30
         old: (&str, &str),
         reviewed_base: Option<&str>,
         new: (&str, Option<&str>),
+        paused: bool,
     ) -> (Arc<State>, Vec<AutoReviewEntry>) {
         let state = crate::agent::tests::state_with_claude(fx, dir, STALL);
+        if paused {
+            pause(&state);
+        }
         let slug = fx.clone.slug.clone();
         state
             .db
@@ -2424,6 +2436,7 @@ sleep 30
             (&r.base, &r.change),
             None,
             (&r.rebased, Some(&r.main)),
+            false,
         )
         .await;
         assert_eq!(reviews.len(), 2, "{reviews:?}");
@@ -2474,6 +2487,7 @@ sleep 30
                 (&r.base, &r.change),
                 None,
                 (new, new_base.map(String::as_str)),
+                false,
             )
             .await;
             assert_eq!(reviews.len(), 2, "{earlier:?} {new}: {reviews:?}");
@@ -2505,6 +2519,7 @@ sleep 30
             (&r.main, &r.change),
             Some(&r.base),
             (&r.rebased, Some(&r.main)),
+            false,
         )
         .await;
         assert_eq!(reviews[0].state, AutoReviewState::Skipped, "{reviews:?}");
@@ -2519,6 +2534,7 @@ sleep 30
             (&r.main, &r.change),
             None,
             (&r.rebased, Some(&r.main)),
+            false,
         )
         .await;
         assert_eq!(reviews[0].state, AutoReviewState::Running, "{reviews:?}");
@@ -2560,6 +2576,49 @@ sleep 30
         assert_eq!(reviews[0].same_as.as_deref(), Some("posted"));
     }
 
+    /// Nearly spends GitHub's GraphQL limit, so that reviews pause.
+    fn pause(state: &State) {
+        let now = agent::now();
+        let spent = crate::ratelimit::LimitState {
+            limit: 5000,
+            remaining: 100,
+            used: 4900,
+            reset: now + 3600,
+            seen: now,
+        };
+        state
+            .github
+            .saw_limit(grenadine_core::api::ApiResource::GraphQl, spent);
+        assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
+    }
+
+    /// While reviews pause for the rate limit, a rebased head is still
+    /// skipped, as that calls no GitHub API, but a changed one waits.
+    #[tokio::test]
+    async fn a_rebase_is_skipped_while_reviews_pause() {
+        let fx = crate::git::tests::fixture();
+        let r = crate::git::tests::rebased(&fx);
+        for (new, skipped) in [(&r.rebased, true), (&r.changed, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_state, reviews) = rereview(
+                &fx,
+                dir.path(),
+                AutoReviewState::Posted,
+                (&r.base, &r.change),
+                None,
+                (new, Some(&r.main)),
+                true,
+            )
+            .await;
+            if skipped {
+                assert_eq!(reviews.len(), 2, "{reviews:?}");
+                assert_eq!(reviews[0].state, AutoReviewState::Skipped);
+            } else {
+                assert_eq!(reviews.len(), 1, "{reviews:?}");
+            }
+        }
+    }
+
     /// While GitHub's GraphQL limit is nearly spent, due PRs wait, but a
     /// review that was asked for still starts.
     #[tokio::test]
@@ -2576,18 +2635,8 @@ sleep 30
         state.set_viewer("me");
         store_pr(&state, &slug, 2, &head, "me", "OPEN");
         store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        pause(&state);
         let now = agent::now();
-        let spent = crate::ratelimit::LimitState {
-            limit: 5000,
-            remaining: 100,
-            used: 4900,
-            reset: now + 3600,
-            seen: now,
-        };
-        state
-            .github
-            .saw_limit(grenadine_core::api::ApiResource::GraphQl, spent);
-        assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
         let pr3 = PrKey {
             repo: slug.clone(),
             number: 3,
