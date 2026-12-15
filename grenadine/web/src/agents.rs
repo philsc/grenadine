@@ -214,15 +214,20 @@ fn usage_level(percent: f64) -> &'static str {
     }
 }
 
-/// Where a session's work went, in a few words.
-fn landed_label(landed: &Landed) -> String {
-    match landed {
-        Landed::Checkout { sha } => format!("merged {}", &sha[..sha.len().min(8)]),
-        Landed::PullRequest { number, .. } => format!("PR #{number}"),
-        Landed::Stack { prs } => match (prs.first(), prs.last()) {
-            (Some(bottom), Some(top)) => format!("PRs #{}–#{}", bottom.number, top.number),
-            _ => "no PRs".into(),
-        },
+/// Where a session's work went, in a few words: the checkout, or the
+/// PRs it pushed to. `None` for a session that is only associated with
+/// PRs so far, having pushed to none.
+fn landed_label(landed: &Landed) -> Option<String> {
+    if let Landed::Checkout { sha } = landed {
+        return Some(format!("merged {}", &sha[..sha.len().min(8)]));
+    }
+    let prs = landed.pushed();
+    match (prs.first(), prs.last()) {
+        (Some(bottom), Some(top)) if bottom.number == top.number => {
+            Some(format!("PR #{}", top.number))
+        }
+        (Some(bottom), Some(top)) => Some(format!("PRs #{}–#{}", bottom.number, top.number)),
+        _ => None,
     }
 }
 
@@ -230,7 +235,7 @@ fn landed_label(landed: &Landed) -> String {
 #[component]
 fn LandedBadge(landed: Landed, repo: String) -> impl IntoView {
     let label = landed_label(&landed);
-    match landed.prs().pop() {
+    match landed.pushed().pop() {
         None => view! { <span class="agent-landed">{label}</span> }.into_any(),
         Some(top) => {
             // A session in no repository has no in-app page for its PR.
@@ -1004,7 +1009,7 @@ fn SessionEntry(
             }
             // The PR count covers a wrap-up's PR.
             if let Some(landed @ Landed::Checkout { .. }) = &s.landed {
-                meta.push(landed_label(landed));
+                meta.extend(landed_label(landed));
             }
             meta.join(" · ")
         })
@@ -3306,7 +3311,7 @@ fn AgentHeader(session: Signal<AgentSession>) -> impl IntoView {
                         })}
                         " on " <code>{s.branch.clone()}</code>
                         {format!(" · {}", cost(s.cost, s.cost_unit))}
-                        {s.landed.clone().map(|l| view! { " · " <LandedBadge landed=l repo=s.repo.clone() /> })}
+                        {s.landed.clone().filter(|l| landed_label(l).is_some()).map(|l| view! { " · " <LandedBadge landed=l repo=s.repo.clone() /> })}
                     </p>
                     <p class="muted agent-worktree"><code>{s.worktree.clone()}</code></p>
                 }

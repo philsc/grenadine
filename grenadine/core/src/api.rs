@@ -2210,12 +2210,13 @@ pub enum Landed {
         #[serde(default)]
         branch: String,
     },
-    /// A stack of PRs, one per commit, bottom first.
+    /// The PRs the session is associated with, bottom first.
     Stack { prs: Vec<LandedPr> },
 }
 
-/// One PR of a `Landed::Stack`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One PR a session is associated with: one it opened, joined with
+/// `manage_prs`, or was started on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandedPr {
     pub number: u64,
     pub url: String,
@@ -2223,15 +2224,23 @@ pub struct LandedPr {
     /// before the branch was recorded.
     #[serde(default)]
     pub branch: String,
-    /// For a PR the session took over and hasn't pushed to yet, the
-    /// commit its branch must still be at when the session first
-    /// replaces it: the head as the last sync saw it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease: Option<String>,
+    /// The head the session last saw: the one it started from, joined at
+    /// or last pushed. `None` when that isn't known, for a session from
+    /// before heads were recorded.
+    #[serde(default, alias = "lease", skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+    /// Whether the session didn't open the PR: it joined it or was
+    /// started on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+    /// Whether the session hasn't pushed to the PR yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpushed: bool,
 }
 
 impl Landed {
-    /// The PRs the work went into, bottom of the stack first.
+    /// The PRs the session is associated with, bottom of the stack
+    /// first.
     pub fn prs(&self) -> Vec<LandedPr> {
         match self {
             Landed::Checkout { .. } => Vec::new(),
@@ -2243,30 +2252,22 @@ impl Landed {
                 number: *number,
                 url: url.clone(),
                 branch: branch.clone(),
-                lease: None,
+                ..LandedPr::default()
             }],
             Landed::Stack { prs } => prs.clone(),
         }
     }
 
-    /// `prs` as a `Landed`: a single PR stays a `PullRequest`, unless it
-    /// has a lease, which only a `Stack` keeps.
-    pub fn from_prs(mut prs: Vec<LandedPr>) -> Landed {
-        if prs.len() == 1 && prs[0].lease.is_none() {
-            let LandedPr {
-                number,
-                url,
-                branch,
-                ..
-            } = prs.remove(0);
-            Landed::PullRequest {
-                number,
-                url,
-                branch,
-            }
-        } else {
-            Landed::Stack { prs }
-        }
+    /// The PRs the session has pushed to, bottom of the stack first:
+    /// `prs` without the ones it's only associated with so far.
+    pub fn pushed(&self) -> Vec<LandedPr> {
+        self.prs().into_iter().filter(|pr| !pr.unpushed).collect()
+    }
+
+    /// `prs` as a `Landed`. A lone PR is a `Stack` too: `PullRequest`
+    /// only remains for sessions landed before heads were recorded.
+    pub fn from_prs(prs: Vec<LandedPr>) -> Landed {
+        Landed::Stack { prs }
     }
 }
 

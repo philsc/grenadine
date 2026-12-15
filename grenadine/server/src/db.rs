@@ -1,7 +1,7 @@
 //! The SQLite database: inboxes, the PRs they matched, each PR's versions
 //! and review comments, and the agent sessions with their transcripts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -22,6 +22,9 @@ enum Migration {
     /// Records the PRs that the sessions' transcripts show they opened, as
     /// open; the next poll looks up their states.
     BackfillAgentPrs,
+    /// Turns the PRs each session managed into the PRs it's associated
+    /// with; see `associate_sessions`.
+    AssociateSessions,
     /// Adds `inboxes.sync_in_background` and sets it on the inboxes that
     /// still match a default that has it, name and filter, so that an
     /// edited default keeps it off. Reads DEFAULT_INBOXES so the names
@@ -575,6 +578,7 @@ const MIGRATIONS: &[Migration] = &[
         WHERE id IN (SELECT agent_id FROM agent_events WHERE event = '"terminal_only"');
 "#,
     ),
+    Migration::AssociateSessions,
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -625,6 +629,7 @@ fn migrate(conn: &mut Connection, target: usize) -> Result<()> {
                 }
             }
             Migration::BackfillAgentPrs => backfill_agent_prs(&tx)?,
+            Migration::AssociateSessions => associate_sessions(&tx)?,
             Migration::BackfillSkillUses => backfill_skill_uses(&tx)?,
             Migration::BackgroundDefaults => {
                 tx.execute_batch(
@@ -673,6 +678,183 @@ fn backfill_agent_prs(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Rewrites each interactive session's landed PRs, which were the PRs
+/// only it could push to, as the PRs it's associated with, each with the
+/// head the session last saw:
+///
+/// - A PR it took over and hasn't pushed to keeps the head it was taken
+///   at.
+/// - A PR it pushed to gets the head of the last sync. Only the session
+///   could push to it through Grenadine, so that's the head it pushed
+///   unless someone pushed by hand. Pushing cleared a taken-over PR's
+///   lease, so such a PR counts as opened by the session only when its
+///   branch is one the session opens PRs on: a stack branch of its own,
+///   or one its `update_prs` calls named for a new PR. Any other one
+///   counts as joined, so that leaving it out won't close it.
+/// - The PR it started from joins them, with the head it started from
+///   where that's still one of the PR's heads.
+/// - Its other open PRs, which another session took over, join them
+///   without a head: what it pushed last isn't recorded. Its next push
+///   to one has to contain the PR's head.
+///
+/// A session whose work went to the checkout keeps that record instead.
+fn associate_sessions(conn: &Connection) -> Result<()> {
+    type Row = (String, String, Option<u64>, Option<String>, String, String);
+    let agents: Vec<Row> = conn
+        .prepare(
+            "SELECT id, repo, pr_number, landed, branch, base_sha FROM agents
+             WHERE kind = 'interactive'",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut synced =
+        conn.prepare("SELECT url, head_ref, base_ref FROM prs WHERE repo = ? AND number = ?")?;
+    let mut heads = conn.prepare(
+        "SELECT sha FROM versions WHERE repo = ? AND number = ? AND missing = 0 ORDER BY idx",
+    )?;
+    let mut shown = conn.prepare(
+        "SELECT number FROM agent_prs
+         WHERE agent_id = ? AND repo = ? AND state = 'OPEN' ORDER BY number",
+    )?;
+    // Only tool uses of update_prs can name a branch.
+    let mut events = conn.prepare(
+        "SELECT event FROM agent_events
+         WHERE agent_id = ? AND event LIKE '%update_prs%' ORDER BY seq",
+    )?;
+    for (id, repo, started_on, landed, branch, base_sha) in agents {
+        let landed = landed.and_then(|json| serde_json::from_str::<Landed>(&json).ok());
+        if matches!(landed, Some(Landed::Checkout { .. })) {
+            continue;
+        }
+        let mut picked = BTreeSet::new();
+        for json in events.query_map([&id], |r| r.get::<_, String>(0))? {
+            if let Ok(AgentEventKind::ToolUse { name, input, .. }) =
+                serde_json::from_str::<AgentEventKind>(&json?)
+            {
+                picked.extend(picked_branches(&name, &input));
+            }
+        }
+        let opened = |pr_branch: &str| {
+            picked.contains(pr_branch)
+                || pr_branch == branch
+                || pr_branch
+                    .strip_prefix(branch.as_str())
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n >= 2)
+        };
+        let mut prs = landed.as_ref().map(Landed::prs).unwrap_or_default();
+        for (i, pr) in prs.iter_mut().enumerate() {
+            if pr.branch.is_empty() {
+                pr.branch = crate::agent::stack_branch(&branch, i);
+            }
+            match pr.seen {
+                // A lease: taken over and not pushed to yet.
+                Some(_) => {
+                    pr.joined = true;
+                    pr.unpushed = true;
+                }
+                None => {
+                    let shas: Vec<String> = heads
+                        .query_map(params![repo, pr.number], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    pr.seen = shas.last().cloned();
+                    pr.joined = Some(pr.number) == started_on || !opened(&pr.branch);
+                }
+            }
+        }
+        let others: Vec<u64> = shown
+            .query_map(params![id, repo], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for number in others {
+            if prs.iter().any(|pr| pr.number == number) {
+                continue;
+            }
+            let found: Option<(String, String)> = synced
+                .query_row(params![repo, number], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            // Without its branch the session can only join it again.
+            let Some((url, head_ref)) = found else {
+                continue;
+            };
+            let start = Some(number) == started_on;
+            let shas: Vec<String> = heads
+                .query_map(params![repo, number], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let pr = grenadine_core::api::LandedPr {
+                number,
+                url,
+                branch: head_ref,
+                seen: (start && shas.contains(&base_sha)).then(|| base_sha.clone()),
+                joined: true,
+                unpushed: start,
+            };
+            match start {
+                true => prs.insert(0, pr),
+                false => prs.push(pr),
+            }
+        }
+        if prs.is_empty() {
+            continue;
+        }
+        // Bottom first where the synced base branches tell: each PR
+        // after the one whose branch it goes into.
+        let mut bases = BTreeMap::new();
+        for pr in &prs {
+            let base: Option<String> = synced
+                .query_row(params![repo, pr.number], |r| r.get(2))
+                .optional()?;
+            if let Some(base) = base {
+                bases.insert(pr.number, base);
+            }
+        }
+        let mut ordered = Vec::with_capacity(prs.len());
+        while !prs.is_empty() {
+            let next = prs
+                .iter()
+                .position(|pr| {
+                    !prs.iter().any(|below| {
+                        below.number != pr.number && bases.get(&pr.number) == Some(&below.branch)
+                    })
+                })
+                .unwrap_or(0);
+            ordered.push(prs.remove(next));
+        }
+        conn.execute(
+            "UPDATE agents SET landed = ? WHERE id = ?",
+            params![serde_json::to_string(&Landed::from_prs(ordered))?, id],
+        )?;
+    }
+    Ok(())
+}
+
+/// The branches that a call of tool `name` with JSON `input` named for
+/// new PRs, if it's an `update_prs` call.
+fn picked_branches(name: &str, input: &str) -> Vec<String> {
+    if name != "update_prs" && !name.ends_with("__update_prs") {
+        return Vec::new();
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(input) else {
+        return Vec::new();
+    };
+    input["prs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["pr"].is_null())
+        .filter_map(|entry| Some(entry["branch"].as_str()?.to_owned()))
+        .collect()
 }
 
 fn backfill_skill_uses(conn: &Connection) -> Result<()> {
@@ -756,47 +938,6 @@ pub struct SyncMark {
     /// Whether the PR was in a merge queue at the last sync; `None` for
     /// rows synced before it was recorded.
     pub queued: Option<bool>,
-}
-
-/// The landed PRs of every session of `repo` but `except` that has any.
-fn landed_in(conn: &Connection, repo: &str, except: &str) -> Result<Vec<(String, Landed)>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, landed, branch FROM agents WHERE repo = ? AND id != ? AND landed IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![repo, except], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, json, branch) = row?;
-        let Ok(landed) = serde_json::from_str::<Landed>(&json) else {
-            continue;
-        };
-        // A PR landed before branches were recorded has its position's
-        // branch, which taking the PRs below it would shift.
-        let landed = match landed {
-            Landed::Checkout { .. } => landed,
-            _ => Landed::from_prs(
-                landed
-                    .prs()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mut pr)| {
-                        if pr.branch.is_empty() {
-                            pr.branch = crate::agent::stack_branch(&branch, i);
-                        }
-                        pr
-                    })
-                    .collect(),
-            ),
-        };
-        out.push((id, landed));
-    }
-    Ok(out)
 }
 
 fn kind_str(k: VersionKind) -> &'static str {
@@ -1922,74 +2063,31 @@ impl Db {
         Ok(())
     }
 
-    /// Which other sessions of `repo` than `except` manage any of
-    /// `numbers`, i.e. have them among their landed PRs, by PR.
-    pub fn pr_managers(
-        &self,
-        repo: &str,
-        numbers: &[u64],
-        except: &str,
-    ) -> Result<BTreeMap<u64, String>> {
-        let conn = self.conn();
-        let mut out = BTreeMap::new();
-        for (id, landed) in landed_in(&conn, repo, except)? {
-            for pr in landed.prs() {
-                if numbers.contains(&pr.number) {
-                    out.insert(pr.number, id.clone());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Hands the PRs of `landed` to session `to` in one transaction: they
-    /// become its landed PRs, `source` the PR it started from, and they
-    /// join its PRs. Every other session of `repo` that had any of them
-    /// among its landed PRs loses them there, but keeps them among its
-    /// PRs. Returns the sessions they were taken from, with the PRs each
-    /// lost.
-    pub fn take_prs(
+    /// Associates session `to` with the PRs of `landed`: they become
+    /// its landed PRs, `source` the PR it counts as started from, and
+    /// they join the PRs it shows. Other sessions keep theirs.
+    pub fn join_prs(
         &self,
         to: &str,
         repo: &str,
         landed: &Landed,
         source: Option<u64>,
-    ) -> Result<BTreeMap<String, Vec<u64>>> {
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let taken: Vec<u64> = landed.prs().iter().map(|pr| pr.number).collect();
-        let mut from = BTreeMap::new();
-        for (id, theirs) in landed_in(&tx, repo, to)? {
-            let (lost, kept): (Vec<_>, Vec<_>) = theirs
-                .prs()
-                .into_iter()
-                .partition(|pr| taken.contains(&pr.number));
-            if lost.is_empty() {
-                continue;
-            }
-            let kept = match kept.is_empty() {
-                true => None,
-                false => Some(serde_json::to_string(&Landed::from_prs(kept))?),
-            };
-            tx.execute(
-                "UPDATE agents SET landed = ? WHERE id = ?",
-                params![kept, id],
-            )?;
-            from.insert(id, lost.iter().map(|pr| pr.number).collect());
-        }
         tx.execute(
             "UPDATE agents SET landed = ?, pr_number = ? WHERE id = ?",
             params![serde_json::to_string(landed)?, source, to],
         )?;
-        for number in &taken {
+        for pr in landed.prs() {
             tx.execute(
                 "INSERT OR IGNORE INTO agent_prs (agent_id, repo, number, state)
                  VALUES (?, ?, ?, 'OPEN')",
-                params![to, repo, number],
+                params![to, repo, pr.number],
             )?;
         }
         tx.commit()?;
-        Ok(from)
+        Ok(())
     }
 
     /// Records that the session opened the PR `key`, which is in `state`,
@@ -3393,13 +3491,12 @@ mod tests {
         assert!(db.cached_users(&logins, 101).unwrap().is_empty());
     }
 
-    /// Taking PRs moves them out of other sessions' landed PRs in one go,
-    /// filling in positional branches first, while those sessions keep
-    /// them among their PRs.
+    /// Joining PRs leaves them with the sessions that have them: every
+    /// session associated with a PR may push to it.
     #[test]
-    fn take_prs_moves_landed_prs() {
+    fn join_prs_takes_nothing_from_other_sessions() {
         let db = Db::in_memory();
-        for id in ["a", "b", "c"] {
+        for id in ["a", "b"] {
             db.create_agent(&AgentSession {
                 branch: format!("br-{id}"),
                 ..AgentSession::fixture(id, "o/n")
@@ -3410,40 +3507,213 @@ mod tests {
             number,
             url: "u".into(),
             branch: branch.into(),
-            lease: None,
+            ..Default::default()
         };
-        db.set_agent_landed(
-            "a",
-            &Landed::from_prs(vec![pr(4, ""), pr(5, ""), pr(6, "")]),
-        )
-        .unwrap();
-        for n in [4, 5, 6] {
-            db.add_agent_pr(
-                "a",
-                &PrKey {
-                    repo: "o/n".into(),
-                    number: n,
+        let theirs = Landed::from_prs(vec![pr(4, "x"), pr(5, "y")]);
+        db.set_agent_landed("a", &theirs).unwrap();
+        let joined = Landed::from_prs(vec![pr(4, "x")]);
+        db.join_prs("b", "o/n", &joined, Some(4)).unwrap();
+        let b = db.agent("b").unwrap().unwrap();
+        assert_eq!((b.landed, b.pr), (Some(joined), Some(4)));
+        assert_eq!(db.agent("a").unwrap().unwrap().landed, Some(theirs));
+        assert_eq!(db.agent_pr_list("b").unwrap().len(), 1);
+    }
+
+    /// Sessions from before every associated session could push become
+    /// associated with what they managed, started from and lost to a
+    /// takeover, with the head each last saw as far as it's known.
+    #[test]
+    fn migrates_managed_prs_to_associations() {
+        use grenadine_core::api::{Version, VersionKind};
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let before = MIGRATIONS
+            .iter()
+            .position(|m| matches!(m, Migration::AssociateSessions))
+            .unwrap();
+        let mut conn = Connection::open(path.path()).unwrap();
+        migrate(&mut conn, before).unwrap();
+        let db = Db {
+            conn: Mutex::new(conn),
+            _lock: None,
+        };
+        let store = |number: u64, branch: &str, base: &str, shas: &[&str]| {
+            let versions: Vec<Version> = shas
+                .iter()
+                .enumerate()
+                .map(|(i, sha)| Version {
+                    number: i as u32 + 1,
+                    sha: (*sha).into(),
+                    merge_base: None,
+                    kind: VersionKind::Initial,
+                    pushed_at: None,
+                    pushed_by: None,
+                    pushed_by_is_guess: false,
+                    missing: false,
+                })
+                .collect();
+            db.store_sync(
+                &PrMeta {
+                    key: PrKey {
+                        repo: "o/n".into(),
+                        number,
+                    },
+                    title: "t".into(),
+                    body: String::new(),
+                    author: "me".into(),
+                    state: "OPEN".into(),
+                    is_draft: false,
+                    queued: false,
+                    url: format!("u{number}"),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    base_ref: base.into(),
+                    head_ref: branch.into(),
+                    head_oid: shas.last().copied().unwrap_or_default().into(),
+                    ci: None,
+                    review: None,
+                    review_error: None,
                 },
-                "OPEN",
+                &versions,
+                &[],
+                None,
+                false,
+                None,
             )
             .unwrap();
+        };
+        store(4, "four", "main", &["h4a", "h4b"]);
+        store(5, "five", "four", &["h5"]);
+        store(6, "six", "five", &["h6"]);
+        let session = |id: &str, pr: Option<u64>, base: &str, landed: Option<&str>| {
+            db.create_agent(&AgentSession {
+                pr,
+                base_sha: base.into(),
+                ..AgentSession::fixture(id, "o/n")
+            })
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE agents SET landed = ? WHERE id = ?",
+                    params![landed, id],
+                )
+                .unwrap();
+        };
+        let shows = |id: &str, number: u64| {
+            let key = PrKey {
+                repo: "o/n".into(),
+                number,
+            };
+            db.add_agent_pr(id, &key, "OPEN").unwrap();
+        };
+        // Started from #4 and stacked #5 on it, which it pushed.
+        session(
+            "a",
+            Some(4),
+            "h4a",
+            Some(r#"{"pull_request":{"number":5,"url":"u5","branch":"five"}}"#),
+        );
+        shows("a", 5);
+        // Took #5 and #6 over and didn't push yet; opened and lost #4.
+        session(
+            "b",
+            None,
+            "t",
+            Some(
+                r#"{"stack":{"prs":[{"number":5,"url":"u5","branch":"five","lease":"h5"},
+                    {"number":6,"url":"u6","branch":"six","lease":"h6"}]}}"#,
+            ),
+        );
+        for n in [4, 5, 6] {
+            shows("b", n);
         }
+        // Landed on the checkout.
+        session("c", Some(4), "h4b", Some(r#"{"checkout":{"sha":"s"}}"#));
+        // Took #6 over and pushed to it, which cleared its lease, and
+        // stacked #7 on it on a branch of its own.
+        store(7, "agent-d", "six", &["h7"]);
+        db.create_agent(&AgentSession {
+            branch: "agent-d".into(),
+            ..AgentSession::fixture("d", "o/n")
+        })
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agents SET landed = ? WHERE id = 'd'",
+                [r#"{"stack":{"prs":[{"number":6,"url":"u6","branch":"six"},
+                    {"number":7,"url":"u7","branch":"agent-d-2"}]}}"#],
+            )
+            .unwrap();
+        // Session a picked #5's branch when it opened it.
+        let event = AgentEventKind::ToolUse {
+            id: "t".into(),
+            name: "mcp__grenadine__update_prs".into(),
+            input: r#"{"prs":[{"commit":"c5","branch":"five"}]}"#.into(),
+            parent: None,
+        };
+        db.conn()
+            .execute(
+                "INSERT INTO agent_events (agent_id, seq, event, at) VALUES ('a', 1, ?, 0)",
+                [serde_json::to_string(&event).unwrap()],
+            )
+            .unwrap();
+        drop(db);
+
+        let db = Db::open(path.path()).unwrap();
+        let prs = |id: &str| -> Vec<(u64, String, Option<String>, bool, bool)> {
+            db.agent(id)
+                .unwrap()
+                .unwrap()
+                .landed
+                .unwrap()
+                .prs()
+                .into_iter()
+                .map(|p| (p.number, p.branch, p.seen, p.joined, p.unpushed))
+                .collect()
+        };
         assert_eq!(
-            db.pr_managers("o/n", &[4, 5, 9], "b").unwrap(),
-            BTreeMap::from([(4, "a".to_owned()), (5, "a".to_owned())])
+            prs("a"),
+            [
+                (4, "four".to_owned(), Some("h4a".to_owned()), true, true),
+                (5, "five".to_owned(), Some("h5".to_owned()), false, false),
+            ]
         );
-        let taken = Landed::from_prs(vec![pr(4, "br-a"), pr(5, "br-a-2")]);
-        let from = db.take_prs("b", "o/n", &taken, Some(4)).unwrap();
-        assert_eq!(from, BTreeMap::from([("a".to_owned(), vec![4, 5])]));
-        let b = db.agent("b").unwrap().unwrap();
-        assert_eq!((b.landed, b.pr), (Some(taken), Some(4)));
         assert_eq!(
-            db.agent("a").unwrap().unwrap().landed,
-            Some(Landed::from_prs(vec![pr(6, "br-a-3")]))
+            prs("b"),
+            [
+                (4, "four".to_owned(), None, true, false),
+                (5, "five".to_owned(), Some("h5".to_owned()), true, true),
+                (6, "six".to_owned(), Some("h6".to_owned()), true, true),
+            ]
         );
-        assert_eq!(db.agent_pr_list("a").unwrap().len(), 3);
-        assert_eq!(db.agent_pr_list("b").unwrap().len(), 2);
-        assert_eq!(db.agent("c").unwrap().unwrap().landed, None);
+        assert_eq!(
+            db.agent("c").unwrap().unwrap().landed,
+            Some(Landed::Checkout { sha: "s".into() })
+        );
+        // #6 isn't on a branch d opens PRs on, so leaving it out won't
+        // close it.
+        assert_eq!(
+            prs("d"),
+            [
+                (6, "six".to_owned(), Some("h6".to_owned()), true, false),
+                (
+                    7,
+                    "agent-d-2".to_owned(),
+                    Some("h7".to_owned()),
+                    false,
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn picked_branches_are_the_new_prs_of_update_prs() {
+        let input = r#"{"prs":[{"pr":3,"commit":"a","branch":"x"},{"commit":"b","branch":"y"},
+            {"commit":"c"}]}"#;
+        assert_eq!(picked_branches("mcp__grenadine__update_prs", input), ["y"]);
+        assert_eq!(picked_branches("update_prs", input), ["y"]);
+        assert!(picked_branches("manage_prs", input).is_empty());
+        assert!(picked_branches("update_prs", "not json").is_empty());
     }
 
     /// Rows landed before pull requests recorded their branches still
@@ -3952,7 +4222,7 @@ mod tests {
             number,
             url: format!("https://github.com/o/n/pull/{number}"),
             branch: format!("feat-{number}"),
-            lease: None,
+            ..Default::default()
         };
         let landed = Landed::Stack {
             prs: vec![pr(3), pr(4)],
