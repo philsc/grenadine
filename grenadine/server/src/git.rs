@@ -53,7 +53,11 @@ pub struct Repo {
     /// It applies to pushes too: a `--quiet` push gets no progress from
     /// GitHub while it checks and applies the uploaded pack, so a push
     /// whose server side takes longer than this fails, possibly after
-    /// its refs landed. The next sync retries it.
+    /// its refs landed. The next sync retries it. The same goes for a
+    /// `--quiet` fetch whose server takes longer than this to build the
+    /// pack, such as the first fetch of a very large repository; that one
+    /// fails again on every retry. Keepalive packets don't help: they're
+    /// a few bytes every few seconds, far below `LOW_SPEED_LIMIT`.
     low_speed_time: u32,
 }
 
@@ -882,9 +886,12 @@ pub(crate) mod tests {
             "main",
         ]);
         let took = start.elapsed();
-        assert!(result.is_err(), "the fetch succeeded");
+        // Check that it was the stall abort, not some other quick failure
+        // such as git being unable to reach the listener at all.
+        let err = format!("{:#}", result.expect_err("the fetch succeeded"));
+        assert!(err.contains("too slow"), "{err}");
         assert!(
-            took < std::time::Duration::from_secs(20),
+            took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(20),
             "the fetch took {took:?}"
         );
         // The server thread is still asleep; let it go.
