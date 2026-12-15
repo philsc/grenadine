@@ -2194,13 +2194,18 @@ fn posts_own_review(
     let Ok(Some(review)) = state.db.auto_review_of(id) else {
         return false;
     };
+    let Ok(Some(session)) = state.db.agent(id) else {
+        return false;
+    };
     let Some(command) = input["command"].as_str() else {
         return false;
     };
+    let temp = std::env::temp_dir();
+    let dirs = [Path::new(&session.worktree), temp.as_path()];
     tool_name == "Bash"
         && std::iter::once(command)
             .chain(also.iter().map(String::as_str))
-            .all(|c| crate::auto_review::posts_review(c, &review.key))
+            .all(|c| crate::auto_review::posts_review(c, &review.key, &dirs))
 }
 
 /// Denies a request of an unattended session right away, showing the
