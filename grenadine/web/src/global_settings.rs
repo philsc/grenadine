@@ -1,6 +1,6 @@
 //! The settings that apply everywhere rather than to one repository:
-//! the theme, what tool rows show and which commands prompts don't
-//! suggest live in the browser's local storage, so they carry over
+//! the theme, what tool rows show, how PR and transcript times read and
+//! which commands prompts don't suggest live in the browser's local storage, so they carry over
 //! between sessions on the same machine. Whether pushes onto a session's
 //! PR ask first is kept on the server, which asks, so it holds with no
 //! page open and on every machine.
@@ -11,6 +11,7 @@ use leptos::task::spawn_local;
 
 use crate::settings::GearIcon;
 use crate::theme::{self, Theme};
+use crate::timestamps::{self, Timestamps};
 use crate::tool_summaries::{self, ToolSummaries};
 use crate::{Updates, api};
 
@@ -19,6 +20,7 @@ use crate::{Updates, api};
 pub(crate) struct GlobalSettings {
     pub(crate) theme: RwSignal<Theme>,
     pub(crate) tool_summaries: RwSignal<ToolSummaries>,
+    pub(crate) timestamps: RwSignal<Timestamps>,
     /// The commands left out of a prompt's suggestions, as typed.
     pub(crate) hidden_commands: RwSignal<String>,
 }
@@ -29,6 +31,7 @@ pub(crate) fn provide() -> GlobalSettings {
     GlobalSettings {
         theme: theme::signal(),
         tool_summaries: tool_summaries::signal(),
+        timestamps: timestamps::signal(),
         hidden_commands: crate::slash::hidden_signal(),
     }
 }
@@ -115,6 +118,17 @@ fn Dialog(open: RwSignal<bool>) -> impl IntoView {
                             >
                                 <option value="input">"Input"</option>
                                 <option value="description">"Description"</option>
+                            </select>
+                        </label>
+                        <label>"Timestamps"
+                            <select
+                                prop:value=move || settings.timestamps.get().as_str()
+                                on:change=move |ev| {
+                                    settings.timestamps.set(Timestamps::parse(&event_target_value(&ev)))
+                                }
+                            >
+                                <option value="relative">"Relative"</option>
+                                <option value="absolute">"Absolute"</option>
                             </select>
                         </label>
                         <label>"Hidden commands"

@@ -31,6 +31,7 @@ mod slash;
 mod tabs;
 mod terminal;
 mod theme;
+mod timestamps;
 mod tool_summaries;
 mod topbar;
 mod update;
@@ -305,6 +306,7 @@ fn App() -> impl IntoView {
     image_drafts::sweep(kept);
     provide_context(drafts);
     provide_context(global_settings::provide());
+    timestamps::provide_clock();
     provide_context(LocalResource::new(api::agent_backends));
     dictation::provide();
     provide_context(LocalResource::new(move || {
