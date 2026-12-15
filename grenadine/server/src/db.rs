@@ -582,6 +582,13 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE agents ADD COLUMN needs_input INTEGER NOT NULL DEFAULT 0;
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- Whether a check of whether the session needs input is running; see
+    -- Db::fail_open_needs_input_checks.
+    ALTER TABLE agents ADD COLUMN needs_input_check INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -1796,12 +1803,39 @@ impl Db {
 
     /// Records whether the session's last message asks the user for
     /// something. Returns whether that changed anything.
+    /// Settles any check that is still running, too.
     pub fn set_agent_needs_input(&self, id: &str, needs_input: bool) -> Result<bool> {
-        let changed = self.conn().execute(
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE agents SET needs_input_check = 0 WHERE id = ? AND needs_input_check",
+            [id],
+        )?;
+        let changed = conn.execute(
             "UPDATE agents SET needs_input = ?1 WHERE id = ?2 AND needs_input != ?1",
             params![needs_input, id],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Records whether a check of whether the session needs input is
+    /// running.
+    pub fn set_agent_needs_input_check(&self, id: &str, running: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input_check = ? WHERE id = ?",
+            params![running, id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks the sessions whose check was still running when the server
+    /// stopped as needing input, as a check that fails does: better to
+    /// show a session that doesn't wait than to hide one that does.
+    pub fn fail_open_needs_input_checks(&self) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input = 1, needs_input_check = 0 WHERE needs_input_check",
+            [],
+        )?;
+        Ok(())
     }
 
     /// The last block of text the agent wrote since the session's last
@@ -3937,6 +3971,17 @@ mod tests {
         assert!(db.set_agent_needs_input("a", false).unwrap());
         assert!(!db.agent("a").unwrap().unwrap().needs_input);
         assert!(!db.set_agent_needs_input("missing", true).unwrap());
+
+        // A check the server stopped during marks the session once it's
+        // back; setting the mark settles a check.
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", false).unwrap());
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.set_agent_needs_input("a", false).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
 
         assert_eq!(db.last_agent_text("a").unwrap(), None);
         let add = |kind| db.append_agent_event("a", &kind, 0).unwrap();

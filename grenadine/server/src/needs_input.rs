@@ -41,33 +41,48 @@ judge it.";
 /// done; a check that something has settled since marks nothing.
 ///
 /// A check that fails marks the session too: better to show a session
-/// that doesn't wait than to hide one that does.
+/// that doesn't wait than to hide one that does. So does one that the
+/// server stops during, once it's back.
 pub fn start(state: &Arc<State>, id: &str, asks: u64) {
     if !state.agents.summaries.load(Ordering::Relaxed) {
         return;
     }
+    // Something that settled the ask already leaves nothing to check.
+    let Some(pending) = state
+        .agents
+        .if_unsettled(id, asks, || state.db.set_agent_needs_input_check(id, true))
+    else {
+        return;
+    };
+    if let Err(e) = pending {
+        tracing::warn!("agent {id}: {e:#}");
+    }
     let (state, id) = (state.clone(), id.to_owned());
     tokio::spawn(async move {
-        let (backend, message) = match message(&state, &id) {
-            Ok(Some(found)) => found,
-            Ok(None) => return,
+        let needs_input = match message(&state, &id) {
+            Ok(Some((backend, message))) => run(&state, backend, &input(&message))
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("checking whether agent {id} needs input: {e:#}");
+                    true
+                }),
+            Ok(None) => false,
             Err(e) => {
                 tracing::warn!("agent {id}: {e:#}");
-                return;
+                false
             }
         };
-        let needs_input = run(&state, backend, &input(&message))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("checking whether agent {id} needs input: {e:#}");
-                true
-            });
-        if !needs_input {
-            return;
-        }
-        let changed = state
-            .agents
-            .if_unsettled(&id, asks, || set(&state, &id, true));
+        // What settled the ask meanwhile has settled the check too.
+        let changed = state.agents.if_unsettled(&id, asks, || {
+            if needs_input {
+                set(&state, &id, true)
+            } else {
+                if let Err(e) = state.db.set_agent_needs_input_check(&id, false) {
+                    tracing::warn!("agent {id}: {e:#}");
+                }
+                false
+            }
+        });
         if changed == Some(true) {
             state.send(ServerEvent::AgentsChanged);
         }
@@ -82,8 +97,9 @@ pub fn clear(state: &State, id: &str) {
     }
 }
 
-/// Records whether the session needs input. Returns whether that changed
-/// anything. The caller keeps a turn from starting meanwhile.
+/// Records whether the session needs input, which settles any check of
+/// it still running. Returns whether that changed anything. The caller
+/// keeps a turn from starting meanwhile.
 pub fn set(state: &State, id: &str, needs_input: bool) -> bool {
     state
         .db

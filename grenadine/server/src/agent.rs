@@ -1140,6 +1140,7 @@ impl Agents {
     ) -> Result<Agents> {
         db.interrupt_agents()?;
         db.interrupt_auto_reviews(now())?;
+        db.fail_open_needs_input_checks()?;
         // The backend runs in the worktrees, so a relative path would
         // resolve differently there.
         let worktrees = std::path::absolute(&worktrees)?;
@@ -2543,11 +2544,7 @@ async fn run(state: Arc<State>, id: String) {
                     Ok(Some(s)) => s.backend.agent_name(),
                     _ => AgentBackend::default().agent_name(),
                 };
-                let _ = emit(
-                    &state,
-                    &id,
-                    AgentEventKind::WrapUpFailed(format!("{agent}'s turn didn't finish")),
-                );
+                wrap_up_failed(&state, &id, format!("{agent}'s turn didn't finish"));
             }
             return;
         };
@@ -2630,14 +2627,10 @@ async fn continue_wrap_up(state: &Arc<State>, id: &str) {
     // A landing tool call lands the same work; it wins.
     if state.agents.with_live(id, |l| l.landing) {
         state.agents.with_live(id, |l| l.wrap_up = None);
-        let _ = emit(
+        wrap_up_failed(
             state,
             id,
-            AgentEventKind::WrapUpFailed(
-                "the agent is landing this session's work already; wrap up again once it's \
-                 done"
-                    .into(),
-            ),
+            "the agent is landing this session's work already; wrap up again once it's done".into(),
         );
         return;
     }
@@ -2670,14 +2663,31 @@ async fn continue_wrap_up(state: &Arc<State>, id: &str) {
         Err(e) => Err(e),
     };
     state.agents.with_live(id, |l| l.wrap_up = None);
-    let kind = match outcome {
-        Ok(landed) => AgentEventKind::Landed(landed),
+    match outcome {
+        Ok(landed) => {
+            let _ = emit(state, id, AgentEventKind::Landed(landed));
+        }
         Err(e) => {
             tracing::warn!("agent {id}: wrapping up: {e:#}");
-            AgentEventKind::WrapUpFailed(format!("{e:#}"))
+            wrap_up_failed(state, id, format!("{e:#}"));
         }
-    };
-    let _ = emit(state, id, kind);
+    }
+}
+
+/// Reports that the session's wrap-up failed for `reason`. That's the
+/// user's to act on, so the session needs input until a turn or the user
+/// settles it, unless a turn has taken over already.
+fn wrap_up_failed(state: &State, id: &str, reason: String) {
+    let _ = emit(state, id, AgentEventKind::WrapUpFailed(reason));
+    let marked = state
+        .agents
+        .with_existing_live(id, |l| {
+            (!l.running && l.queue.is_empty()).then(|| crate::needs_input::set(state, id, true))
+        })
+        .flatten();
+    if marked == Some(true) {
+        state.send(ServerEvent::AgentsChanged);
+    }
 }
 
 /// Why a landing that pushed its commits but opened none of its PRs
@@ -8130,6 +8140,17 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         panic!("the wrap-up didn't finish");
     }
 
+    /// Waits for the session to be marked as needing input.
+    async fn needs_input_marked(state: &State, id: &str) {
+        for _ in 0..100 {
+            if state.db.agent(id).unwrap().unwrap().needs_input {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the session wasn't marked as needing input");
+    }
+
     #[tokio::test]
     async fn wraps_up_after_the_running_turn() {
         use crate::git::tests::run;
@@ -8216,6 +8237,17 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             wrap(&state, id, WrapUpTarget::Checkout).await,
             AgentEventKind::WrapUpFailed("there are no commits to land".into())
         );
+        // That's the user's to act on, until the next turn.
+        needs_input_marked(&state, id).await;
+        send(
+            &state,
+            id,
+            "commit b again".into(),
+            PermissionMode::from("auto"),
+            None,
+        );
+        wait_for_turns(&state, id, 4).await;
+        assert!(!state.db.agent(id).unwrap().unwrap().needs_input);
     }
 
     #[tokio::test]
@@ -8235,6 +8267,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             panic!("{:?}", state.db.agent_events(&session.id));
         };
         assert!(e.contains("conflict"), "{e}");
+        // Whatever the fix turn said, the user has to step in.
+        needs_input_marked(&state, &session.id).await;
         let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
         assert_eq!(
             log.matches("Wrap up: rebase your commits onto").count(),
