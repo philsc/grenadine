@@ -61,10 +61,13 @@ pub struct Repo {
     low_speed_time: u32,
 }
 
-/// Whether a failed fetch's error came from the connection rather than
-/// from a commit the server doesn't have.
+/// Whether a failed fetch's error came from a stalled or unreachable
+/// connection rather than from a commit the server doesn't have. A stall
+/// mid-transfer shows as `RPC failed; curl 28 Operation too slow`.
+/// Other `RPC failed` errors, such as an HTTP 5xx, don't count, so that a
+/// missing commit can never block its whole batch on every sync.
 fn is_transport_error(err: &str) -> bool {
-    ["too slow", "unable to access", "RPC failed"]
+    ["too slow", "unable to access"]
         .iter()
         .any(|m| err.contains(m))
 }
@@ -926,7 +929,7 @@ pub(crate) mod tests {
         let port = silent_server();
         let f = fixture();
         let mut repo = f.clone.clone();
-        repo.low_speed_time = 2;
+        repo.low_speed_time = 3;
         // Send the GitHub URL that fetch_commits uses to the silent server
         // instead of the fixture's upstream.
         repo.git(&[
@@ -947,9 +950,10 @@ pub(crate) mod tests {
         let failed = repo.fetch_commits(&[a.clone(), b.clone()]);
         let took = start.elapsed();
         assert_eq!(failed, [a, b]);
-        // One stalled fetch, not one more for each commit.
+        // One stalled fetch, not one more for each commit, which would
+        // take at least three times `low_speed_time`.
         assert!(
-            took < std::time::Duration::from_secs(4),
+            took < std::time::Duration::from_secs(2 * u64::from(repo.low_speed_time)),
             "fetch_commits took {took:?}"
         );
     }
