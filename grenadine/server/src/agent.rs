@@ -7362,6 +7362,27 @@ read -r more && echo "more: $more" >> {log}
         assert_eq!(session.status, AgentStatus::Idle);
     }
 
+    /// A task's end without its tool call's id still ends the task the
+    /// turn waits on, by its task id, so stdin closes and Claude exits.
+    #[tokio::test]
+    async fn a_task_end_without_a_tool_call_lets_the_turn_end() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"started"}'
+sleep 0.5
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","status":"completed"}'
+# Its stdin closes after the task's end; a hang here fails the test.
+read -r more
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_status(&state, &session.id, AgentStatus::Idle).await;
+    }
+
     /// Once the agent has answered, its turn takes no more hints, even
     /// while its process goes on: a prompt sent then is a turn of its own.
     #[tokio::test]
