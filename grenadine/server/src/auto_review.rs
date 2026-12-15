@@ -54,7 +54,8 @@ pub const NOTE: &str = "This is an unattended pull request review. Nobody reads 
     pull request: inline comments on the lines they're about, and a short summary. Use `gh`, \
     e.g. `gh api` for the inline comments and `gh pr review --comment` for the summary. This is \
     the author's own pull request, so post a comment review: GitHub doesn't let them approve it \
-    or request changes. If the skill you were asked to run posts the review itself, don't post \
+    or request changes. A review posted with `gh api .../reviews` needs `-f event=COMMENT`: \
+    without it, GitHub keeps the review as a pending one that nobody sees. If the skill you were asked to run posts the review itself, don't post \
     it a second time. If you find nothing worth raising, post a short comment that says so. \
     Don't commit, push, or change the pull request's branch, title or description.";
 
@@ -111,7 +112,7 @@ pub(crate) fn posts_review_from_file(cmd: &str, key: &PrKey) -> bool {
 /// with a body from a file.
 pub const POST_INLINE: &str = "An unattended review can't post a body from a file: gh runs \
      outside the sandbox. Put the body in the command in single quotes instead, e.g. \
-     `gh pr review <number> --comment --body '...'`, or `-f body='...'` with `gh api`.";
+     `gh pr review <number> --comment --body '...'`, or `-f body='...' -f event=COMMENT` with `gh api`.";
 
 /// Whether `cmd` only posts a review on `key`'s pull request, reading
 /// its body from files only if `files`.
@@ -234,12 +235,15 @@ fn pr_review_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
 
 /// Whether the arguments of `gh api` post a review, or review comments,
 /// on `key`'s pull request: a POST, by default or by `--method`, to its
-/// `reviews` or `comments`, with fields and as a comment review. They
-/// may come from files only if `files`. Nothing else is allowed, not
-/// even `--jq`: gh's jq can read gh's environment, `$ENV`, which the
+/// `reviews` or `comments`, with fields and as a comment review. A
+/// review needs `event=COMMENT`: without an `event`, GitHub keeps it as
+/// the user's pending review, which the agent can't submit and which
+/// keeps the user from starting another. The fields may come from files
+/// only if `files`, and then `--input` may set the event. Nothing else
+/// is allowed, not even `--jq`: gh's jq can read gh's environment, `$ENV`, which the
 /// sandbox may hide from the agent.
 fn api_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
-    let (mut endpoint, mut fields) = (false, false);
+    let (mut endpoint, mut reviews, mut fields, mut event) = (false, false, false, false);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
         let (name, inline) = option_value(arg);
@@ -252,23 +256,29 @@ fn api_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
             }
             "-f" | "--raw-field" | "-F" | "--field" => {
                 let typed = matches!(name, "-F" | "--field");
-                if !value().is_some_and(|f| field_ok(f, typed, files)) {
+                let Some(field) = value().filter(|f| field_ok(f, typed, files)) else {
                     return false;
-                }
+                };
+                event |= field.starts_with("event=");
                 fields = true;
             }
-            "--input" if files => fields |= value().is_some(),
+            "--input" if files => {
+                let input = value().is_some();
+                fields |= input;
+                event |= input;
+            }
             "--silent" if inline.is_none() => {}
             path if !endpoint && !path.starts_with('-') => {
                 if !pr_endpoint(path, key) {
                     return false;
                 }
                 endpoint = true;
+                reviews = path.ends_with("/reviews");
             }
             _ => return false,
         }
     }
-    endpoint && fields
+    endpoint && fields && (event || !reviews)
 }
 
 /// Whether `path` is the `reviews` or `comments` endpoint of `key`'s
@@ -1929,7 +1939,7 @@ sleep 30
         );
         let [post_call, post_ask] = run(
             "call_post",
-            "gh api repos/{owner}/{repo}/pulls/2/reviews --method POST -f body='`ok`'",
+            "gh api repos/{owner}/{repo}/pulls/2/reviews --method POST -f body='`ok`' -f event=COMMENT",
         );
         let [merge_call, merge_ask] = run("call_merge", "gh pr merge 2");
         let steps = vec![
@@ -1998,7 +2008,7 @@ sleep 30
             "gh api repos/{owner}/{repo}/pulls/7/reviews -f body='## Notes' -f event=COMMENT",
             "gh api repos/O/R/pulls/7/reviews -F body=hi -F event=COMMENT",
             "gh api repos/o/r/pulls/7/comments -f body=@me -f path=a.rs",
-            "gh api repos/o/r/pulls/7/reviews --method=post -f 'comments[][path]=a.rs' --silent",
+            "gh api repos/o/r/pulls/7/reviews --method=post -f 'comments[][path]=a.rs' -f event=COMMENT --silent",
             "gh pr review 7 --comment --body 'Looks `fine`; $(not run) | \"x\"\n\n## Notes'",
             "gh pr review 7 --comment --body 'it'\\''s fine'",
             "gh pr review -R o/r 7 -c -b hi",
@@ -2038,6 +2048,11 @@ sleep 30
             "gh api repos/o/r/pulls/7/reviews -f body=hi -f event=APPROVE",
             "gh api repos/o/r/pulls/7/reviews -f body=hi -F event=REQUEST_CHANGES",
             "gh api repos/o/r/pulls/7/reviews -f body=hi -f event=comment",
+            // Without an event, GitHub keeps the review as the user's
+            // pending one, which the agent can't submit.
+            "gh api repos/o/r/pulls/7/reviews -f body=hi",
+            "gh api repos/o/r/pulls/7/reviews --method=post -f 'comments[][path]=a.rs' --silent",
+            "gh api repos/o/r/pulls/7/reviews -F body=@b.md",
             // What gh would show the agent besides: its jq reads gh's
             // environment, which the sandbox may hide.
             "gh api repos/o/r/pulls/7/comments -f body=x -f path=a.rs -F line=1 --jq '$ENV'",
