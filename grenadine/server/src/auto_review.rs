@@ -268,6 +268,17 @@ fn version_range(detail: &PrDetail, sha: &str) -> Option<(String, String)> {
         .and_then(|v| Some((v.merge_base.clone()?, v.sha.clone())))
 }
 
+/// Whether the commit of `detail`'s latest version at `sha` is gone, as
+/// a sync found it. A head that no version has isn't known to be gone.
+fn gone(detail: &PrDetail, sha: &str) -> bool {
+    detail
+        .versions
+        .iter()
+        .rev()
+        .find(|v| v.sha == sha)
+        .is_some_and(|v| v.missing)
+}
+
 /// An earlier review of `key` whose changes are the same as those at
 /// `head`, e.g. because `head` is that review's head rebased: the head
 /// whose review posted, and the merge-base `head`'s changes are taken
@@ -286,7 +297,10 @@ async fn same_changes(
     // against the target branch's tip on every sync, so for a PR stacked
     // on another one it moves when the stack is restacked; reviews that
     // didn't record theirs fall back to it.
+    // A reviewed head whose commit is gone can't be diffed until a fetch
+    // brings it back, so git isn't run, and warns, on every poll.
     let old = match state.db.auto_review_base(reviewed.id) {
+        Ok(Some(_)) if gone(detail, reviewed_head) => None,
         Ok(Some(base)) => Some((base, reviewed_head.to_owned())),
         Ok(None) => version_range(detail, reviewed_head),
         Err(e) => {
@@ -2354,6 +2368,18 @@ sleep 30
         agent::delete(&state, r.session.as_ref().unwrap())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn which_heads_are_gone() {
+        let mut d = detail(1, None);
+        let mut missing = version(2, "a", None);
+        missing.missing = true;
+        d.versions = vec![version(1, "a", Some("m")), missing, version(3, "b", None)];
+        assert!(gone(&d, "a"));
+        assert!(!gone(&d, "b"));
+        // A head without a version isn't known to be gone.
+        assert!(!gone(&d, "c"));
     }
 
     #[test]
