@@ -1855,15 +1855,18 @@ impl Db {
     }
 
     /// The last block of text the agent wrote since the session's last
-    /// prompt, if it wrote any.
+    /// prompt or delivered hint, if it wrote any. A text from before a
+    /// hint isn't the last message: the hint may have answered it.
     pub fn last_agent_text(&self, id: &str) -> Result<Option<String>> {
         let conn = self.conn();
-        // Only the last text or prompt decides, so only that row is read
-        // and parsed. Events are stored with their kind as the only key.
+        // Only the last text, prompt or delivered hint decides, so only
+        // that row is read and parsed. Events are stored with their kind
+        // as the only key.
         let event: Option<String> = conn
             .query_row(
                 r#"SELECT event FROM agent_events WHERE agent_id = ?
-                 AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%')
+                 AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%'
+                      OR event LIKE '{"hint_delivered":%')
                  ORDER BY seq DESC LIMIT 1"#,
                 [id],
                 |r| r.get(0),
@@ -4066,6 +4069,15 @@ mod tests {
         // A turn that wrote nothing has no last message.
         add(AgentEventKind::Prompt("again".into()));
         assert_eq!(db.last_agent_text("a").unwrap(), None);
+        // Nor does one whose text came only before a delivered hint; a
+        // dropped hint never reached the agent.
+        add(AgentEventKind::Text("Third".into()));
+        add(AgentEventKind::HintDropped { id: "h1".into() });
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Third"));
+        add(AgentEventKind::HintDelivered { id: "h2".into() });
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        add(AgentEventKind::Text("Fourth".into()));
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Fourth"));
     }
 
     #[test]
