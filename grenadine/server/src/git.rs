@@ -602,6 +602,8 @@ impl Repo {
     /// The stable patch-id of the diff from `from` to `to`, which is the
     /// same for two diffs that change the same lines in the same way,
     /// whatever their line numbers. `None` when they don't differ.
+    /// Whitespace counts: it can change what code does, e.g. Python's
+    /// indentation.
     pub fn diff_patch_id(&self, from: &str, to: &str) -> Result<Option<String>> {
         // diff-tree is plumbing, so the user's diff settings don't apply.
         let diff = self.git(&[
@@ -614,7 +616,7 @@ impl Repo {
         ])?;
         let mut child = self
             .command()
-            .args(["patch-id", "--stable"])
+            .args(["patch-id", "--verbatim"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -953,6 +955,11 @@ pub(crate) mod tests {
         assert_eq!(change, id(&r.main, &r.rebased));
         assert_ne!(change, id(&r.main, &r.changed));
         assert_eq!(id(&r.main, &r.main), None);
+        // A change that differs only in whitespace is another change.
+        let dir = &f.clone.path;
+        run(dir, &["checkout", "-q", &r.main]);
+        let spaced = commit(dir, "b", " x\n");
+        assert_ne!(change, id(&r.main, &spaced));
         assert!(f.clone.diff_patch_id(&r.main, "0000").is_err());
     }
 

@@ -582,6 +582,15 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE auto_reviews ADD COLUMN same_as TEXT;
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- The merge-base the PR's changes at head_oid were taken from when
+    -- it was reviewed or skipped. A later sync recomputes the version's
+    -- merge-base against the target branch's tip then, which for a PR
+    -- stacked on another one moves when the stack is restacked.
+    ALTER TABLE auto_reviews ADD COLUMN base TEXT;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -2172,13 +2181,15 @@ impl Db {
         Ok((n > 0).then(|| conn.last_insert_rowid()))
     }
 
-    /// Records that `key` at `head_oid` needs no review, since its
-    /// changes are the same as at `same_as`, which was reviewed. Returns
-    /// its id.
+    /// Records that `key` at `head_oid`, whose changes are taken from
+    /// `base`, needs no review, since its changes are the same as at
+    /// `same_as`, which was reviewed. Returns its id.
+    #[allow(clippy::too_many_arguments)]
     pub fn skip_auto_review(
         &self,
         key: &PrKey,
         head_oid: &str,
+        base: &str,
         title: &str,
         url: &str,
         same_as: &str,
@@ -2186,14 +2197,35 @@ impl Db {
     ) -> Result<i64> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO auto_reviews (repo, number, head_oid, title, url, state, started_at,
-                                       finished_at, same_as)
-             VALUES (?, ?, ?, ?, ?, 'skipped', ?, ?, ?)",
+            "INSERT INTO auto_reviews (repo, number, head_oid, base, title, url, state,
+                                       started_at, finished_at, same_as)
+             VALUES (?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?)",
             params![
-                key.repo, key.number, head_oid, title, url, now, now, same_as
+                key.repo, key.number, head_oid, base, title, url, now, now, same_as
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Records that the review `id` takes the PR's changes from `base`.
+    pub fn set_auto_review_base(&self, id: i64, base: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE auto_reviews SET base = ? WHERE id = ?",
+            params![base, id],
+        )?;
+        Ok(())
+    }
+
+    /// The merge-base the review `id` took the PR's changes from, if
+    /// it's known.
+    pub fn auto_review_base(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT base FROM auto_reviews WHERE id = ?", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
     }
 
     /// The queued reviews, oldest first.
