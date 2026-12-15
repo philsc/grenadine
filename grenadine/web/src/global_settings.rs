@@ -1,9 +1,9 @@
 //! The settings that apply everywhere rather than to one repository:
 //! the theme, what tool rows show, how PR and transcript times read and
-//! which commands prompts don't suggest live in the browser's local storage, so they carry over
-//! between sessions on the same machine. Whether pushes onto a session's
-//! PR ask first is kept on the server, which asks, so it holds with no
-//! page open and on every machine.
+//! which commands prompts don't suggest live in the browser's local
+//! storage, so they carry over between sessions on the same machine.
+//! Whether pushes onto a session's PR ask first is kept on the server,
+//! which asks, so it holds with no page open and on every machine.
 
 use grenadine_core::api::{ApprovePrPushes, GlobalSettings as ServerSettings};
 use leptos::prelude::*;

@@ -1682,7 +1682,7 @@ class InboxTest(ServerTestCase):
             .nth(1)
             .locator(".comment-meta a")
         )
-        expect(link).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
+        expect(link).to_have_text(re.compile(AGO))
         expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
 
         # A version's pushed time reads the same way.
@@ -1694,7 +1694,7 @@ class InboxTest(ServerTestCase):
         picker = self.page.locator("details.picker")
         picker.locator("summary").click()
         vtime = picker.locator(".vtime").first
-        expect(vtime).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
+        expect(vtime).to_have_text(re.compile(AGO))
         expect(vtime).to_have_attribute("title", local(pushed_ts))
         picker.locator("summary").click()
 
@@ -6630,7 +6630,7 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-text strong")).to_have_text(
             "please write a note"
         )
-        relative = re.compile(r"^(just now|\d+[mhd] ago)$")
+        relative = re.compile(rf"^{AGO}$")
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC-0[78]:00$")
         for msg in [".turn-msg-user", ".turn-msg-agent"]:
             at = transcript.locator(f"{msg} .turn-time").first
