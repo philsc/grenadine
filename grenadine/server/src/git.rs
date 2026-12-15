@@ -61,6 +61,14 @@ pub struct Repo {
     low_speed_time: u32,
 }
 
+/// Whether a failed fetch's error came from the connection rather than
+/// from a commit the server doesn't have.
+fn is_transport_error(err: &str) -> bool {
+    ["too slow", "unable to access", "RPC failed"]
+        .iter()
+        .any(|m| err.contains(m))
+}
+
 /// Parses `owner/name` out of a GitHub remote URL.
 fn github_slug(url: &str) -> Option<String> {
     let rest = url
@@ -208,8 +216,17 @@ impl Repo {
             args.extend_from_slice(shas);
             self.git(&args)
         };
-        if fetch(&wanted).is_ok() {
-            return Vec::new();
+        let err = match fetch(&wanted) {
+            Ok(_) => return Vec::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        // A stalled or unreachable connection fails every fetch the same
+        // way, and each would wait out `low_speed_time` again under the
+        // repository's git lock. Give up on the whole batch and let the
+        // next sync retry it.
+        if wanted.len() == 1 || is_transport_error(&err) {
+            tracing::warn!("{}: can't fetch {}: {err}", self.slug, wanted.join(" "));
+            return wanted.into_iter().map(str::to_owned).collect();
         }
         // One unavailable commit fails the whole fetch; find out which.
         wanted
@@ -865,16 +882,24 @@ pub(crate) mod tests {
         assert!(env["GIT_CONFIG_VALUE_2"].starts_with("Authorization: Basic "));
     }
 
-    #[test]
-    fn a_fetch_from_a_server_that_never_answers_fails() {
-        // Accepts connections and never answers, like a dead connection.
+    /// Listens on a local port that accepts connections and never
+    /// answers, like a dead connection, and returns the port. The
+    /// listener thread is left running; it ends with the test process.
+    fn silent_server() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            drop(stream);
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                open.push(stream);
+            }
         });
+        port
+    }
+
+    #[test]
+    fn a_fetch_from_a_server_that_never_answers_fails() {
+        let port = silent_server();
         let f = fixture();
         let mut repo = f.clone.clone();
         repo.low_speed_time = 2;
@@ -894,8 +919,39 @@ pub(crate) mod tests {
             took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(20),
             "the fetch took {took:?}"
         );
-        // The server thread is still asleep; let it go.
-        drop(accepted);
+    }
+
+    #[test]
+    fn fetching_commits_from_a_server_that_never_answers_gives_up_once() {
+        let port = silent_server();
+        let f = fixture();
+        let mut repo = f.clone.clone();
+        repo.low_speed_time = 2;
+        // Send the GitHub URL that fetch_commits uses to the silent server
+        // instead of the fixture's upstream.
+        repo.git(&[
+            "config",
+            "--unset",
+            &format!("url.{}.insteadOf", f.upstream.display()),
+        ])
+        .unwrap();
+        repo.git(&[
+            "config",
+            &format!("url.http://127.0.0.1:{port}/.insteadOf"),
+            "https://github.com/",
+        ])
+        .unwrap();
+        let a = "1234567890123456789012345678901234567890".to_owned();
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+        let start = std::time::Instant::now();
+        let failed = repo.fetch_commits(&[a.clone(), b.clone()]);
+        let took = start.elapsed();
+        assert_eq!(failed, [a, b]);
+        // One stalled fetch, not one more for each commit.
+        assert!(
+            took < std::time::Duration::from_secs(4),
+            "fetch_commits took {took:?}"
+        );
     }
 
     pub(crate) struct Fixture {
