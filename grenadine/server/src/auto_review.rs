@@ -18,7 +18,6 @@
 //! at most one review queued or running at a time.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,10 +93,29 @@ pub const POST_ALLOWED: &str = "Allowed without asking: it posts this review on 
 /// it wherever the shell is.
 ///
 /// `gh` runs outside the agent's sandbox, so it may read files the
-/// agent itself can't. A file it reads a body from has to be given by
-/// its absolute path and lie, after following symlinks, in one of
-/// `dirs`: the review's worktree and the temp directory.
-pub(crate) fn posts_review(cmd: &str, key: &PrKey, dirs: &[&Path]) -> bool {
+/// agent itself can't, and it opens them only after this check, when a
+/// symlink may point elsewhere. So the body has to be in the command:
+/// no `--body-file`, `--input` or `-F name=@path`.
+pub(crate) fn posts_review(cmd: &str, key: &PrKey) -> bool {
+    posts(cmd, key, false)
+}
+
+/// Whether `cmd` would only post a review on `key`'s pull request if it
+/// were allowed to read its body from a file, so the review can be told
+/// to put the body in the command instead.
+pub(crate) fn posts_review_from_file(cmd: &str, key: &PrKey) -> bool {
+    !posts(cmd, key, false) && posts(cmd, key, true)
+}
+
+/// What an unattended review is told when it asks to post its review
+/// with a body from a file.
+pub const POST_INLINE: &str = "An unattended review can't post a body from a file: gh runs \
+     outside the sandbox. Put the body in the command in single quotes instead, e.g. \
+     `gh pr review <number> --comment --body '...'`, or `-f body='...'` with `gh api`.";
+
+/// Whether `cmd` only posts a review on `key`'s pull request, reading
+/// its body from files only if `files`.
+fn posts(cmd: &str, key: &PrKey, files: bool) -> bool {
     if !literal_outside_single_quotes(cmd) {
         return false;
     }
@@ -106,8 +124,8 @@ pub(crate) fn posts_review(cmd: &str, key: &PrKey, dirs: &[&Path]) -> bool {
     };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["gh", "pr", "review", rest @ ..] => pr_review_posts(rest, key, dirs),
-        ["gh", "api", rest @ ..] => api_posts(rest, key, dirs),
+        ["gh", "pr", "review", rest @ ..] => pr_review_posts(rest, key, files),
+        ["gh", "api", rest @ ..] => api_posts(rest, key, files),
         _ => false,
     }
 }
@@ -169,30 +187,11 @@ fn is_repo(value: &str, key: &PrKey) -> bool {
     value.eq_ignore_ascii_case(&key.repo)
 }
 
-/// Whether `path` is absolute and is a file in one of `dirs`, after
-/// following symlinks and `..`.
-fn readable_file(path: &str, dirs: &[&Path]) -> bool {
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        return false;
-    }
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    path.is_file()
-        && dirs
-            .iter()
-            .filter_map(|d| d.canonicalize().ok())
-            .any(|d| path.starts_with(d))
-}
-
-/// Whether the value of `gh api -F` is fine to post: a literal, or
-/// `@` and a file in one of `dirs`.
-fn field_ok(field: &str, dirs: &[&Path]) -> bool {
+/// Whether the value of `gh api -F` is fine to post: a literal, or, if
+/// `files`, `@` and a file.
+fn field_ok(field: &str, files: bool) -> bool {
     match field.split_once('=') {
-        Some((_, value)) => value
-            .strip_prefix('@')
-            .is_none_or(|path| readable_file(path, dirs)),
+        Some((_, value)) => files || !value.starts_with('@'),
         None => false,
     }
 }
@@ -207,8 +206,8 @@ fn option_value(word: &str) -> (&str, Option<&str>) {
 
 /// Whether the arguments of `gh pr review` post a comment review on
 /// `key`'s pull request: its number, `--comment`, a body, and at most the
-/// repository's name. A body file has to be in one of `dirs`.
-fn pr_review_posts(args: &[&str], key: &PrKey, dirs: &[&Path]) -> bool {
+/// repository's name. The body may come from a file only if `files`.
+fn pr_review_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
     let number = key.number.to_string();
     let (mut pr, mut comment, mut body) = (false, false, false);
     let mut args = args.iter();
@@ -218,12 +217,7 @@ fn pr_review_posts(args: &[&str], key: &PrKey, dirs: &[&Path]) -> bool {
         match name {
             "-c" | "--comment" if inline.is_none() => comment = true,
             "-b" | "--body" => body |= value().is_some(),
-            "-F" | "--body-file" => {
-                if !value().is_some_and(|f| readable_file(f, dirs)) {
-                    return false;
-                }
-                body = true;
-            }
+            "-F" | "--body-file" if files => body |= value().is_some(),
             "-R" | "--repo" => {
                 if !value().is_some_and(|r| is_repo(r, key)) {
                     return false;
@@ -238,9 +232,9 @@ fn pr_review_posts(args: &[&str], key: &PrKey, dirs: &[&Path]) -> bool {
 
 /// Whether the arguments of `gh api` post a review, or review comments,
 /// on `key`'s pull request: a POST, by default or by `--method`, to its
-/// `reviews` or `comments`, with fields or an input file. The files it
-/// reads have to be in one of `dirs`.
-fn api_posts(args: &[&str], key: &PrKey, dirs: &[&Path]) -> bool {
+/// `reviews` or `comments`, with fields. They may come from files only
+/// if `files`.
+fn api_posts(args: &[&str], key: &PrKey, files: bool) -> bool {
     let (mut endpoint, mut fields) = (false, false);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -254,17 +248,12 @@ fn api_posts(args: &[&str], key: &PrKey, dirs: &[&Path]) -> bool {
             }
             "-f" | "--raw-field" => fields |= value().is_some(),
             "-F" | "--field" => {
-                if !value().is_some_and(|f| field_ok(f, dirs)) {
+                if !value().is_some_and(|f| field_ok(f, files)) {
                     return false;
                 }
                 fields = true;
             }
-            "--input" => {
-                if !value().is_some_and(|f| readable_file(f, dirs)) {
-                    return false;
-                }
-                fields = true;
-            }
+            "--input" if files => fields |= value().is_some(),
             "-H" | "--header" | "-q" | "--jq" => {
                 if value().is_none() {
                     return false;
@@ -1935,16 +1924,18 @@ sleep 30
             call["update"]["sessionUpdate"] = "tool_call".into();
             [call, ask]
         };
-        let review = tempfile::NamedTempFile::new().unwrap();
+        let [file_call, file_ask] = run(
+            "call_file",
+            "gh api repos/{owner}/{repo}/pulls/2/reviews --method POST --input /tmp/r.json",
+        );
         let [post_call, post_ask] = run(
             "call_post",
-            &format!(
-                "gh api repos/{{owner}}/{{repo}}/pulls/2/reviews --method POST --input {}",
-                review.path().display()
-            ),
+            "gh api repos/{owner}/{repo}/pulls/2/reviews --method POST -f body='`ok`'",
         );
         let [merge_call, merge_ask] = run("call_merge", "gh pr merge 2");
         let steps = vec![
+            file_call,
+            file_ask,
             post_call,
             post_ask,
             merge_call,
@@ -1960,14 +1951,13 @@ sleep 30
                 .unwrap_or_else(|| panic!("no reply to {rpc}"))["result"]
                 .clone()
         };
-        assert_eq!(
-            reply("session/request_permission-1"),
-            serde_json::json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
-        );
+        let deny = serde_json::json!({"outcome": {"outcome": "selected", "optionId": "deny"}});
+        assert_eq!(reply("session/request_permission-1"), deny);
         assert_eq!(
             reply("session/request_permission-2"),
-            serde_json::json!({"outcome": {"outcome": "selected", "optionId": "deny"}})
+            serde_json::json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
         );
+        assert_eq!(reply("session/request_permission-3"), deny);
         let answers: Vec<_> = state
             .db
             .agent_events(&id)
@@ -1983,6 +1973,7 @@ sleep 30
         assert_eq!(
             answers,
             [
+                ("call_file".to_owned(), false, POST_INLINE.to_owned()),
                 ("call_post".to_owned(), true, POST_ALLOWED.to_owned()),
                 (
                     "call_merge".to_owned(),
@@ -2002,63 +1993,34 @@ sleep 30
             repo: "o/r".into(),
             number: 7,
         };
-        // The review's worktree and the temp directory, each with a body
-        // file, and a directory outside both with a secret.
-        let root = tempfile::tempdir().unwrap();
-        let (worktree, temp, home) = (
-            root.path().join("worktree"),
-            root.path().join("tmp"),
-            root.path().join("home"),
-        );
-        for (dir, file) in [(&worktree, "r.json"), (&temp, "b.md"), (&home, "key")] {
-            std::fs::create_dir_all(dir.join("sub")).unwrap();
-            std::fs::write(dir.join(file), "x").unwrap();
-        }
-        std::os::unix::fs::symlink(home.join("key"), temp.join("link")).unwrap();
-        let dirs = [worktree.as_path(), temp.as_path()];
-        let (w, t, h) = (
-            worktree.display().to_string(),
-            temp.display().to_string(),
-            home.display().to_string(),
-        );
-        let posts = |cmd: &str| posts_review(cmd, &key, &dirs);
+        let posts = |cmd: &str| posts_review(cmd, &key);
         for cmd in [
-            format!("gh api repos/o/r/pulls/7/reviews --method POST --input {w}/r.json"),
-            "gh api /repos/o/r/pulls/7/comments -X POST -f body=hi -f path=a.rs -F line=3".into(),
-            format!(
-                "gh api repos/{{owner}}/{{repo}}/pulls/7/reviews -F body=@{t}/b.md -f event=COMMENT"
-            ),
-            format!(
-                "gh api -H \"Accept: application/vnd.github+json\" repos/O/R/pulls/7/reviews --input {t}/sub/../b.md"
-            ),
-            format!("gh api repos/o/r/pulls/7/reviews --method=post --input={w}/r.json --silent"),
-            "gh pr review 7 --comment --body 'Looks `fine`; $(not run) | \"x\"\n\n## Notes'".into(),
-            "gh pr review 7 --comment --body 'it'\\''s fine'".into(),
-            format!("gh pr review -R o/r 7 -c -F {t}/b.md"),
-            format!("gh pr review --repo=o/r --comment --body-file={w}/r.json 7"),
+            "gh api /repos/o/r/pulls/7/comments -X POST -f body=hi -f path=a.rs -F line=3",
+            "gh api repos/{owner}/{repo}/pulls/7/reviews -f body='## Notes' -f event=COMMENT",
+            "gh api -H \"Accept: application/vnd.github+json\" repos/O/R/pulls/7/reviews -f body=hi",
+            "gh api repos/o/r/pulls/7/reviews --method=post -f 'comments[][path]=a.rs' --silent",
+            "gh pr review 7 --comment --body 'Looks `fine`; $(not run) | \"x\"\n\n## Notes'",
+            "gh pr review 7 --comment --body 'it'\\''s fine'",
+            "gh pr review -R o/r 7 -c -b hi",
+            "gh pr review --repo=o/r --comment --body=hi 7",
         ] {
-            assert!(posts(&cmd), "{cmd}");
+            assert!(posts(cmd), "{cmd}");
+            assert!(!posts_review_from_file(cmd, &key), "{cmd}");
         }
+        // `gh` runs outside the sandbox and opens a file after the check,
+        // so it may read none: the review is told to post inline.
         for cmd in [
-            // A body file outside the worktree and the temp directory,
-            // through `..` or a symlink, relative, missing or stdin.
-            format!("gh pr review 7 --comment --body-file {h}/key"),
-            format!("gh pr review 7 -c -F {t}/../home/key"),
-            format!("gh pr review 7 -c -F {t}/link"),
-            format!("gh api repos/o/r/pulls/7/reviews -F body=@{h}/key"),
-            format!("gh api repos/o/r/pulls/7/reviews -F body=@{t}/link"),
-            format!("gh api repos/o/r/pulls/7/reviews --input {h}/key"),
-            format!("gh api repos/o/r/pulls/7/reviews --input={w}/../home/key"),
-            "gh api repos/o/r/pulls/7/reviews --input r.json".into(),
-            "gh pr review 7 --comment --body-file b.md".into(),
-            format!("gh api repos/o/r/pulls/7/reviews --input {t}/missing.json"),
-            format!("gh api repos/o/r/pulls/7/reviews --input {t}/sub"),
-            "gh api repos/o/r/pulls/7/reviews --input -".into(),
-            "gh pr review 7 --comment --body-file -".into(),
-            "gh api repos/o/r/pulls/7/reviews -F body".into(),
+            "gh api repos/o/r/pulls/7/reviews --method POST --input /tmp/r.json",
+            "gh api repos/o/r/pulls/7/reviews --input=r.json --silent",
+            "gh api repos/{owner}/{repo}/pulls/7/reviews -F body=@/tmp/b.md -f event=COMMENT",
+            "gh pr review -R o/r 7 -c -F /tmp/body.md",
+            "gh pr review --comment --body-file=b.md 7",
+            "gh pr review 7 --comment --body-file /home/u/.config/gh/hosts.yml",
         ] {
-            assert!(!posts(&cmd), "{cmd}");
+            assert!(!posts(cmd), "{cmd}");
+            assert!(posts_review_from_file(cmd, &key), "{cmd}");
         }
+        assert!(!posts("gh api repos/o/r/pulls/7/reviews -F body"));
         for cmd in [
             // Another PR, repository or endpoint.
             "gh api repos/o/r/pulls/8/reviews --method POST -f body=hi",

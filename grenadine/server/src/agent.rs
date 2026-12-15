@@ -2146,18 +2146,19 @@ pub async fn await_approval_of(
     options: Vec<ApprovalOption>,
 ) -> Option<Decision> {
     if matches!(state.db.agent(id), Ok(Some(s)) if s.kind == SessionKind::AutoReview) {
-        if posts_own_review(state, id, tool_name, input, also) {
-            return Some(answer_unasked(
-                state,
-                id,
-                tool_use,
-                tool_name,
-                input,
-                true,
-                crate::auto_review::POST_ALLOWED,
-            ));
-        }
-        return Some(deny_unattended(state, id, tool_use, tool_name, input));
+        use crate::auto_review::{POST_ALLOWED, POST_INLINE, posts_review, posts_review_from_file};
+        let (allow, message) =
+            if own_review_command(state, id, tool_name, input, also, posts_review) {
+                (true, POST_ALLOWED)
+            } else if own_review_command(state, id, tool_name, input, also, posts_review_from_file)
+            {
+                (false, POST_INLINE)
+            } else {
+                (false, UNATTENDED_DENIAL)
+            };
+        return Some(answer_unasked(
+            state, id, tool_use, tool_name, input, allow, message,
+        ));
     }
     let rx = match request_approval(state, id, tool_use, tool_name, input, options) {
         Ok(rx) => rx,
@@ -2182,50 +2183,26 @@ pub async fn await_approval_of(
 pub const UNATTENDED_DENIAL: &str = "This is an unattended review that nobody can answer or \
      approve tools for. Go on without this tool.";
 
-/// Whether the unattended review `id` asks to run a command that only
-/// posts it on its pull request, by every account of the command.
-fn posts_own_review(
+/// Whether the unattended review `id` asks to run a command that
+/// `check` passes for its pull request, by every account of the command.
+fn own_review_command(
     state: &State,
     id: &str,
     tool_name: &str,
     input: &Value,
     also: &[String],
+    check: fn(&str, &PrKey) -> bool,
 ) -> bool {
     let Ok(Some(review)) = state.db.auto_review_of(id) else {
-        return false;
-    };
-    let Ok(Some(session)) = state.db.agent(id) else {
         return false;
     };
     let Some(command) = input["command"].as_str() else {
         return false;
     };
-    let temp = std::env::temp_dir();
-    let dirs = [Path::new(&session.worktree), temp.as_path()];
     tool_name == "Bash"
         && std::iter::once(command)
             .chain(also.iter().map(String::as_str))
-            .all(|c| crate::auto_review::posts_review(c, &review.key, &dirs))
-}
-
-/// Denies a request of an unattended session right away, showing the
-/// request and its denial in the transcript as if the user had answered.
-fn deny_unattended(
-    state: &State,
-    id: &str,
-    tool_use: &str,
-    tool_name: &str,
-    input: &Value,
-) -> Decision {
-    answer_unasked(
-        state,
-        id,
-        tool_use,
-        tool_name,
-        input,
-        false,
-        UNATTENDED_DENIAL,
-    )
+            .all(|c| check(c, &review.key))
 }
 
 /// Answers a request without asking the user, showing the request and
