@@ -605,6 +605,13 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE agents ADD COLUMN needs_input_check INTEGER NOT NULL DEFAULT 0;
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- Looks up a PR's inbox rows without the inbox, as Db::inbox_agents
+    -- does for every agent_prs row on each agents event.
+    CREATE INDEX inbox_prs_by_pr ON inbox_prs (repo, number);
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
