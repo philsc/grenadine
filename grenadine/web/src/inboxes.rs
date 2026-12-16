@@ -2,7 +2,6 @@
 //! matches. Inboxes can be added, edited, reordered and deleted in place.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use grenadine_core::api::{
     AgentDot, AgentStatus, CiStatus, Inbox, InboxEdit, InboxWithPrs, PrKey, ReviewDecision,
@@ -52,17 +51,6 @@ pub fn Inboxes(
     // Kept here rather than in InboxSection so a refetch that rebuilds the
     // sections doesn't reset them; a page reload still does.
     let shown = RwSignal::new(HashMap::<i64, usize>::new());
-    // The "searched" ages refresh on this clock.
-    let now = RwSignal::new((js_sys::Date::now() / 1000.0) as i64);
-    let handle = set_interval_with_handle(
-        move || now.set((js_sys::Date::now() / 1000.0) as i64),
-        Duration::from_secs(30),
-    );
-    on_cleanup(move || {
-        if let Ok(h) = handle {
-            h.clear();
-        }
-    });
 
     view! {
         <div class="inboxes">
@@ -86,7 +74,7 @@ pub fn Inboxes(
                         .map(|(i, inbox)| {
                             let prev = i.checked_sub(1).map(|p| all[p].clone());
                             let next = all.get(i + 1).cloned();
-                            view! { <InboxSection inbox=inbox last=last prev=prev next=next shown=shown now=now agents=agents.read_only() /> }
+                            view! { <InboxSection inbox=inbox last=last prev=prev next=next shown=shown agents=agents.read_only() /> }
                         })
                         .collect_view()
                         .into_any()
@@ -149,10 +137,10 @@ fn InboxSection(
     next: Option<Inbox>,
     /// Rows shown per inbox id.
     shown: RwSignal<HashMap<i64, usize>>,
-    /// The shared clock for the "searched" ages, Unix seconds.
-    now: RwSignal<i64>,
     agents: ReadSignal<DotsByPr>,
 ) -> impl IntoView {
+    // The "searched" ages refresh on the app's clock.
+    let clock = crate::timestamps::clock();
     let collapsed_key = format!("inbox-collapsed-{}", inbox.inbox.id);
     let collapsed = RwSignal::new(load_flag(&collapsed_key, false));
     let editing = RwSignal::new(false);
@@ -209,7 +197,7 @@ fn InboxSection(
                     // searched on its interval; its rows can be that old.
                     (!background).then(|| {
                         searched_at.map(|t| {
-                            view! { <span class="searched muted">{format!("searched {}", crate::ago(now.get(), t))}</span> }
+                            view! { <span class="searched muted">{format!("searched {}", crate::ago(clock.now(), t))}</span> }
                         })
                     })
                 }}
