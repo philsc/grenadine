@@ -1706,7 +1706,9 @@ class InboxTest(ServerTestCase):
             .locator(".comment-meta a")
         )
         expect(link).to_have_text(re.compile(AGO))
-        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
 
         # A version's pushed time reads the same way.
         with urllib.request.urlopen(
@@ -1730,7 +1732,9 @@ class InboxTest(ServerTestCase):
         self.page.keyboard.press("Escape")
         absolute = re.compile(r"^(\w{3} \d{1,2}, |\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$")
         expect(link).to_have_text(absolute)
-        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
         picker.locator("summary").click()
         expect(vtime).to_have_text(absolute)
         expect(vtime).to_have_attribute("title", local(pushed_ts))
@@ -6680,6 +6684,39 @@ class AgentTest(ServerTestCase):
         self.assertAlmostEqual(
             user["x"] + user["width"], box["x"] + box["width"], delta=1
         )
+        self.delete_session()
+
+    def test_transcript_times_off_screen_skip_ticks(self) -> None:
+        # Relative times follow the clock only while they're in view, and
+        # catch up as they scroll back in.
+        self.page.clock.install()
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("please write a note")
+        self.page.get_by_role("button", name="Start").click()
+        transcript = self.page.locator(".transcript")
+        expect(transcript.locator(".turn-end")).to_have_count(1)
+        follow_up = self.page.get_by_label("Follow-up")
+        for n, prompt in enumerate(["write more", "write even more"], start=2):
+            follow_up.fill(prompt)
+            follow_up.press("Enter")
+            expect(transcript.locator(".turn-end")).to_have_count(n)
+
+        self.page.set_viewport_size({"width": 1000, "height": 320})
+        first = transcript.locator(".turn-msg-user .turn-time").first
+        last = transcript.locator(".turn-msg-agent .turn-time").last
+        last.scroll_into_view_if_needed()
+        expect(first).not_to_be_in_viewport()
+        expect(last).to_be_in_viewport()
+        expect(first).to_have_text("just now")
+        expect(last).to_have_text("just now")
+
+        self.page.clock.fast_forward("31:00")
+        expect(last).to_have_text("31m ago")
+        self.assertEqual(first.text_content(), "just now")
+
+        first.scroll_into_view_if_needed()
+        expect(first).to_have_text("31m ago")
         self.delete_session()
 
     def test_denied_approval_marks_the_row(self) -> None:

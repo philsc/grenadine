@@ -700,18 +700,7 @@ fn CleanupSection(route: Signal<Route>) -> impl IntoView {
 /// A muted time under a transcript message, when the event has one,
 /// worded as the Timestamps setting says.
 fn turn_time(at: Option<i64>) -> Option<impl IntoView> {
-    at.map(|ms| {
-        let secs = ms.div_euclid(1000);
-        view! {
-            <time
-                class="turn-time"
-                datetime=crate::iso_datetime(secs)
-                title=crate::local_datetime(secs)
-            >
-                {crate::timestamps::text(secs)}
-            </time>
-        }
-    })
+    at.map(|ms| view! { <crate::timestamps::Stamp secs=ms.div_euclid(1000) class="turn-time" /> })
 }
 
 /// The last line of a question's or a plan's card: when the agent asked,
