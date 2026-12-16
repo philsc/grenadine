@@ -735,7 +735,7 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                     continue;
                 }
                 if running >= MAX_RUNNING {
-                    queue(state, hit, &detail);
+                    queue(state, hit, &s, &detail).await;
                     continue;
                 }
                 if start(state, hit, &s, &detail).await {
@@ -924,9 +924,6 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
         if running >= MAX_RUNNING {
             break;
         }
-        if paused && !review.manual {
-            continue;
-        }
         let key = &review.key;
         let Some(detail) = state.db.pr(key)? else {
             continue;
@@ -942,6 +939,11 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             if ended {
                 state.send(ServerEvent::AutoReviewsChanged);
             }
+            continue;
+        }
+        // A due review waits out the pause; a closed PR's is cancelled
+        // above all the same.
+        if paused && !review.manual {
             continue;
         }
         let Some(head) = synced_head(&detail) else {
@@ -966,9 +968,14 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
 }
 
 /// Queues the review of `hit`, due while every slot is taken, so that it
-/// shows as coming and starts as soon as one frees.
-fn queue(state: &State, hit: &Candidate, detail: &PrDetail) {
+/// shows as coming and starts as soon as one frees. While the backend
+/// isn't offered, nothing is queued and the review stays due for a later
+/// poll, as in `start`.
+async fn queue(state: &State, hit: &Candidate, settings: &RepoSettings, detail: &PrDetail) {
     let key = &hit.key;
+    if !offered(state, key, settings).await {
+        return;
+    }
     let queued = state.db.queue_due_auto_review(
         key,
         &hit.head_oid,
@@ -986,6 +993,21 @@ fn queue(state: &State, hit: &Candidate, detail: &PrDetail) {
     }
 }
 
+/// Whether the review backend of `key`'s repository is offered; warns
+/// that the review waits if not.
+async fn offered(state: &State, key: &PrKey, settings: &RepoSettings) -> bool {
+    let offered = state.agents.offered(settings.review_backend).await;
+    if !offered {
+        tracing::warn!(
+            "{}#{}: {} isn't offered, the review waits",
+            key.repo,
+            key.number,
+            settings.review_backend.label()
+        );
+    }
+    offered
+}
+
 /// Starts the review of `hit`. Returns whether it's running.
 async fn start(
     state: &Arc<State>,
@@ -994,13 +1016,7 @@ async fn start(
     detail: &PrDetail,
 ) -> bool {
     let key = &hit.key;
-    if !state.agents.offered(settings.review_backend).await {
-        tracing::warn!(
-            "{}#{}: {} isn't offered, the review waits",
-            key.repo,
-            key.number,
-            settings.review_backend.label()
-        );
+    if !offered(state, key, settings).await {
         return false;
     }
     let id = match state.db.start_auto_review(
@@ -3303,6 +3319,7 @@ sleep 30
             .unwrap();
         store_pr(&state, &slug, 3, &head, "me", "OPEN");
         store_pr(&state, &slug, 5, &head, "me", "OPEN");
+        store_pr(&state, &slug, 6, &head, "me", "OPEN");
         start_due_synced(&state).await;
         let queued = |n| {
             let reviews = state.db.auto_reviews_of(&pr(n)).unwrap();
@@ -3310,14 +3327,15 @@ sleep 30
             assert_eq!(reviews[0].state, AutoReviewState::Queued);
             reviews[0].id
         };
-        let (third, fifth) = (queued(3), queued(5));
+        let (third, fifth, sixth) = (queued(3), queued(5), queued(6));
 
         // Paused: a due review gets no row, and the ones queued before
-        // the pause stay queued when a slot frees.
+        // the pause stay queued when a slot frees, unless their PR closed.
         store_pr(&state, &slug, 4, &head, "me", "OPEN");
         pause(&state);
         start_due_synced(&state).await;
         assert!(state.db.auto_reviews_of(&pr(4)).unwrap().is_empty());
+        store_pr(&state, &slug, 6, &head, "me", "CLOSED");
         state
             .db
             .finish_auto_review(busy[1], AutoReviewState::Posted, None, now)
@@ -3327,6 +3345,8 @@ sleep 30
             let r = state.db.auto_review(id).unwrap().unwrap();
             assert_eq!(r.state, AutoReviewState::Queued, "{r:?}");
         }
+        let r = state.db.auto_review(sixth).unwrap().unwrap();
+        assert_eq!(r.state, AutoReviewState::Cancelled, "{r:?}");
 
         // Asking for the review of a PR whose due one waits makes that
         // one asked for, and it starts despite the pause.
@@ -3343,6 +3363,40 @@ sleep 30
         assert!(!r.manual);
         assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
         agent::delete(&state, &r.session.unwrap()).await.unwrap();
+    }
+
+    /// A due review that finds every slot taken while its backend isn't
+    /// offered isn't queued, as it couldn't start; it stays due.
+    #[tokio::test]
+    async fn due_reviews_are_not_queued_without_their_backend() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        // devin's path doesn't exist, so Devin isn't offered.
+        let state =
+            crate::agent::devin_tests::state_with_devin(&fx, dir.path(), dir.path().join("devin"));
+        let slug = fx.clone.slug.clone();
+        let head = fx.clone.head().unwrap();
+        let s = RepoSettings {
+            review_backend: AgentBackend::Devin,
+            ..settings(AutoReview::NonDraft, true)
+        };
+        state.db.set_repo_settings(&slug, &s).unwrap();
+        state.set_viewer("me");
+        let pr = |number| PrKey {
+            repo: slug.clone(),
+            number,
+        };
+        let now = agent::now();
+        for n in 10..10 + MAX_RUNNING as u64 {
+            state
+                .db
+                .start_auto_review(&pr(n), "x", "t", "u", now)
+                .unwrap()
+                .unwrap();
+        }
+        store_pr(&state, &slug, 2, &head, "me", "OPEN");
+        start_due_synced(&state).await;
+        assert!(state.db.auto_reviews_of(&pr(2)).unwrap().is_empty());
     }
 
     fn person(login: &str) -> Person {
