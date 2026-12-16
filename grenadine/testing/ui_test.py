@@ -9071,6 +9071,8 @@ class AgentTest(ServerTestCase):
         # The rest are a count that names them.
         expect(more).to_have_text("+1")
         expect(more).to_have_attribute("title", re.compile(r"say 3: idle$"))
+        # It isn't a link, so it doesn't show the row link's pointer.
+        expect(more).to_have_css("cursor", "default")
         # The pointer reaches the count, not the row's link, so its
         # tooltip shows. A refetch of the dots can replace the count while
         # it's measured, so a detached one is measured again.
