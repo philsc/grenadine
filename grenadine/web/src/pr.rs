@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use grenadine_core::api::{
     EditPr, EditText, Person, PrDetail, PrKey, Review, ReviewComment, ReviewInfo, Side, Stack,
@@ -332,18 +331,6 @@ pub fn PrView(key: PrKey) -> impl IntoView {
     provide_context(ThreadJump(RwSignal::new(None)));
     provide_context(ReviewChoice::new());
     provide_context(MergeChoice::new());
-    // The page's clock, ticking so the relative times stay fresh.
-    let now = RwSignal::new((js_sys::Date::now() / 1000.0) as i64);
-    let clock = set_interval_with_handle(
-        move || now.set((js_sys::Date::now() / 1000.0) as i64),
-        Duration::from_secs(30),
-    );
-    on_cleanup(move || {
-        if let Ok(h) = clock {
-            h.clear();
-        }
-    });
-    provide_context(Now(now));
 
     // The sidebar is a resizable column on wide windows, which is
     // remembered, and an overlay the button opens on narrow ones, which
@@ -1677,27 +1664,17 @@ fn VersionPicker(
     }
 }
 
-/// The page's clock, provided by `PrView` so the relative times on it
-/// tick together.
-#[derive(Clone, Copy)]
-pub(crate) struct Now(pub RwSignal<i64>);
-
-/// `at`, an RFC 3339 timestamp, as a relative time like "5m ago" that
-/// ticks with the page's clock, and its local time for a title. `None`
-/// when `at` isn't a timestamp, like a pending comment's empty time.
+/// `at`, an RFC 3339 timestamp, as the Timestamps setting words it, and
+/// its local time for a title. `None` when `at` isn't a timestamp, like a
+/// pending comment's empty time.
 fn rel(at: &str) -> Option<(impl Fn() -> String + Clone + use<>, String)> {
     let secs = crate::rfc3339_secs(at)?;
-    let clock = use_context::<Now>();
-    let text = move || {
-        let now = clock.map_or_else(|| (js_sys::Date::now() / 1000.0) as i64, |n| n.0.get());
-        crate::ago(now, secs)
-    };
-    Some((text, crate::local_datetime(secs)))
+    Some((crate::timestamps::text(secs), crate::local_datetime(secs)))
 }
 
-/// `at`, an RFC 3339 timestamp, shown as a relative time like "5m ago"
-/// with its local time as the title. Renders nothing when `at` isn't a
-/// timestamp.
+/// `at`, an RFC 3339 timestamp, shown as the Timestamps setting words it,
+/// like "5m ago", with its local time as the title. Renders nothing when
+/// `at` isn't a timestamp.
 #[component]
 pub(crate) fn RelTime(at: String, #[prop(optional)] class: &'static str) -> impl IntoView {
     rel(&at).map(|(text, title)| view! { <span class=class title=title>{text}</span> })

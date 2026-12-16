@@ -687,19 +687,18 @@ fn CleanupSection(route: Signal<Route>) -> impl IntoView {
     }
 }
 
-/// A muted local time under a transcript message, when the event has
-/// one.
+/// A muted time under a transcript message, when the event has one,
+/// worded as the Timestamps setting says.
 fn turn_time(at: Option<i64>) -> Option<impl IntoView> {
     at.map(|ms| {
         let secs = ms.div_euclid(1000);
-        let now = (js_sys::Date::now() / 1000.0) as i64;
         view! {
             <time
                 class="turn-time"
                 datetime=crate::iso_datetime(secs)
                 title=crate::local_datetime(secs)
             >
-                {crate::short_local_time(now, secs)}
+                {crate::timestamps::text(secs)}
             </time>
         }
     })

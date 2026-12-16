@@ -52,6 +52,8 @@ from grenadine.testing.fake_github import (
     Review,
 )
 
+# A relative time, as transcripts and PR comments show them by default.
+AGO = r"(just now|\d+[mhd] ago)"
 # How long the server may take to start listening.
 STARTUP_TIMEOUT = 30
 # The first poll searches and syncs every PR of the class's scenario,
@@ -1703,7 +1705,7 @@ class InboxTest(ServerTestCase):
             .nth(1)
             .locator(".comment-meta a")
         )
-        expect(link).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
+        expect(link).to_have_text(re.compile(AGO))
         expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
 
         # A version's pushed time reads the same way.
@@ -1715,7 +1717,22 @@ class InboxTest(ServerTestCase):
         picker = self.page.locator("details.picker")
         picker.locator("summary").click()
         vtime = picker.locator(".vtime").first
-        expect(vtime).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
+        expect(vtime).to_have_text(re.compile(AGO))
+        expect(vtime).to_have_attribute("title", local(pushed_ts))
+        picker.locator("summary").click()
+
+        # The Timestamps setting switches them to local times, with the
+        # same titles.
+        self.page.get_by_role("button", name="Settings", exact=True).click()
+        setting = self.page.get_by_label("Timestamps")
+        expect(setting).to_have_value("relative")
+        setting.select_option("absolute")
+        self.page.keyboard.press("Escape")
+        absolute = re.compile(r"^(\w{3} \d{1,2}, |\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$")
+        expect(link).to_have_text(absolute)
+        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        picker.locator("summary").click()
+        expect(vtime).to_have_text(absolute)
         expect(vtime).to_have_attribute("title", local(pushed_ts))
 
     def test_pr_page_shows_checks(self) -> None:
@@ -3823,6 +3840,7 @@ class ReviewTest(ServerTestCase):
         dialog = self.page.get_by_role("dialog", name="Settings")
         expect(dialog.get_by_label("Theme")).to_have_count(1)
         expect(dialog.get_by_label("Tool summaries")).to_have_count(1)
+        expect(dialog.get_by_label("Timestamps")).to_have_count(1)
         expect(dialog.get_by_label("Open PR links in grenadine")).to_have_count(0)
 
 
@@ -6620,7 +6638,7 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-prompt").first).not_to_be_in_viewport()
 
     def test_transcript_message_times(self) -> None:
-        # Prompts and agent texts carry a muted local time under them,
+        # Prompts and agent texts carry a muted relative time under them,
         # with the full local timestamp in the title.
         self.page.close()
         self.page = self.browser.new_page(timezone_id="America/Los_Angeles")
@@ -6635,11 +6653,20 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-text strong")).to_have_text(
             "please write a note"
         )
-        time = re.compile(r"^\d{2}:\d{2}$")
+        relative = re.compile(rf"^{AGO}$")
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC-0[78]:00$")
         for msg in [".turn-msg-user", ".turn-msg-agent"]:
             at = transcript.locator(f"{msg} .turn-time").first
-            expect(at).to_have_text(time)
+            expect(at).to_have_text(relative)
+            expect(at).to_have_attribute("title", title)
+
+        # The Timestamps setting switches them to the local time of day.
+        self.page.get_by_role("button", name="Settings", exact=True).click()
+        self.page.get_by_label("Timestamps").select_option("absolute")
+        self.page.keyboard.press("Escape")
+        for msg in [".turn-msg-user", ".turn-msg-agent"]:
+            at = transcript.locator(f"{msg} .turn-time").first
+            expect(at).to_have_text(re.compile(r"^\d{2}:\d{2}$"))
             expect(at).to_have_attribute("title", title)
 
         # Agent text fills the transcript's width; the prompt's row hugs
@@ -10113,7 +10140,7 @@ class AgentTest(ServerTestCase):
         expect(plans).to_have_count(2)
         expect(plans.first).to_contain_text("Plan sent back")
         expect(plans.first.locator(".ask-times")).to_have_text(
-            re.compile(r"^Asked \d{2}:\d{2} · Sent back \d{2}:\d{2}$")
+            re.compile(rf"^Asked {AGO} · Sent back {AGO}$")
         )
         # The feedback stays in the transcript, between the two plans.
         feedback = transcript.locator(".approval.plan ~ .turn-msg .turn-prompt")
@@ -10132,7 +10159,7 @@ class AgentTest(ServerTestCase):
         revised.get_by_role("button", name="Approve plan").click()
         expect(revised).to_contain_text("Plan approved")
         expect(revised.locator(".ask-times")).to_have_text(
-            re.compile(r"^Asked \d{2}:\d{2} · Approved \d{2}:\d{2}$")
+            re.compile(rf"^Asked {AGO} · Approved {AGO}$")
         )
         expect(transcript.locator(".turn-end")).to_have_text(["Done · $0.01"])
         worktree = Path(self.page.locator(".agent-worktree").inner_text())
@@ -10196,7 +10223,7 @@ class AgentTest(ServerTestCase):
         expect(answer).to_have_css("color", "rgb(255, 255, 255)")
 
     def test_question_times(self) -> None:
-        asked = r"Asked \d{2}:\d{2}"
+        asked = rf"Asked {AGO}"
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2}$")
         question = self.page.locator(".transcript .approval.questions")
         times = question.locator(".ask-times")
@@ -10215,7 +10242,7 @@ class AgentTest(ServerTestCase):
         expect(times).to_have_text(re.compile(f"^{asked}$"))
         question.get_by_label("Go ahead").check()
         question.get_by_role("button", name="Answer").click()
-        answered = re.compile(rf"^{asked} · Answered \d{{2}}:\d{{2}}$")
+        answered = re.compile(rf"^{asked} · Answered {AGO}$")
         expect(times).to_have_text(answered)
         for i in range(2):
             expect(times.locator("time").nth(i)).to_have_attribute("title", title)
@@ -10226,7 +10253,7 @@ class AgentTest(ServerTestCase):
         ask()
         question.get_by_role("button", name="Skip").click()
         expect(question).to_contain_text("Not answered")
-        expect(times).to_have_text(re.compile(rf"^{asked} · Closed \d{{2}}:\d{{2}}$"))
+        expect(times).to_have_text(re.compile(rf"^{asked} · Closed {AGO}$"))
 
         # A question that expired with the server doesn't say when.
         ask()

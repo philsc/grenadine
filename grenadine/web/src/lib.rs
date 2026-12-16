@@ -31,6 +31,7 @@ mod slash;
 mod tabs;
 mod terminal;
 mod theme;
+mod timestamps;
 mod tool_summaries;
 mod topbar;
 mod update;
@@ -305,6 +306,7 @@ fn App() -> impl IntoView {
     image_drafts::sweep(kept);
     provide_context(drafts);
     provide_context(global_settings::provide());
+    timestamps::provide_clock();
     provide_context(LocalResource::new(api::agent_backends));
     dictation::provide();
     provide_context(LocalResource::new(move || {
@@ -511,6 +513,12 @@ fn local_fields(secs: i64) -> (i64, i64, i64, i64, i64) {
         let t = secs.rem_euclid(86400);
         (y, m, d, t / 3600, t / 60 % 60)
     }
+}
+
+/// The local (year, month, day) `secs` falls on.
+pub(crate) fn local_date(secs: i64) -> (i64, i64, i64) {
+    let (y, m, d, ..) = local_fields(secs);
+    (y, m, d)
 }
 
 /// A compact local "10:34" for `then_secs`, prefixed with the date when
