@@ -492,10 +492,23 @@ pub fn PrSection(
         let session = (active && r.session.is_some()).then(|| {
             view! { <a class="auto-review-session" href=page_hash(r.id)>"Open session"</a> }
         });
+        // While reviews pause, a queued due review waits for the pause,
+        // but one asked for starts despite it: asking takes it over.
+        let paused = queued
+            .then(|| paused_note(&r, updates.sync.with(|s| s.reviews_paused_until), now))
+            .flatten();
         let buttons = if active {
             let id = r.id;
+            let ask = paused.is_some().then(|| {
+                let key = key.clone();
+                view! {
+                    <button type="button" prop:disabled=move || sending.get()
+                        on:click=move |_| send(None, key.clone())>"Review now"</button>
+                }
+            });
             view! {
                 {session}
+                {ask}
                 <button type="button" prop:disabled=move || sending.get()
                     on:click=move |_| send(Some(id), key.clone())>"Cancel"</button>
             }
@@ -518,7 +531,7 @@ pub fn PrSection(
             </p>
             {r.error.clone().map(|e| view! { <p class="muted auto-review-error">{e}</p> })}
             {queued.then(|| {
-                let note = paused_note(&r, updates.sync.with(|s| s.reviews_paused_until), now)
+                let note = paused
                     .unwrap_or_else(|| "Waits for one of the running reviews to end.".into());
                 view! { <p class="muted">{note}</p> }
             })}
