@@ -957,6 +957,11 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             // backend is back. Cancelling it would count its head as
             // reviewed. One asked for stays queued.
             if !review.manual && state.db.drop_queued_due_auto_review(review.id)? {
+                tracing::info!(
+                    "{}#{}: its backend isn't offered, the queued due review was dropped",
+                    key.repo,
+                    key.number
+                );
                 state.send(ServerEvent::AutoReviewsChanged);
             }
             continue;
