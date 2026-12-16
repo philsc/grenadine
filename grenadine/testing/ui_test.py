@@ -10898,8 +10898,8 @@ class AutoReviewTest(ServerTestCase):
         sidebar = self.page.locator(".agent-sidebar")
         expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
         # The sync adds the PRs in batches, so wait for all of their rows.
-        # Rows are newest first, so the top row has the others below it to
-        # scroll into; the first PR opened is at the bottom.
+        # Rows are newest review first, so take whichever row is on top; it
+        # has the others below it to scroll into.
         rows = sidebar.locator(".agent-entry")
         expect(rows).to_have_count(8)
         expect(rows.first.locator(".gh-link")).to_be_visible()
