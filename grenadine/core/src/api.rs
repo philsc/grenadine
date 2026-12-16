@@ -252,6 +252,25 @@ pub struct ThreadCounts {
     pub total: u32,
 }
 
+/// The sessions associated with a PR, as the inbox rows show them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrAgentDots {
+    pub key: PrKey,
+    /// Oldest first; never empty.
+    pub agents: Vec<AgentDot>,
+}
+
+/// What an inbox row shows of one of its PR's sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDot {
+    pub id: String,
+    /// The session's summary, else its title; empty when it has neither.
+    pub name: String,
+    pub status: AgentStatus,
+    /// As `AgentSession::needs_input`.
+    pub needs_input: bool,
+}
+
 /// The combined state of the checks on a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CiStatus {

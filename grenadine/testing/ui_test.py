@@ -9005,6 +9005,92 @@ class AgentTest(ServerTestCase):
         tabs.nth(1).click()
         expect(transcript.locator(".turn-prompt")).to_have_text(["say two"])
 
+    def panel_row_dots(self) -> tuple[Locator, Locator]:
+        """The agent dots on the panel PR's row in the inbox of the
+        viewer's open PRs, and the row's "+N"."""
+        row = (
+            self.page.locator("section.inbox")
+            .filter(
+                has=self.page.locator(
+                    ".inbox-name", has_text=exactly("All your open PRs")
+                )
+            )
+            .locator(".pr-list li")
+            .filter(has=self.page.locator(".pr-title", has_text=exactly("Panel")))
+        )
+        expect(row).to_have_count(1)
+        return row.locator(".agent-dot"), row.locator(".agent-dots-more")
+
+    def test_inbox_rows_show_the_prs_agents(self) -> None:
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        # Nobody works on the PR yet.
+        expect(dots).to_have_count(0)
+
+        self.start_pr_session("say one")
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Start from PR").fill(str(self.panel_pr.number))
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("sleep 6")
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page.locator(".transcript .turn-prompt")).to_have_text(["sleep 6"])
+
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        expect(dots).to_have_count(2)
+        # The working session comes first though it started last, as a
+        # pulsing dot.
+        expect(dots.first).to_have_attribute("title", re.compile(r"sleep 6: working…$"))
+        expect(dots.first.locator(".agent-status")).to_have_class(
+            re.compile(r"\brunning\b")
+        )
+        expect(dots.nth(1)).to_have_attribute("title", re.compile(r"say one: idle$"))
+        expect(dots.nth(1).locator(".agent-status")).not_to_have_class(
+            re.compile(r"\brunning\b")
+        )
+        expect(more).to_have_count(0)
+        # When the turn ends the dot follows, without a reload, and the
+        # sessions go back to oldest first.
+        expect(dots.nth(1)).to_have_attribute(
+            "title", re.compile(r"sleep 6: idle$"), timeout=15_000
+        )
+        expect(dots.first).to_have_attribute("title", re.compile(r"say one: idle$"))
+
+        # A dot opens its session, not the PR.
+        dots.first.click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]+$"))
+        expect(self.page.locator(".transcript .turn-prompt")).to_have_text(["say one"])
+
+    def test_inbox_rows_show_at_most_three_agents(self) -> None:
+        for i in range(4):
+            self.start_pr_session(f"say {i}")
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        expect(dots).to_have_count(3)
+        expect(dots.last).to_have_attribute("title", re.compile(r"say 2: idle$"))
+        # The rest are a count that names them.
+        expect(more).to_have_text("+1")
+        expect(more).to_have_attribute("title", re.compile(r"say 3: idle$"))
+        # It isn't a link, so it doesn't show the row link's pointer.
+        expect(more).to_have_css("cursor", "default")
+        # The pointer reaches the count, not the row's link, so its
+        # tooltip shows. A refetch of the dots can replace the count while
+        # it's measured, so a detached one is measured again.
+        more.hover()
+        deadline = time.monotonic() + 15
+        while (
+            hit := more.evaluate(
+                """el => {
+                    if (!el.isConnected) return null;
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(
+                        r.left + r.width / 2, r.top + r.height / 2));
+                }"""
+            )
+        ) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIs(hit, True)
+
     def hold_pr_sessions(self) -> tuple[list[Route], Callable[[], None]]:
         """Stashes the routes of the requests for the PR's sessions; calling
         the second value lets them and any later ones through."""
@@ -10925,7 +11011,11 @@ class AutoReviewTest(ServerTestCase):
         self.page.goto(self.url + "#/auto-reviews")
         sidebar = self.page.locator(".agent-sidebar")
         expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
-        icon = self.review_entry(titles[0]).locator(".gh-link")
+        for title in titles:
+            expect(self.review_entry(title)).to_have_count(1)
+        # The rows needn't be in the order the PRs were opened, so take the
+        # top one: a lower one can't scroll as far as the header.
+        icon = sidebar.locator(".agent-entry").first.locator(".gh-link")
         expect(icon).to_be_visible()
 
         # Scroll the row's GitHub icon under the sticky header, and see

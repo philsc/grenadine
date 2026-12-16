@@ -87,19 +87,29 @@ pub fn needs_input(s: &AgentSession) -> bool {
 /// What the session's status reads as: `status_label`, except for an idle
 /// session that needs input.
 pub fn session_status_label(s: &AgentSession) -> &'static str {
-    if needs_input(s) {
-        "needs input"
-    } else {
-        status_label(s.status)
-    }
+    status_label_with(s.status, s.needs_input)
 }
 
 /// The class of the session's status, as `session_status_label` words it.
 pub fn session_status_class(s: &AgentSession) -> &'static str {
-    if needs_input(s) {
+    status_class_with(s.status, s.needs_input)
+}
+
+/// `session_status_label` of a session with `status` and `needs_input`.
+pub fn status_label_with(status: AgentStatus, needs_input: bool) -> &'static str {
+    if status == AgentStatus::Idle && needs_input {
+        "needs input"
+    } else {
+        status_label(status)
+    }
+}
+
+/// `session_status_class` of a session with `status` and `needs_input`.
+pub fn status_class_with(status: AgentStatus, needs_input: bool) -> &'static str {
+    if status == AgentStatus::Idle && needs_input {
         "agent-status waiting"
     } else {
-        status_class(s.status)
+        status_class(status)
     }
 }
 

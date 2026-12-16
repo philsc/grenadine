@@ -4,18 +4,26 @@
 use std::collections::HashMap;
 
 use grenadine_core::api::{
-    CiStatus, Inbox, InboxEdit, InboxWithPrs, PrKey, ReviewDecision, ThreadCounts,
+    AgentDot, AgentStatus, CiStatus, Inbox, InboxEdit, InboxWithPrs, PrKey, ReviewDecision,
+    ThreadCounts,
 };
 use grenadine_core::stack::{Link, group_inbox};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::agents::{status_class_with, status_label_with};
 use crate::{GithubLink, Updates, api, github_url, hash_for};
 
 /// Rows shown when an inbox section first renders, and added per click of
 /// its "Show more" button.
 const INITIAL_ROWS: usize = 15;
 const MORE_ROWS: usize = 10;
+
+/// A row shows at most this many agent dots, then a "+N".
+const MAX_DOTS: usize = 3;
+
+/// The sessions associated with each PR that has any.
+type DotsByPr = HashMap<PrKey, Vec<AgentDot>>;
 
 #[component]
 pub fn Inboxes(
@@ -26,6 +34,18 @@ pub fn Inboxes(
     let inboxes = LocalResource::new(move || {
         updates.inboxes.track();
         api::inboxes()
+    });
+    // The last list that arrived, kept while the next one loads or if it
+    // fails, so that the dots don't flicker.
+    let agents = RwSignal::new(DotsByPr::new());
+    let listed = LocalResource::new(move || {
+        updates.agents.track();
+        api::inbox_agents()
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(list)) = listed.get() {
+            agents.set(list.into_iter().map(|p| (p.key, p.agents)).collect());
+        }
     });
     let adding = RwSignal::new(false);
     // Kept here rather than in InboxSection so a refetch that rebuilds the
@@ -54,7 +74,7 @@ pub fn Inboxes(
                         .map(|(i, inbox)| {
                             let prev = i.checked_sub(1).map(|p| all[p].clone());
                             let next = all.get(i + 1).cloned();
-                            view! { <InboxSection inbox=inbox last=last prev=prev next=next shown=shown /> }
+                            view! { <InboxSection inbox=inbox last=last prev=prev next=next shown=shown agents=agents.read_only() /> }
                         })
                         .collect_view()
                         .into_any()
@@ -117,6 +137,7 @@ fn InboxSection(
     next: Option<Inbox>,
     /// Rows shown per inbox id.
     shown: RwSignal<HashMap<i64, usize>>,
+    agents: ReadSignal<DotsByPr>,
 ) -> impl IntoView {
     // The "searched" ages refresh on the app's clock.
     let clock = crate::timestamps::clock();
@@ -274,6 +295,14 @@ fn InboxSection(
                                                     </span>
                                                 </span>
                                                 <span class="pr-status">
+                                                    {
+                                                        // Each agents event replaces the whole map; the memo
+                                                        // rebuilds only the rows whose dots changed, so a
+                                                        // hovered tooltip survives other sessions' changes.
+                                                        let key = key.clone();
+                                                        let dots = Memo::new(move |_| agents.with(|a| a.get(&key).cloned()));
+                                                        move || dots.get().map(|a| view! { <AgentDots agents=a /> })
+                                                    }
                                                     {pr.threads.filter(|t| t.total > 0).map(|t| view! { <ThreadCount threads=t /> })}
                                                     {pr.review_decision.map(|d| view! { <ReviewIcon decision=d /> })}
                                                     {pr.ci.map(|ci| view! { <CiIcon ci=ci /> })}
@@ -297,6 +326,60 @@ fn InboxSection(
                 </button>
             })}
         </section>
+    }
+}
+
+/// Where a session sorts among a PR's dots: working ones first, then
+/// those that wait on the user, as the Agents tab counts them, then the
+/// rest. A session waiting on a background task is still working.
+fn urgency(a: &AgentDot) -> u8 {
+    match a.status {
+        AgentStatus::Creating | AgentStatus::Running | AgentStatus::Background => 0,
+        AgentStatus::AwaitingApproval | AgentStatus::Failed => 1,
+        AgentStatus::Idle if a.needs_input => 1,
+        AgentStatus::Idle | AgentStatus::Interrupted => 2,
+    }
+}
+
+/// How a session's dot is named: "<name>: <status>".
+fn dot_title(a: &AgentDot) -> String {
+    let name = if a.name.is_empty() {
+        "New session"
+    } else {
+        &a.name
+    };
+    format!("{name}: {}", status_label_with(a.status, a.needs_input))
+}
+
+/// The PR's sessions as dots coloured like their status badges, most
+/// urgent first, each a link to the session. Past `MAX_DOTS` the rest
+/// are a "+N" that names them.
+#[component]
+fn AgentDots(mut agents: Vec<AgentDot>) -> impl IntoView {
+    // Stable, so sessions of the same urgency stay oldest first.
+    agents.sort_by_key(urgency);
+    let hidden = agents.split_off(agents.len().min(MAX_DOTS));
+    let more = (!hidden.is_empty()).then(|| {
+        let names: Vec<String> = hidden.iter().map(dot_title).collect();
+        view! {
+            <span class="agent-dots-more" title=names.join("\n")>{format!("+{}", hidden.len())}</span>
+        }
+    });
+    view! {
+        <span class="agent-dots">
+            {agents
+                .into_iter()
+                .map(|a| {
+                    let title = dot_title(&a);
+                    view! {
+                        <a class="agent-dot" href=format!("#/agents/{}", a.id) title=title.clone() aria-label=title>
+                            <span class=status_class_with(a.status, a.needs_input)></span>
+                        </a>
+                    }
+                })
+                .collect_view()}
+            {more}
+        </span>
     }
 }
 
@@ -482,5 +565,52 @@ pub fn load_flag(key: &str, default: bool) -> bool {
 pub fn save_flag(key: &str, value: bool) {
     if let Some(s) = storage() {
         let _ = s.set_item(key, if value { "1" } else { "0" });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grenadine_core::api::{AgentDot, AgentStatus};
+
+    use super::urgency;
+
+    fn dot(id: &str, status: AgentStatus, needs_input: bool) -> AgentDot {
+        AgentDot {
+            id: id.into(),
+            name: String::new(),
+            status,
+            needs_input,
+        }
+    }
+
+    /// Working sessions come first, then those that wait on the user,
+    /// then the rest; ties keep their order.
+    #[test]
+    fn dots_sort_by_urgency() {
+        let mut dots = [
+            dot("idle", AgentStatus::Idle, false),
+            dot("failed", AgentStatus::Failed, false),
+            dot("asking", AgentStatus::Idle, true),
+            dot("interrupted", AgentStatus::Interrupted, false),
+            dot("running", AgentStatus::Running, false),
+            dot("approval", AgentStatus::AwaitingApproval, false),
+            dot("creating", AgentStatus::Creating, false),
+            dot("background", AgentStatus::Background, false),
+        ];
+        dots.sort_by_key(urgency);
+        let ids: Vec<_> = dots.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "running",
+                "creating",
+                "background",
+                "failed",
+                "asking",
+                "approval",
+                "idle",
+                "interrupted"
+            ]
+        );
     }
 }

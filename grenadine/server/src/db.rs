@@ -7,11 +7,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use grenadine_core::api::{
-    AgentBackend, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession, AgentStatus,
-    AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings, Inbox,
-    InboxEdit, Landed, Person, PrDetail, PrKey, PrSummary, RepoSettings, ReviewComment,
-    ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts, Version,
-    VersionKind, leading_command,
+    AgentBackend, AgentDot, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession,
+    AgentStatus, AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings,
+    Inbox, InboxEdit, Landed, Person, PrAgentDots, PrDetail, PrKey, PrSummary, RepoSettings,
+    ReviewComment, ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts,
+    Version, VersionKind, leading_command,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -603,6 +603,13 @@ const MIGRATIONS: &[Migration] = &[
     -- Whether a check of whether the session needs input is running; see
     -- Db::fail_open_needs_input_checks.
     ALTER TABLE agents ADD COLUMN needs_input_check INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- Looks up a PR's inbox rows without the inbox, as Db::inbox_agents
+    -- does for every agent_prs row on each agents event.
+    CREATE INDEX inbox_prs_by_pr ON inbox_prs (repo, number);
 "#,
     ),
 ];
@@ -1689,6 +1696,52 @@ impl Db {
                 known.then_some(session)
             })
             .collect())
+    }
+
+    /// The sessions associated with each PR, as `pr_agents` has them, for
+    /// every PR in an inbox's results that has any; PRs in key order,
+    /// sessions oldest first. PRs no inbox lists are left out, so the list
+    /// doesn't grow with every PR a session ever touched. Unlike
+    /// `pr_agents`, sessions with a backend or cost unit this build doesn't
+    /// know are kept: a dot doesn't run them.
+    pub fn inbox_agents(&self) -> Result<Vec<PrAgentDots>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.repo, p.number, a.id, COALESCE(a.summary, a.title), a.status,
+                    a.needs_input
+             FROM agent_prs p JOIN agents a ON a.id = p.agent_id
+             WHERE a.kind = 'interactive' AND a.repo = p.repo
+               AND EXISTS
+                   (SELECT 1 FROM inbox_prs i
+                    WHERE i.repo = p.repo AND i.number = p.number)
+             ORDER BY p.repo, p.number, a.created_at ASC, a.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                PrKey {
+                    repo: r.get(0)?,
+                    number: r.get(1)?,
+                },
+                AgentDot {
+                    id: r.get(2)?,
+                    name: r.get(3)?,
+                    status: parse_status(&r.get::<_, String>(4)?),
+                    needs_input: r.get(5)?,
+                },
+            ))
+        })?;
+        let mut out: Vec<PrAgentDots> = Vec::new();
+        for row in rows {
+            let (key, dot) = row?;
+            match out.last_mut() {
+                Some(last) if last.key == key => last.agents.push(dot),
+                _ => out.push(PrAgentDots {
+                    key,
+                    agents: vec![dot],
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// Every agent session, newest first, with whether this build knows

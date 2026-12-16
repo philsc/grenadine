@@ -11,9 +11,10 @@ use grenadine_core::api::{
     AutoMerge, AutoReviewDetail, AutoReviewEntry, Blob, BlobsRequest, BlobsResponse, Changes,
     CleanupState, DictationInfo, EditPr, Enqueue, GitHubUsage, GlobalSettings, InboxEdit,
     InboxWithPrs, MergeProgress, MergeRequest, Merged, NewAgent, NewCleanupSession, NewComment,
-    NewReply, NewThread, PermissionMode, PrDetail, PrKey, PrMissing, PromptImage, RepoSettings,
-    ReviewerCandidates, ReviewerChange, SessionProcesses, SlashCommand, SubmitReview, SyncStatus,
-    SystemStats, TerminalInfo, UpdateCheck, UpdateStatus, WorktreeChanges, WrapUp, WriteHandoff,
+    NewReply, NewThread, PermissionMode, PrAgentDots, PrDetail, PrKey, PrMissing, PromptImage,
+    RepoSettings, ReviewerCandidates, ReviewerChange, SessionProcesses, SlashCommand, SubmitReview,
+    SyncStatus, SystemStats, TerminalInfo, UpdateCheck, UpdateStatus, WorktreeChanges, WrapUp,
+    WriteHandoff,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -718,6 +719,15 @@ pub async fn discard_review(key: &PrKey) -> Result<()> {
     )
     .await
     .map(|_| ())
+}
+
+/// The sessions associated with each PR that has any.
+pub async fn inbox_agents() -> Result<Vec<PrAgentDots>> {
+    check(Request::get("/api/inbox-agents").send().await)
+        .await?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// The sessions associated with the PR, oldest first.
