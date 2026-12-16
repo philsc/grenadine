@@ -10890,23 +10890,29 @@ class AutoReviewTest(ServerTestCase):
         return self.page.get_by_role("dialog", name=f"{slug} settings")
 
     def test_the_reviews_header_stays_over_the_rows_scrolled_under_it(self) -> None:
-        # Enough rows for the first one to scroll under the header.
-        titles = [f"Banded change {i}" for i in range(8)]
-        for title in titles:
-            self.open_pr(scenarios.REPO, title)
+        # Enough rows for the top one to scroll under the header.
+        for i in range(8):
+            self.open_pr(scenarios.REPO, f"Banded change {i}")
         self.page.set_viewport_size({"width": 1000, "height": 240})
         self.page.goto(self.url + "#/auto-reviews")
         sidebar = self.page.locator(".agent-sidebar")
         expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
-        icon = self.review_entry(titles[0]).locator(".gh-link")
-        expect(icon).to_be_visible()
+        # The sync adds the PRs in batches, so wait for all of their rows.
+        # Rows are newest first, so the top row has the others below it to
+        # scroll into; the first PR opened is at the bottom.
+        rows = sidebar.locator(".agent-entry")
+        expect(rows).to_have_count(8)
+        expect(rows.first.locator(".gh-link")).to_be_visible()
 
-        # Scroll the row's GitHub icon under the sticky header, and see
-        # what's painted at the icon's centre.
+        # Scroll the top row's GitHub icon under the sticky header, and see
+        # what's painted at the icon's centre. The icon is looked up in the
+        # same script because a refetch re-renders the rows, which would
+        # detach a handle taken before it.
         seen = sidebar.evaluate(
-            """(s, icon) => {
+            """s => {
                 const band = s.querySelector('.agent-repo-name')
                     .getBoundingClientRect();
+                const icon = s.querySelector('.agent-entry .gh-link');
                 const r = icon.getBoundingClientRect();
                 s.scrollTop += r.top + r.height / 2
                     - (band.top + band.height / 2);
@@ -10918,8 +10924,7 @@ class AutoReviewTest(ServerTestCase):
                     under: band.top < mid && mid < band.bottom,
                     hidden: hit.closest('.agent-repo-name') !== null,
                 };
-            }""",
-            icon.element_handle(),
+            }"""
         )
         self.assertEqual(seen, {"under": True, "hidden": True})
 
