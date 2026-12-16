@@ -2430,6 +2430,15 @@ impl Db {
         )? > 0)
     }
 
+    /// Drops the queued review `id` if nobody asked for it, so that its PR
+    /// is due again. Returns whether it was dropped.
+    pub fn drop_queued_due_auto_review(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "DELETE FROM auto_reviews WHERE id = ? AND state = 'queued' AND manual = 0",
+            [id],
+        )? > 0)
+    }
+
     /// The review `id`.
     pub fn auto_review(&self, id: i64) -> Result<Option<AutoReviewEntry>> {
         Ok(self

@@ -950,7 +950,15 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             continue;
         };
         let settings = state.db.repo_settings(&key.repo)?;
-        if !state.agents.offered(settings.review_backend).await {
+        if !offered(state, key, &settings).await {
+            // A due review whose backend went away since it was queued
+            // goes back to being due, so that it doesn't sit in the queue
+            // for nothing, and the poller queues it again once the
+            // backend is back. Cancelling it would count its head as
+            // reviewed. One asked for stays queued.
+            if !review.manual && state.db.drop_queued_due_auto_review(review.id)? {
+                state.send(ServerEvent::AutoReviewsChanged);
+            }
             continue;
         }
         let begun = state.db.begin_queued_auto_review(
@@ -3397,6 +3405,30 @@ sleep 30
         store_pr(&state, &slug, 2, &head, "me", "OPEN");
         start_due_synced(&state).await;
         assert!(state.db.auto_reviews_of(&pr(2)).unwrap().is_empty());
+
+        // A due review queued before its backend went away is dropped once
+        // a slot frees, so the PR is due again; one asked for stays queued.
+        let queued = state
+            .db
+            .queue_due_auto_review(&pr(2), &head, "t", "u", now)
+            .unwrap()
+            .unwrap();
+        store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        state
+            .db
+            .queue_auto_review(&pr(3), &head, "t", "u", now)
+            .unwrap()
+            .unwrap();
+        let busy = state.db.auto_reviews_of(&pr(10)).unwrap()[0].id;
+        state
+            .db
+            .finish_auto_review(busy, AutoReviewState::Posted, None, now)
+            .unwrap();
+        start_queued(&state).await;
+        assert!(state.db.auto_review(queued).unwrap().is_none());
+        assert!(state.db.auto_reviews_of(&pr(2)).unwrap().is_empty());
+        let asked = state.db.auto_reviews_of(&pr(3)).unwrap();
+        assert_eq!(asked[0].state, AutoReviewState::Queued);
     }
 
     fn person(login: &str) -> Person {
