@@ -87,19 +87,29 @@ pub fn needs_input(s: &AgentSession) -> bool {
 /// What the session's status reads as: `status_label`, except for an idle
 /// session that needs input.
 pub fn session_status_label(s: &AgentSession) -> &'static str {
-    if needs_input(s) {
-        "needs input"
-    } else {
-        status_label(s.status)
-    }
+    status_label_with(s.status, s.needs_input)
 }
 
 /// The class of the session's status, as `session_status_label` words it.
 pub fn session_status_class(s: &AgentSession) -> &'static str {
-    if needs_input(s) {
+    status_class_with(s.status, s.needs_input)
+}
+
+/// `session_status_label` of a session with `status` and `needs_input`.
+pub fn status_label_with(status: AgentStatus, needs_input: bool) -> &'static str {
+    if status == AgentStatus::Idle && needs_input {
+        "needs input"
+    } else {
+        status_label(status)
+    }
+}
+
+/// `session_status_class` of a session with `status` and `needs_input`.
+pub fn status_class_with(status: AgentStatus, needs_input: bool) -> &'static str {
+    if status == AgentStatus::Idle && needs_input {
         "agent-status waiting"
     } else {
-        status_class(s.status)
+        status_class(status)
     }
 }
 
@@ -687,19 +697,18 @@ fn CleanupSection(route: Signal<Route>) -> impl IntoView {
     }
 }
 
-/// A muted local time under a transcript message, when the event has
-/// one.
+/// A muted time under a transcript message, when the event has one,
+/// worded as the Timestamps setting says.
 fn turn_time(at: Option<i64>) -> Option<impl IntoView> {
     at.map(|ms| {
         let secs = ms.div_euclid(1000);
-        let now = (js_sys::Date::now() / 1000.0) as i64;
         view! {
             <time
                 class="turn-time"
                 datetime=crate::iso_datetime(secs)
                 title=crate::local_datetime(secs)
             >
-                {crate::short_local_time(now, secs)}
+                {crate::timestamps::text(secs)}
             </time>
         }
     })
