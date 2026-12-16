@@ -338,14 +338,14 @@ fn InboxSection(
 }
 
 /// Where a session sorts among a PR's dots: working ones first, then
-/// those that wait on the user, then failed ones, then the rest.
+/// those that wait on the user, as the Agents tab counts them, then the
+/// rest. A session waiting on a background task is still working.
 fn urgency(a: &AgentDot) -> u8 {
     match a.status {
-        AgentStatus::Creating | AgentStatus::Running => 0,
-        AgentStatus::AwaitingApproval | AgentStatus::Background => 1,
+        AgentStatus::Creating | AgentStatus::Running | AgentStatus::Background => 0,
+        AgentStatus::AwaitingApproval | AgentStatus::Failed => 1,
         AgentStatus::Idle if a.needs_input => 1,
-        AgentStatus::Failed => 2,
-        AgentStatus::Idle | AgentStatus::Interrupted => 3,
+        AgentStatus::Idle | AgentStatus::Interrupted => 2,
     }
 }
 
@@ -592,7 +592,7 @@ mod tests {
     }
 
     /// Working sessions come first, then those that wait on the user,
-    /// then failed ones, then the rest; ties keep their order.
+    /// then the rest; ties keep their order.
     #[test]
     fn dots_sort_by_urgency() {
         let mut dots = [
@@ -612,10 +612,10 @@ mod tests {
             [
                 "running",
                 "creating",
-                "asking",
-                "approval",
                 "background",
                 "failed",
+                "asking",
+                "approval",
                 "idle",
                 "interrupted"
             ]

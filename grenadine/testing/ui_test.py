@@ -9045,14 +9045,22 @@ class AgentTest(ServerTestCase):
         expect(more).to_have_text("+1")
         expect(more).to_have_attribute("title", re.compile(r"say 3: idle$"))
         # The pointer reaches the count, not the row's link, so its
-        # tooltip shows.
+        # tooltip shows. A refetch of the dots can replace the count while
+        # it's measured, so a detached one is measured again.
         more.hover()
-        box = more.bounding_box()
-        assert box is not None
-        assert more.evaluate(
-            "(el, [x, y]) => el.contains(document.elementFromPoint(x, y))",
-            [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2],
-        )
+        deadline = time.monotonic() + 15
+        while (
+            hit := more.evaluate(
+                """el => {
+                    if (!el.isConnected) return null;
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(
+                        r.left + r.width / 2, r.top + r.height / 2));
+                }"""
+            )
+        ) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIs(hit, True)
 
     def hold_pr_sessions(self) -> tuple[list[Route], Callable[[], None]]:
         """Stashes the routes of the requests for the PR's sessions; calling
@@ -10974,7 +10982,11 @@ class AutoReviewTest(ServerTestCase):
         self.page.goto(self.url + "#/auto-reviews")
         sidebar = self.page.locator(".agent-sidebar")
         expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
-        icon = self.review_entry(titles[0]).locator(".gh-link")
+        for title in titles:
+            expect(self.review_entry(title)).to_have_count(1)
+        # The rows needn't be in the order the PRs were opened, so take the
+        # top one: a lower one can't scroll as far as the header.
+        icon = sidebar.locator(".agent-entry").first.locator(".gh-link")
         expect(icon).to_be_visible()
 
         # Scroll the row's GitHub icon under the sticky header, and see

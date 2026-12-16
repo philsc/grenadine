@@ -2845,8 +2845,8 @@ mod tests {
         assert!(list.is_empty());
     }
 
-    /// The inbox's dots are each PR's `pr_agents`, grouped by PR; PRs
-    /// without any are left out.
+    /// The inbox's dots are each listed PR's `pr_agents`, grouped by PR;
+    /// PRs without any, and PRs no inbox lists, are left out.
     #[tokio::test]
     async fn inbox_agents_are_each_prs_sessions() {
         use grenadine_core::api::{AgentDot, SessionKind};
@@ -2907,7 +2907,32 @@ mod tests {
             &[key("o/n", 9)],
         );
         add("elsewhere", "x/y", base.clone(), &[key("o/n", 9)]);
-        add("unrelated", "o/n", base, &[]);
+        add("unrelated", "o/n", base.clone(), &[]);
+        // A PR no inbox lists has no row to show its dots in.
+        add("unlisted", "o/n", base, &[key("o/n", 10)]);
+        let hit = |key: PrKey| crate::github::Hit {
+            key,
+            title: "t".into(),
+            author: "a".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            queued: false,
+            url: "u".into(),
+            updated_at: "u".into(),
+            head_oid: "h".into(),
+            threads: Default::default(),
+            ci: None,
+            review_decision: None,
+            facts: Default::default(),
+        };
+        state
+            .db
+            .set_inbox_results(1, Ok(&[hit(key("o/n", 7)), hit(key("o/n", 9))]), None)
+            .unwrap();
+        state
+            .db
+            .set_inbox_results(2, Ok(&[hit(key("o/n", 8))]), None)
+            .unwrap();
 
         let Json(list) = inbox_agents(AxState(state.clone()))
             .await

@@ -1692,9 +1692,11 @@ impl Db {
     }
 
     /// The sessions associated with each PR, as `pr_agents` has them, for
-    /// every PR that has any; PRs in key order, sessions oldest first.
-    /// Unlike `pr_agents`, sessions with a backend or cost unit this build
-    /// doesn't know are kept: a dot doesn't run them.
+    /// every PR in an inbox's results that has any; PRs in key order,
+    /// sessions oldest first. PRs no inbox lists are left out, so the list
+    /// doesn't grow with every PR a session ever touched. Unlike
+    /// `pr_agents`, sessions with a backend or cost unit this build doesn't
+    /// know are kept: a dot doesn't run them.
     pub fn inbox_agents(&self) -> Result<Vec<PrAgentDots>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1702,6 +1704,9 @@ impl Db {
                     a.needs_input
              FROM agent_prs p JOIN agents a ON a.id = p.agent_id
              WHERE a.kind = 'interactive' AND a.repo = p.repo
+               AND EXISTS
+                   (SELECT 1 FROM inbox_prs i
+                    WHERE i.repo = p.repo AND i.number = p.number)
              ORDER BY p.repo, p.number, a.created_at ASC, a.rowid",
         )?;
         let rows = stmt.query_map([], |r| {
