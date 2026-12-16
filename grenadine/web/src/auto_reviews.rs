@@ -225,12 +225,20 @@ pub fn ReviewPage(id: i64) -> impl IntoView {
         Shown::Live(session) => {
             view! { <crate::agents::AgentView id=session read_only=true /> }.into_any()
         }
-        Shown::Ended(d) => ended(*d),
+        Shown::Ended(d) => {
+            // Only a queued due review's note depends on the pause.
+            let paused_until = (d.review.state == AutoReviewState::Queued && !d.review.manual)
+                .then(|| updates.sync.with(|s| s.reviews_paused_until))
+                .flatten();
+            ended(*d, paused_until)
+        }
     }
 }
 
 /// The page of a review whose session is gone or hasn't started.
-fn ended(d: AutoReviewDetail) -> AnyView {
+/// `paused_until` is when the pause for GitHub's rate limit ends, if
+/// one is on.
+fn ended(d: AutoReviewDetail, paused_until: Option<i64>) -> AnyView {
     let AutoReviewDetail {
         review,
         saved,
@@ -250,7 +258,7 @@ fn ended(d: AutoReviewDetail) -> AnyView {
     meta.push(match review.finished_at {
         Some(t) => ago(now, t),
         None if review.state == AutoReviewState::Queued => {
-            format!("asked {}", ago(now, review.started_at))
+            format!("{} {}", queued_verb(&review), ago(now, review.started_at))
         }
         None => format!("started {}", ago(now, review.started_at)),
     });
@@ -261,14 +269,18 @@ fn ended(d: AutoReviewDetail) -> AnyView {
     };
     let note = match (&saved, review.state) {
         (Some(_), _) => None,
-        (None, AutoReviewState::Queued) => {
-            Some("Waits to start until one of the running reviews ends.")
-        }
-        (None, AutoReviewState::Running) => Some("Starting its session…"),
-        (None, AutoReviewState::Skipped) => Some(
-            "No session ran: the PR changes what it did at an earlier reviewed commit, e.g. after a rebase.",
+        (None, AutoReviewState::Queued) => Some(
+            paused_note(&review, paused_until, now)
+                .unwrap_or_else(|| "Waits to start until one of the running reviews ends.".into()),
         ),
-        (None, _) => Some("This review's session was deleted, and its transcript wasn't kept."),
+        (None, AutoReviewState::Running) => Some("Starting its session…".into()),
+        (None, AutoReviewState::Skipped) => Some(
+            "No session ran: the PR changes what it did at an earlier reviewed commit, e.g. after a rebase."
+                .into(),
+        ),
+        (None, _) => {
+            Some("This review's session was deleted, and its transcript wasn't kept.".into())
+        }
     };
     view! {
         <div class="agent-page">
@@ -294,6 +306,23 @@ fn ended(d: AutoReviewDetail) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// How a queued `review` came to be queued: asked for, or found due
+/// while every slot was taken.
+fn queued_verb(review: &AutoReviewEntry) -> &'static str {
+    if review.manual { "asked" } else { "queued" }
+}
+
+/// What the queued `review` waits for, if not for a free slot: a due
+/// one waits out a pause for GitHub's rate limit that lasts until
+/// `paused_until`, and an asked-for one doesn't.
+fn paused_note(review: &AutoReviewEntry, paused_until: Option<i64>, now: i64) -> Option<String> {
+    let until = paused_until.filter(|&t| t > now && !review.manual)?;
+    Some(format!(
+        "Waits for GitHub's rate limit until {}, then for a free slot.",
+        crate::topbar::hm(until)
+    ))
 }
 
 /// The badge of `review`: its session's status while it runs.
@@ -456,7 +485,7 @@ pub fn PrSection(
         }
         meta.push(match r.finished_at {
             Some(t) if !active => ago(now, t),
-            _ if queued => format!("asked {}", ago(now, r.started_at)),
+            _ if queued => format!("{} {}", queued_verb(&r), ago(now, r.started_at)),
             _ => format!("started {}", ago(now, r.started_at)),
         });
         let moved = !active && head.get().is_some_and(|h| h != r.head_oid);
@@ -488,8 +517,10 @@ pub fn PrSection(
                 </span>
             </p>
             {r.error.clone().map(|e| view! { <p class="muted auto-review-error">{e}</p> })}
-            {queued.then(|| view! {
-                <p class="muted">"Waits for one of the running reviews to end."</p>
+            {queued.then(|| {
+                let note = paused_note(&r, updates.sync.with(|s| s.reviews_paused_until), now)
+                    .unwrap_or_else(|| "Waits for one of the running reviews to end.".into());
+                view! { <p class="muted">{note}</p> }
             })}
             {moved.then(|| view! { <p class="muted">"A newer version was pushed since."</p> })}
             <div class="form-buttons">{buttons}</div>
@@ -511,6 +542,26 @@ mod tests {
     use grenadine_core::api::CostUnit;
 
     use super::*;
+
+    #[test]
+    fn queued_reviews_say_what_they_wait_for() {
+        let due = review("a", AutoReviewState::Queued);
+        let asked = AutoReviewEntry {
+            manual: true,
+            ..due.clone()
+        };
+        assert_eq!(queued_verb(&due), "queued");
+        assert_eq!(queued_verb(&asked), "asked");
+        assert_eq!(
+            paused_note(&due, Some(1000), 100).as_deref(),
+            Some("Waits for GitHub's rate limit until 00:16, then for a free slot.")
+        );
+        // Not past the reset, nor when nothing pauses, nor for one asked
+        // for, which starts despite a pause.
+        assert_eq!(paused_note(&due, Some(100), 100), None);
+        assert_eq!(paused_note(&due, None, 100), None);
+        assert_eq!(paused_note(&asked, Some(1000), 100), None);
+    }
 
     fn review(head: &str, state: AutoReviewState) -> AutoReviewEntry {
         AutoReviewEntry {

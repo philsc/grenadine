@@ -17,8 +17,9 @@
 //! than `MAX_RUNNING` reviews run, before the poller starts any. A due
 //! review that finds every slot taken is queued too. The queue starts its
 //! reviews oldest first, so asked-for and due ones take turns by age,
-//! though queued due ones wait out a pause. A PR has at most one review
-//! queued or running at a time.
+//! though queued due ones wait out a pause. Asking for a PR whose due
+//! review is queued makes that one asked for. A PR has at most one
+//! review queued or running at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -832,7 +833,8 @@ impl std::fmt::Display for Refused {
 }
 
 /// Queues a review of `key`, asked for from its page, and starts it if
-/// fewer than `MAX_RUNNING` reviews run. Returns the review's id.
+/// fewer than `MAX_RUNNING` reviews run. A due review already queued for
+/// `key` becomes asked for instead. Returns the review's id.
 pub async fn ask(state: &Arc<State>, key: &PrKey) -> Result<std::result::Result<i64, Refused>> {
     let Some(detail) = state.db.pr(key)? else {
         return Ok(Err(Refused::NotSynced));
@@ -3159,6 +3161,23 @@ sleep 30
         assert_eq!(state.github.reviews_paused_until(), Some(now + 3600));
     }
 
+    /// Ends the pause that `pause` began, as a counter seen after its
+    /// reset would.
+    fn unpause(state: &State) {
+        let now = agent::now();
+        let fresh = crate::ratelimit::LimitState {
+            limit: 5000,
+            remaining: 5000,
+            used: 0,
+            reset: now + 7200,
+            seen: now + 3600,
+        };
+        state
+            .github
+            .saw_limit(grenadine_core::api::ApiResource::GraphQl, fresh);
+        assert_eq!(state.github.reviews_paused_until(), None);
+    }
+
     /// While reviews pause for the rate limit, a rebased head is still
     /// skipped, as that calls no GitHub API, but a changed one waits.
     #[tokio::test]
@@ -3226,7 +3245,8 @@ sleep 30
     /// A due PR is queued while every slot is taken, and starts once
     /// one frees, without waiting for a poll. While reviews pause for
     /// the rate limit, it isn't queued, and one queued before the pause
-    /// stays queued.
+    /// stays queued unless it's asked for, until the next poll after the
+    /// pause.
     #[tokio::test]
     async fn due_reviews_are_queued_without_room() {
         let fx = crate::git::tests::fixture();
@@ -3275,21 +3295,25 @@ sleep 30
         assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
         agent::delete(&state, &r.session.unwrap()).await.unwrap();
 
-        // Every slot taken again: the next due review is queued.
+        // Every slot taken again: the next due reviews are queued.
         state
             .db
             .start_auto_review(&pr(20), "x", "t", "u", now)
             .unwrap()
             .unwrap();
         store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        store_pr(&state, &slug, 5, &head, "me", "OPEN");
         start_due_synced(&state).await;
-        let reviews = state.db.auto_reviews_of(&pr(3)).unwrap();
-        assert_eq!(reviews.len(), 1, "{reviews:?}");
-        let queued = reviews[0].id;
-        assert_eq!(reviews[0].state, AutoReviewState::Queued);
+        let queued = |n| {
+            let reviews = state.db.auto_reviews_of(&pr(n)).unwrap();
+            assert_eq!(reviews.len(), 1, "{reviews:?}");
+            assert_eq!(reviews[0].state, AutoReviewState::Queued);
+            reviews[0].id
+        };
+        let (third, fifth) = (queued(3), queued(5));
 
-        // Paused: a due review gets no row, and the one queued before
-        // the pause stays queued when a slot frees.
+        // Paused: a due review gets no row, and the ones queued before
+        // the pause stay queued when a slot frees.
         store_pr(&state, &slug, 4, &head, "me", "OPEN");
         pause(&state);
         start_due_synced(&state).await;
@@ -3299,8 +3323,26 @@ sleep 30
             .finish_auto_review(busy[1], AutoReviewState::Posted, None, now)
             .unwrap();
         start_queued(&state).await;
-        let r = state.db.auto_review(queued).unwrap().unwrap();
-        assert_eq!(r.state, AutoReviewState::Queued, "{r:?}");
+        for id in [third, fifth] {
+            let r = state.db.auto_review(id).unwrap().unwrap();
+            assert_eq!(r.state, AutoReviewState::Queued, "{r:?}");
+        }
+
+        // Asking for the review of a PR whose due one waits makes that
+        // one asked for, and it starts despite the pause.
+        assert_eq!(ask(&state, &pr(3)).await.unwrap(), Ok(third));
+        let r = state.db.auto_review(third).unwrap().unwrap();
+        assert!(r.manual);
+        assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
+        agent::delete(&state, &r.session.unwrap()).await.unwrap();
+
+        // Once the pause ends, the next poll starts the queued one.
+        unpause(&state);
+        start_due_synced(&state).await;
+        let r = state.db.auto_review(fifth).unwrap().unwrap();
+        assert!(!r.manual);
+        assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
+        agent::delete(&state, &r.session.unwrap()).await.unwrap();
     }
 
     fn person(login: &str) -> Person {
