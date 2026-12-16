@@ -219,7 +219,7 @@ pub(crate) fn Stamp(secs: i64, #[prop(optional)] class: &'static str) -> impl In
     }
     view! {
         <time
-            class=class
+            class=(!class.is_empty()).then_some(class)
             datetime=crate::iso_datetime(secs)
             title=crate::local_datetime(secs)
             node_ref=node

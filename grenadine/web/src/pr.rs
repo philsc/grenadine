@@ -1719,7 +1719,7 @@ pub(crate) fn CommentFrame(
                 {version}
                 " "
                 {time.map(|secs| view! {
-                    <a class="muted" href=url target="_blank" rel="noopener" title=crate::local_datetime(secs)>
+                    <a class="muted" href=url target="_blank" rel="noopener">
                         <crate::timestamps::Stamp secs />
                     </a>
                 })}

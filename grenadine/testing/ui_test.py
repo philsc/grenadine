@@ -1706,7 +1706,9 @@ class InboxTest(ServerTestCase):
             .locator(".comment-meta a")
         )
         expect(link).to_have_text(re.compile(AGO))
-        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
 
         # A version's pushed time reads the same way.
         with urllib.request.urlopen(
@@ -1730,7 +1732,9 @@ class InboxTest(ServerTestCase):
         self.page.keyboard.press("Escape")
         absolute = re.compile(r"^(\w{3} \d{1,2}, |\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$")
         expect(link).to_have_text(absolute)
-        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
         picker.locator("summary").click()
         expect(vtime).to_have_text(absolute)
         expect(vtime).to_have_attribute("title", local(pushed_ts))
