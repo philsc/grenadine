@@ -308,8 +308,12 @@ fn InboxSection(
                                                 </span>
                                                 <span class="pr-status">
                                                     {
+                                                        // Each agents event replaces the whole map; the memo
+                                                        // rebuilds only the rows whose dots changed, so a
+                                                        // hovered tooltip survives other sessions' changes.
                                                         let key = key.clone();
-                                                        move || agents.with(|a| a.get(&key).cloned()).map(|a| view! { <AgentDots agents=a /> })
+                                                        let dots = Memo::new(move |_| agents.with(|a| a.get(&key).cloned()));
+                                                        move || dots.get().map(|a| view! { <AgentDots agents=a /> })
                                                     }
                                                     {pr.threads.filter(|t| t.total > 0).map(|t| view! { <ThreadCount threads=t /> })}
                                                     {pr.review_decision.map(|d| view! { <ReviewIcon decision=d /> })}
