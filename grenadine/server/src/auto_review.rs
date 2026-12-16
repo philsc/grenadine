@@ -33,8 +33,8 @@ use crate::db::Db;
 use crate::github::{self, Hit};
 use crate::sync::State;
 
-/// How many reviews run at once; due PRs beyond that wait for a later
-/// poll, and queued reviews for one of the running ones to end.
+/// How many reviews run at once; reviews beyond that, asked for or due,
+/// are queued and wait for one of the running ones to end.
 const MAX_RUNNING: usize = 3;
 
 /// Held while reviews start, so that the poller and the queue don't
@@ -725,7 +725,13 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
                     skip(state, hit, &detail, &same_as, &base);
                     continue;
                 }
-                if paused.is_some() || running >= MAX_RUNNING {
+                // A paused review waits for a later poll rather than the
+                // queue, which starts its reviews despite a pause.
+                if paused.is_some() {
+                    continue;
+                }
+                if running >= MAX_RUNNING {
+                    queue(state, hit, &detail);
                     continue;
                 }
                 if start(state, hit, &s, &detail).await {
@@ -947,6 +953,27 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Queues the review of `hit`, due while every slot is taken, so that it
+/// shows as coming and starts as soon as one frees.
+fn queue(state: &State, hit: &Candidate, detail: &PrDetail) {
+    let key = &hit.key;
+    let queued = state.db.queue_due_auto_review(
+        key,
+        &hit.head_oid,
+        &detail.summary.title,
+        &detail.summary.url,
+        agent::now(),
+    );
+    match queued {
+        Ok(Some(_)) => {
+            tracing::info!("{}#{}: a due review was queued", key.repo, key.number);
+            state.send(ServerEvent::AutoReviewsChanged);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("{}#{}: can't queue a review: {e:#}", key.repo, key.number),
+    }
 }
 
 /// Starts the review of `hit`. Returns whether it's running.
@@ -3186,6 +3213,69 @@ sleep 30
         assert_eq!(reviews[0].state, AutoReviewState::Running);
         let session = reviews[0].session.clone().unwrap();
         agent::delete(&state, &session).await.unwrap();
+    }
+
+    /// A due PR is queued while every slot is taken, and starts once
+    /// one frees, without waiting for a poll. While reviews pause for
+    /// the rate limit, it isn't queued, as the queue doesn't pause.
+    #[tokio::test]
+    async fn due_reviews_are_queued_without_room() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::agent::tests::state_with_claude(&fx, dir.path(), STALL);
+        let slug = fx.clone.slug.clone();
+        let head = fx.clone.head().unwrap();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        state.set_viewer("me");
+        let pr = |number| PrKey {
+            repo: slug.clone(),
+            number,
+        };
+        let now = agent::now();
+        let busy: Vec<i64> = (10..10 + MAX_RUNNING as u64)
+            .map(|n| {
+                state
+                    .db
+                    .start_auto_review(&pr(n), "x", "t", "u", now)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        store_pr(&state, &slug, 2, &head, "me", "OPEN");
+
+        start_due_synced(&state).await;
+        let reviews = state.db.auto_reviews_of(&pr(2)).unwrap();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        let id = reviews[0].id;
+        assert_eq!(reviews[0].state, AutoReviewState::Queued);
+        assert!(!reviews[0].manual);
+        assert_eq!(reviews[0].head_oid, head);
+        // A queued review is the PR's one review: the next poll leaves it.
+        start_due_synced(&state).await;
+        assert_eq!(state.db.auto_reviews_of(&pr(2)).unwrap().len(), 1);
+
+        state
+            .db
+            .finish_auto_review(busy[0], AutoReviewState::Posted, None, now)
+            .unwrap();
+        start_queued(&state).await;
+        let r = state.db.auto_review(id).unwrap().unwrap();
+        assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
+        agent::delete(&state, &r.session.unwrap()).await.unwrap();
+
+        // Paused, with every slot taken again: no row.
+        state
+            .db
+            .start_auto_review(&pr(20), "x", "t", "u", now)
+            .unwrap()
+            .unwrap();
+        store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        pause(&state);
+        start_due_synced(&state).await;
+        assert!(state.db.auto_reviews_of(&pr(3)).unwrap().is_empty());
     }
 
     fn person(login: &str) -> Person {

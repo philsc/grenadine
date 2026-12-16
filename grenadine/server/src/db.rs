@@ -2290,6 +2290,19 @@ impl Db {
         self.insert_auto_review(key, head_oid, title, url, "queued", true, now)
     }
 
+    /// Like `queue_auto_review`, for a review that the poller found due
+    /// while every slot was taken.
+    pub fn queue_due_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        title: &str,
+        url: &str,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.insert_auto_review(key, head_oid, title, url, "queued", false, now)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_auto_review(
         &self,
