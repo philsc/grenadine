@@ -6682,6 +6682,39 @@ class AgentTest(ServerTestCase):
         )
         self.delete_session()
 
+    def test_transcript_times_off_screen_skip_ticks(self) -> None:
+        # Relative times follow the clock only while they're in view, and
+        # catch up as they scroll back in.
+        self.page.clock.install()
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("please write a note")
+        self.page.get_by_role("button", name="Start").click()
+        transcript = self.page.locator(".transcript")
+        expect(transcript.locator(".turn-end")).to_have_count(1)
+        follow_up = self.page.get_by_label("Follow-up")
+        for n, prompt in enumerate(["write more", "write even more"], start=2):
+            follow_up.fill(prompt)
+            follow_up.press("Enter")
+            expect(transcript.locator(".turn-end")).to_have_count(n)
+
+        self.page.set_viewport_size({"width": 1000, "height": 320})
+        first = transcript.locator(".turn-msg-user .turn-time").first
+        last = transcript.locator(".turn-msg-agent .turn-time").last
+        last.scroll_into_view_if_needed()
+        expect(first).not_to_be_in_viewport()
+        expect(last).to_be_in_viewport()
+        expect(first).to_have_text("just now")
+        expect(last).to_have_text("just now")
+
+        self.page.clock.fast_forward("31:00")
+        expect(last).to_have_text("31m ago")
+        self.assertEqual(first.text_content(), "just now")
+
+        first.scroll_into_view_if_needed()
+        expect(first).to_have_text("31m ago")
+        self.delete_session()
+
     def test_denied_approval_marks_the_row(self) -> None:
         # A denied request leaves no card behind: its mark and the
         # failure's dot are on the call's row.

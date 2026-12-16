@@ -1664,20 +1664,12 @@ fn VersionPicker(
     }
 }
 
-/// `at`, an RFC 3339 timestamp, as the Timestamps setting words it, and
-/// its local time for a title. `None` when `at` isn't a timestamp, like a
-/// pending comment's empty time.
-fn rel(at: &str) -> Option<(impl Fn() -> String + Clone + use<>, String)> {
-    let secs = crate::rfc3339_secs(at)?;
-    Some((crate::timestamps::text(secs), crate::local_datetime(secs)))
-}
-
 /// `at`, an RFC 3339 timestamp, shown as the Timestamps setting words it,
 /// like "5m ago", with its local time as the title. Renders nothing when
 /// `at` isn't a timestamp.
 #[component]
 pub(crate) fn RelTime(at: String, #[prop(optional)] class: &'static str) -> impl IntoView {
-    rel(&at).map(|(text, title)| view! { <span class=class title=title>{text}</span> })
+    crate::rfc3339_secs(&at).map(|secs| view! { <crate::timestamps::Stamp secs class /> })
 }
 
 /// A comment: its author (the children), its time linked to the comment
@@ -1698,7 +1690,7 @@ pub(crate) fn CommentFrame(
     #[prop(default = None)] version: Option<(u32, u32)>,
 ) -> impl IntoView {
     let links = expect_context::<PrLinks>();
-    let time = rel(&at);
+    let time = crate::rfc3339_secs(&at);
     let version = version.map(|(n, latest)| {
         let title = if n < latest {
             format!("Written on v{n}; the PR is now at v{latest}")
@@ -1726,8 +1718,10 @@ pub(crate) fn CommentFrame(
                 {children()}
                 {version}
                 " "
-                {time.map(|(text, title)| view! {
-                    <a class="muted" href=url target="_blank" rel="noopener" title=title>{text}</a>
+                {time.map(|secs| view! {
+                    <a class="muted" href=url target="_blank" rel="noopener" title=crate::local_datetime(secs)>
+                        <crate::timestamps::Stamp secs />
+                    </a>
                 })}
                 {actions}
             </div>

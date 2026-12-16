@@ -2,9 +2,11 @@
 //! "5m ago", or absolute, like "10:34". Either way their full local time
 //! is in their title. Status lines like "Synced 5m ago" stay relative.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use leptos::prelude::*;
+use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::global_settings::GlobalSettings;
 use crate::inboxes::storage;
@@ -52,11 +54,13 @@ pub fn signal() -> RwSignal<Timestamps> {
 /// The app's clock in Unix seconds, ticking so that relative times stay
 /// fresh and all tick together. `day` is the local date it's on, so
 /// absolute times, which only change when the day does, can follow that
-/// instead of every tick.
+/// instead of every tick. `seen` tells which times are in view, so that
+/// relative times off-screen can skip the ticks.
 #[derive(Clone, Copy)]
 pub(crate) struct Clock {
     now: RwSignal<i64>,
     day: Memo<(i64, i64, i64)>,
+    seen: StoredValue<Seen, LocalStorage>,
 }
 
 impl Clock {
@@ -64,6 +68,44 @@ impl Clock {
     pub(crate) fn now(self) -> i64 {
         self.now.get()
     }
+
+    /// Starts telling `visible` whether `el` is in view. Returns the id
+    /// that `unwatch` takes, or `None` without an IntersectionObserver;
+    /// `visible` then stays as it is.
+    fn watch(self, el: &web_sys::Element, visible: RwSignal<bool>) -> Option<u32> {
+        self.seen.try_update_value(|s| {
+            let observer = s.observer.as_ref()?;
+            let id = s.next;
+            s.next = s.next.wrapping_add(1);
+            s.ids.set(el, &id.into());
+            s.watched.insert(id, (el.clone(), visible));
+            observer.observe(el);
+            Some(id)
+        })?
+    }
+
+    /// Stops watching the element that `watch` returned `id` for.
+    fn unwatch(self, id: u32) {
+        self.seen.try_update_value(|s| {
+            if let Some((el, _)) = s.watched.remove(&id) {
+                s.ids.delete(&el);
+                if let Some(observer) = &s.observer {
+                    observer.unobserve(&el);
+                }
+            }
+        });
+    }
+}
+
+/// The times that are watched for being in view, all through one
+/// IntersectionObserver: `ids` maps each element to its id in `watched`,
+/// which holds its visible flag.
+struct Seen {
+    observer: Option<web_sys::IntersectionObserver>,
+    _on_change: Option<Closure<dyn FnMut(js_sys::Array)>>,
+    ids: js_sys::Map,
+    watched: HashMap<u32, (web_sys::Element, RwSignal<bool>)>,
+    next: u32,
 }
 
 fn now_secs() -> i64 {
@@ -74,13 +116,51 @@ fn now_secs() -> i64 {
 pub(crate) fn provide_clock() {
     let now = RwSignal::new(now_secs());
     let handle = set_interval_with_handle(move || now.set(now_secs()), Duration::from_secs(30));
+    let day = Memo::new(move |_| crate::local_date(now.get()));
+    let seen = StoredValue::new_local(Seen {
+        observer: None,
+        _on_change: None,
+        ids: js_sys::Map::new(),
+        watched: HashMap::new(),
+        next: 0,
+    });
+    // The viewport is the root, so a time scrolled out of the transcript
+    // or the PR page, or inside a closed <details>, isn't in view.
+    let on_change = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+        let changes: Vec<_> = seen
+            .try_with_value(|s| {
+                entries
+                    .iter()
+                    .filter_map(|e| e.dyn_into::<web_sys::IntersectionObserverEntry>().ok())
+                    .filter_map(|e| {
+                        let id = s.ids.get(&e.target()).as_f64()? as u32;
+                        let (_, visible) = s.watched.get(&id)?;
+                        Some((*visible, e.is_intersecting()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (visible, now) in changes {
+            visible.set(now);
+        }
+    });
+    if let Ok(observer) = web_sys::IntersectionObserver::new(on_change.as_ref().unchecked_ref()) {
+        seen.update_value(|s| {
+            s.observer = Some(observer);
+            s._on_change = Some(on_change);
+        });
+    }
     on_cleanup(move || {
         if let Ok(h) = handle {
             h.clear();
         }
+        seen.try_with_value(|s| {
+            if let Some(observer) = &s.observer {
+                observer.disconnect();
+            }
+        });
     });
-    let day = Memo::new(move |_| crate::local_date(now.get()));
-    provide_context(Clock { now, day });
+    provide_context(Clock { now, day, seen });
 }
 
 /// The app's clock that `provide_clock` started.
@@ -97,23 +177,55 @@ fn format(choice: Timestamps, now: i64, secs: i64) -> String {
 }
 
 /// `secs` (Unix seconds) as the Timestamps setting words it, following
-/// the setting and the app's clock. Relative times follow every tick;
-/// absolute ones only the day, so a long transcript's times don't all
-/// re-render every 30 s for nothing.
-pub(crate) fn text(secs: i64) -> impl Fn() -> String + Clone + Send + Sync + 'static {
+/// the setting and the app's clock. Relative times follow every tick
+/// while `visible`, and catch up when they come into view; absolute ones
+/// only follow the day. So a long transcript's times don't all re-render
+/// every 30 s for nothing.
+fn text(secs: i64, visible: RwSignal<bool>) -> impl Fn() -> String + Send + Sync + 'static {
     let clock = use_context::<Clock>();
     let choice = use_context::<GlobalSettings>().map(|s| s.timestamps);
     move || {
         let choice = choice.map_or(Timestamps::Relative, |c| c.get());
         let now = match (clock, choice) {
             (None, _) => now_secs(),
-            (Some(c), Timestamps::Relative) => c.now.get(),
+            (Some(c), Timestamps::Relative) if visible.get() => c.now.get(),
+            (Some(c), Timestamps::Relative) => c.now.get_untracked(),
             (Some(c), Timestamps::Absolute) => {
                 c.day.track();
                 c.now.get_untracked()
             }
         };
         format(choice, now, secs)
+    }
+}
+
+/// `secs` (Unix seconds) as a `<time>` that the Timestamps setting words,
+/// like "5m ago" or "10:34", with its full local time as the title.
+#[component]
+pub(crate) fn Stamp(secs: i64, #[prop(optional)] class: &'static str) -> impl IntoView {
+    // In view until the observer says otherwise, so a time is never stale
+    // when it first shows.
+    let visible = RwSignal::new(true);
+    let node = NodeRef::<leptos::html::Time>::new();
+    if let Some(clock) = use_context::<Clock>() {
+        Effect::new(move |_| {
+            let Some(el) = node.get() else {
+                return;
+            };
+            if let Some(id) = clock.watch(&el, visible) {
+                on_cleanup(move || clock.unwatch(id));
+            }
+        });
+    }
+    view! {
+        <time
+            class=class
+            datetime=crate::iso_datetime(secs)
+            title=crate::local_datetime(secs)
+            node_ref=node
+        >
+            {text(secs, visible)}
+        </time>
     }
 }
 
