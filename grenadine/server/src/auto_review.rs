@@ -17,9 +17,13 @@
 //! than `MAX_RUNNING` reviews run, before the poller starts any. A due
 //! review that finds every slot taken is queued too. The queue starts its
 //! reviews oldest first, so asked-for and due ones take turns by age,
-//! though queued due ones wait out a pause. Asking for a PR whose due
-//! review is queued makes that one asked for. A PR has at most one
-//! review queued or running at a time.
+//! though queued due ones wait out a pause. A queued due review is
+//! dropped when its turn comes if the repository's settings no longer ask
+//! for it (reviews turned off, or its PR became a draft), but it isn't
+//! checked again for being a rebase of a reviewed head: it reviews the
+//! PR's latest synced head even if a push while it waited only rebased.
+//! Asking for a PR whose due review is queued makes that one asked for. A
+//! PR has at most one review queued or running at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -461,6 +465,15 @@ impl From<&Hit> for Candidate {
     }
 }
 
+/// Whether `settings` ask for reviews of a PR that is a draft or not.
+fn wanted(settings: &RepoSettings, is_draft: bool) -> bool {
+    match settings.auto_review {
+        AutoReview::Off => false,
+        AutoReview::NonDraft => !is_draft,
+        AutoReview::IncludingDrafts => true,
+    }
+}
+
 /// Whether `hit` gets a review now. `created_at` is when the PR was
 /// opened, in Unix seconds; `reviews` are its earlier reviews; `running`
 /// counts the reviews of any PR that are running.
@@ -471,11 +484,7 @@ fn due(
     reviews: &[AutoReviewEntry],
     running: usize,
 ) -> bool {
-    let wanted = match settings.auto_review {
-        AutoReview::Off => false,
-        AutoReview::NonDraft => !hit.is_draft,
-        AutoReview::IncludingDrafts => true,
-    };
+    let wanted = wanted(settings, hit.is_draft);
     let new = settings
         .auto_review_since
         .is_some_and(|since| created_at >= since);
@@ -941,6 +950,23 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             }
             continue;
         }
+        let settings = state.db.repo_settings(&key.repo)?;
+        // A due review whose repository's settings no longer ask for it,
+        // e.g. as reviews were turned off or its PR became a draft, goes
+        // back to the poller's rules, so that turning reviews off stops
+        // the queued ones too. One asked for starts whatever the settings.
+        if !review.manual
+            && !wanted(&settings, detail.summary.is_draft)
+            && state.db.drop_queued_due_auto_review(review.id)?
+        {
+            tracing::info!(
+                "{}#{}: the settings no longer ask for it, the queued due review was dropped",
+                key.repo,
+                key.number
+            );
+            state.send(ServerEvent::AutoReviewsChanged);
+            continue;
+        }
         // A due review waits out the pause; a closed PR's is cancelled
         // above all the same.
         if paused && !review.manual {
@@ -949,7 +975,6 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
         let Some(head) = synced_head(&detail) else {
             continue;
         };
-        let settings = state.db.repo_settings(&key.repo)?;
         if !offered(state, key, &settings).await {
             // A due review whose backend went away since it was queued
             // goes back to being due, so that it doesn't sit in the queue
@@ -3434,6 +3459,61 @@ sleep 30
         assert!(state.db.auto_reviews_of(&pr(2)).unwrap().is_empty());
         let asked = state.db.auto_reviews_of(&pr(3)).unwrap();
         assert_eq!(asked[0].state, AutoReviewState::Queued);
+    }
+
+    #[tokio::test]
+    async fn queued_due_reviews_are_dropped_once_reviews_are_off() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::agent::tests::state_with_claude(&fx, dir.path(), STALL);
+        let slug = fx.clone.slug.clone();
+        let head = fx.clone.head().unwrap();
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::NonDraft, true))
+            .unwrap();
+        state.set_viewer("me");
+        let pr = |number| PrKey {
+            repo: slug.clone(),
+            number,
+        };
+        let now = agent::now();
+        let busy: Vec<i64> = (10..10 + MAX_RUNNING as u64)
+            .map(|n| {
+                state
+                    .db
+                    .start_auto_review(&pr(n), "x", "t", "u", now)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        store_pr(&state, &slug, 2, &head, "me", "OPEN");
+        start_due_synced(&state).await;
+        let due = state.db.auto_reviews_of(&pr(2)).unwrap()[0].id;
+        store_pr(&state, &slug, 3, &head, "me", "OPEN");
+        let asked = state
+            .db
+            .queue_auto_review(&pr(3), &head, "t", "u", now + 1)
+            .unwrap()
+            .unwrap();
+
+        // Turning reviews off drops the queued due review once its turn
+        // comes, so the PR is left to the poller; the asked-for one still
+        // starts.
+        state
+            .db
+            .set_repo_settings(&slug, &settings(AutoReview::Off, true))
+            .unwrap();
+        state
+            .db
+            .finish_auto_review(busy[0], AutoReviewState::Posted, None, now)
+            .unwrap();
+        start_queued(&state).await;
+        assert!(state.db.auto_review(due).unwrap().is_none());
+        assert!(state.db.auto_reviews_of(&pr(2)).unwrap().is_empty());
+        let r = state.db.auto_review(asked).unwrap().unwrap();
+        assert_eq!(r.state, AutoReviewState::Running, "{r:?}");
+        agent::delete(&state, &r.session.unwrap()).await.unwrap();
     }
 
     fn person(login: &str) -> Person {
