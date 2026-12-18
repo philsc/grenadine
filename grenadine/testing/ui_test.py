@@ -11582,10 +11582,11 @@ class DictationTest(ServerTestCase):
             re.compile(r"^Before phrase 1\.( phrase \d\.)* after$")
         )
         expect(start).to_be_enabled()
-        # The cursor is after the inserted text.
-        value = prompt.input_value()
-        self.assertEqual(
-            prompt.evaluate("t => t.selectionStart"), len(value) - len(" after")
+        # The cursor is after the inserted text. It's put there on the
+        # frame after the box is editable again, so wait for it.
+        self.page.wait_for_function(
+            "t => t.selectionStart === t.value.length - ' after'.length",
+            arg=prompt.element_handle(),
         )
         expect(prompt).to_be_focused()
 
