@@ -974,9 +974,18 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
         // now older than `auto_review_since`, or re-reviews on push were
         // turned off after an earlier review, goes back to the poller's
         // rules, so that changing the settings stops the queued ones
-        // too. One asked for starts whatever the settings.
+        // too. One asked for starts whatever the settings. If the check
+        // fails, the row stays queued, so that one bad row doesn't hold
+        // up the rest of the queue.
         if !review.manual
-            && !still_due(state, &review, &detail, &settings)?
+            && !still_due(state, &review, &detail, &settings).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "{}#{}: can't check whether the queued due review is still due: {e:#}",
+                    key.repo,
+                    key.number
+                );
+                true
+            })
             && state.db.drop_queued_due_auto_review(review.id)?
         {
             tracing::info!(
