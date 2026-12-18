@@ -10948,6 +10948,58 @@ class AutoReviewTest(ServerTestCase):
             box.get_by_role("button", name="Cancel").click()
             expect(box.locator(".agent-status")).to_have_text("cancelled")
 
+    def test_asking_for_a_queued_due_review_starts_it_despite_a_pause(self) -> None:
+        self.turn_off_reviews(self.MANUAL_REPO)
+        # Reviews left running by earlier tests would take up room.
+        deadline = time.monotonic() + 60
+        while any(
+            r["state"] in {"queued", "running"}
+            for r in self.api("GET", "/api/auto-reviews")["body"]
+        ):
+            self.assertLess(time.monotonic(), deadline, "reviews are still running")
+            time.sleep(0.5)
+        asked = [self.open_pr(self.MANUAL_REPO, f"Slow busy {i}") for i in range(3)]
+        self.page.set_viewport_size({"width": 1800, "height": 900})
+        box = self.auto_review_box()
+        for pr in asked:
+            self.page.goto(f"{self.url}#/{self.MANUAL_REPO}/{pr.number}")
+            box.get_by_role("button", name="Review now").click()
+            expect(box.get_by_role("button", name="Cancel")).to_be_visible()
+        # With every slot taken, the poll queues the due one.
+        due = self.open_pr(scenarios.REPO, "Slow due change")
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{due.number}")
+        expect(box.locator(".agent-status")).to_have_text("queued", timeout=20_000)
+        expect(box).to_contain_text("Waits for one of the running reviews to end.")
+        expect(box.get_by_role("button", name="Review now")).to_have_count(0)
+
+        # While reviews pause, it waits for the pause, and asking for it
+        # takes it over.
+        reset = self.pause_until_reset(50, reset_in=60)
+        expect(box).to_contain_text(
+            re.compile(
+                r"Waits for GitHub's rate limit until \d\d:\d\d, then for a free slot\."
+            )
+        )
+        box.get_by_role("button", name="Review now").click()
+        expect(box.get_by_role("button", name="Review now")).to_have_count(0)
+        expect(box.locator(".agent-status")).to_have_text("queued")
+        expect(box).to_contain_text("Waits for one of the running reviews to end.")
+
+        # So it starts once a slot frees, before the pause ends.
+        self.page.goto(f"{self.url}#/{self.MANUAL_REPO}/{asked[0].number}")
+        box.get_by_role("button", name="Cancel").click()
+        expect(box.locator(".agent-status")).to_have_text("cancelled")
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{due.number}")
+        expect(box.locator(".agent-status")).to_have_text("working…", timeout=10_000)
+        self.assertLess(time.time(), reset)
+        for slug, pr in [(scenarios.REPO, due)] + [
+            (self.MANUAL_REPO, pr) for pr in asked[1:]
+        ]:
+            self.page.goto(f"{self.url}#/{slug}/{pr.number}")
+            box.get_by_role("button", name="Cancel").click()
+            expect(box.locator(".agent-status")).to_have_text("cancelled")
+        self.wait_for_reset(reset)
+
     def pause_until_reset(self, remaining: int, reset_in: int) -> float:
         """Has GitHub report `remaining` points until a reset in
         `reset_in` seconds, and polls so the server sees it. Returns the

@@ -2277,8 +2277,10 @@ impl Db {
     }
 
     /// Queues a review of `key` asked for from its page, at `head_oid`
-    /// for now. Returns its id, or `None` when the PR already has a
-    /// review queued or running.
+    /// for now. A due review already queued for the PR becomes asked
+    /// for instead, keeping its place in the queue, so that it may start
+    /// while reviews pause. Returns the review's id, or `None` when the
+    /// PR already has a review running or asked for.
     pub fn queue_auto_review(
         &self,
         key: &PrKey,
@@ -2287,7 +2289,32 @@ impl Db {
         url: &str,
         now: i64,
     ) -> Result<Option<i64>> {
-        self.insert_auto_review(key, head_oid, title, url, "queued", true, now)
+        if let Some(id) = self.insert_auto_review(key, head_oid, title, url, "queued", true, now)? {
+            return Ok(Some(id));
+        }
+        Ok(self
+            .conn()
+            .query_row(
+                "UPDATE auto_reviews SET manual = 1
+                 WHERE repo = ? AND number = ? AND state = 'queued' AND manual = 0
+                 RETURNING id",
+                params![key.repo, key.number],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Like `queue_auto_review`, for a review that the poller found due
+    /// while every slot was taken.
+    pub fn queue_due_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        title: &str,
+        url: &str,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.insert_auto_review(key, head_oid, title, url, "queued", false, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2400,6 +2427,15 @@ impl Db {
             "UPDATE auto_reviews SET state = ?, error = ?, finished_at = ?
              WHERE id = ? AND state = 'queued'",
             params![auto_review_state_str(state), error, now, id],
+        )? > 0)
+    }
+
+    /// Drops the queued review `id` if nobody asked for it, so that its PR
+    /// is due again. Returns whether it was dropped.
+    pub fn drop_queued_due_auto_review(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "DELETE FROM auto_reviews WHERE id = ? AND state = 'queued' AND manual = 0",
+            [id],
         )? > 0)
     }
 
