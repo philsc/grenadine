@@ -19,7 +19,8 @@
 //! reviews oldest first, so asked-for and due ones take turns by age,
 //! though queued due ones wait out a pause. A queued due review is
 //! dropped when its turn comes if the repository's settings no longer ask
-//! for it (reviews turned off, or its PR became a draft), but it isn't
+//! for it (reviews turned off, or its PR became a draft) or its PR was
+//! closed, so that a reopened PR is due again, but it isn't
 //! checked again for being a rebase of a reviewed head: it reviews the
 //! PR's latest synced head even if a push while it waited only rebased.
 //! Asking for a PR whose due review is queued makes that one asked for. A
@@ -938,13 +939,29 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             continue;
         };
         if detail.summary.state != "OPEN" {
-            let why = "The PR was closed before its review started.";
-            let ended = state.db.end_queued_auto_review(
-                review.id,
-                AutoReviewState::Cancelled,
-                Some(why),
-                agent::now(),
-            )?;
+            // A closed PR's due review is dropped, not cancelled: a
+            // cancelled row would count its head as reviewed, so a PR
+            // reopened at the same head would never be reviewed. The
+            // poller doesn't queue it again while the PR is closed.
+            let ended = if review.manual {
+                let why = "The PR was closed before its review started.";
+                state.db.end_queued_auto_review(
+                    review.id,
+                    AutoReviewState::Cancelled,
+                    Some(why),
+                    agent::now(),
+                )?
+            } else {
+                let dropped = state.db.drop_queued_due_auto_review(review.id)?;
+                if dropped {
+                    tracing::info!(
+                        "{}#{}: the PR was closed, the queued due review was dropped",
+                        key.repo,
+                        key.number
+                    );
+                }
+                dropped
+            };
             if ended {
                 state.send(ServerEvent::AutoReviewsChanged);
             }
@@ -967,7 +984,7 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             state.send(ServerEvent::AutoReviewsChanged);
             continue;
         }
-        // A due review waits out the pause; a closed PR's is cancelled
+        // A due review waits out the pause; a closed PR's is dropped
         // above all the same.
         if paused && !review.manual {
             continue;
@@ -975,7 +992,9 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
         let Some(head) = synced_head(&detail) else {
             continue;
         };
-        if !offered(state, key, &settings).await {
+        // Not `offered()`, which would warn on every pass while an asked-for
+        // review waits; a dropped due one logs its own line below.
+        if !state.agents.offered(settings.review_backend).await {
             // A due review whose backend went away since it was queued
             // goes back to being due, so that it doesn't sit in the queue
             // for nothing, and the poller queues it again once the
@@ -3368,7 +3387,8 @@ sleep 30
         let (third, fifth, sixth) = (queued(3), queued(5), queued(6));
 
         // Paused: a due review gets no row, and the ones queued before
-        // the pause stay queued when a slot frees, unless their PR closed.
+        // the pause stay queued when a slot frees, unless their PR closed,
+        // which drops the row, so that a reopened PR is due again.
         store_pr(&state, &slug, 4, &head, "me", "OPEN");
         pause(&state);
         start_due_synced(&state).await;
@@ -3383,8 +3403,8 @@ sleep 30
             let r = state.db.auto_review(id).unwrap().unwrap();
             assert_eq!(r.state, AutoReviewState::Queued, "{r:?}");
         }
-        let r = state.db.auto_review(sixth).unwrap().unwrap();
-        assert_eq!(r.state, AutoReviewState::Cancelled, "{r:?}");
+        assert!(state.db.auto_review(sixth).unwrap().is_none());
+        assert!(state.db.auto_reviews_of(&pr(6)).unwrap().is_empty());
 
         // Asking for the review of a PR whose due one waits makes that
         // one asked for, and it starts despite the pause.
