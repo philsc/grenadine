@@ -553,7 +553,6 @@ input[type="text"] {
   white-space: nowrap;
 }
 .pr-text {
-  flex: 1;
   min-width: 0;
 }
 /* Agents, review threads, review and CI, right of the title, each in
