@@ -489,8 +489,18 @@ input[type="text"] {
   list-style: none;
   margin: 0;
   padding: 0 0 6px;
+  /* The title, then the agents, threads, review and CI. Rows are
+     subgrids, so each status column is as wide as its widest entry in
+     the inbox and lines up from row to row. Columns no row uses take no
+     room, since the spacing is the items' margins, not a gap. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(4, auto);
+}
+.pr-list.hidden {
+  display: none;
 }
 .pr-list .none {
+  grid-column: 1 / -1;
   padding: 2px 16px 6px 38px;
   font-size: 13px;
 }
@@ -508,9 +518,10 @@ input[type="text"] {
 .pr-item-body {
   /* Positioned so that it paints above the row's overlay link. */
   position: relative;
-  display: flex;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 8px;
   margin: 0 8px;
   padding: 5px 8px 5px 30px;
   pointer-events: none;
@@ -518,6 +529,7 @@ input[type="text"] {
 /* The icons sit above the row's overlay link. */
 .pr-item-body .gh-link,
 .pr-item-body .agent-dot,
+.pr-item-body .agent-icon,
 .agent-item-body .gh-link {
   position: relative;
   z-index: 1;
@@ -541,23 +553,44 @@ input[type="text"] {
   white-space: nowrap;
 }
 .pr-text {
-  flex: 1;
   min-width: 0;
 }
-/* Review threads and CI, right of the title. */
+/* Agents, review threads, review and CI, right of the title, each in
+   its own column of the list's grid. */
 .pr-status {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
+  display: contents;
   font-size: 12px;
   color: var(--fg-muted);
 }
-/* The PR's agents, one dot each; a PR nobody works on has none. */
+.pr-status > * {
+  justify-self: start;
+  margin-left: 8px;
+}
+.pr-status > .agent-dots {
+  grid-column: 2;
+}
+.pr-status > .threads {
+  grid-column: 3;
+}
+.pr-status > .review {
+  grid-column: 4;
+}
+.pr-status > .ci {
+  grid-column: 5;
+}
+/* The PR's agents: a robot, then one dot each; a PR nobody works on has
+   none. */
 .agent-dots {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+/* Takes the pointer for its tooltip, as the icons' rule above sets; not
+   a link, so no pointer cursor. */
+.pr-item-body .agent-icon {
+  display: inline-flex;
+  margin-right: 1px;
+  cursor: default;
 }
 .agent-dot {
   display: inline-flex;
@@ -602,6 +635,9 @@ input[type="text"] {
 /* Stack-mates in an inbox are joined by a line left of their titles. */
 .pr-list li {
   position: relative;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
 }
 .pr-list li.stack-above::before,
 .pr-list li.stack-below::after {
@@ -3006,6 +3042,20 @@ body.resizing-sidebar * {
   margin: 0;
   font-size: 0;
   border-radius: 50%;
+}
+/* Inbox rows have only the dots to go by, so there they're bigger and
+   filled in every status, idle too. */
+.agent-dot .agent-status {
+  width: 10px;
+  height: 10px;
+  border: none;
+  background: var(--fg-muted);
+}
+.agent-dot .agent-status.waiting {
+  background: var(--warn-fg);
+}
+.agent-dot .agent-status.failed {
+  background: var(--error-fg);
 }
 .pr-agents-tab .agent-status.running,
 .agent-dot .agent-status.running {

@@ -8920,14 +8920,17 @@ class AgentTest(ServerTestCase):
         expect(toggle).to_be_visible()
         return self.page.locator(".pr-agents-panel")
 
-    def start_pr_session(self, prompt: str) -> None:
-        """Starts a session from the PR on the Agents tab."""
+    def start_pr_session(self, prompt: str, number: int | None = None) -> None:
+        """Starts a session from the PR on the Agents tab: the panel PR,
+        unless `number` names another."""
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
         # The unlocked form shows its run hints plainly.
         expect(self.page.locator(".agent-form")).to_contain_text(
             "its own git worktree", use_inner_text=True
         )
-        self.page.get_by_label("Start from PR").fill(str(self.panel_pr.number))
+        self.page.get_by_label("Start from PR").fill(
+            str(number or self.panel_pr.number)
+        )
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Prompt").fill(prompt)
         self.page.get_by_role("button", name="Start").click()
@@ -9042,9 +9045,8 @@ class AgentTest(ServerTestCase):
         tabs.nth(1).click()
         expect(transcript.locator(".turn-prompt")).to_have_text(["say two"])
 
-    def panel_row_dots(self) -> tuple[Locator, Locator]:
-        """The agent dots on the panel PR's row in the inbox of the
-        viewer's open PRs, and the row's "+N"."""
+    def open_prs_row(self, title: str) -> Locator:
+        """The PR's row in the inbox of the viewer's open PRs."""
         row = (
             self.page.locator("section.inbox")
             .filter(
@@ -9053,16 +9055,23 @@ class AgentTest(ServerTestCase):
                 )
             )
             .locator(".pr-list li")
-            .filter(has=self.page.locator(".pr-title", has_text=exactly("Panel")))
+            .filter(has=self.page.locator(".pr-title", has_text=exactly(title)))
         )
         expect(row).to_have_count(1)
+        return row
+
+    def panel_row_dots(self) -> tuple[Locator, Locator]:
+        """The agent dots on the panel PR's row in the inbox of the
+        viewer's open PRs, and the row's "+N"."""
+        row = self.open_prs_row("Panel")
         return row.locator(".agent-dot"), row.locator(".agent-dots-more")
 
     def test_inbox_rows_show_the_prs_agents(self) -> None:
         self.page.goto(self.url)
         dots, more = self.panel_row_dots()
-        # Nobody works on the PR yet.
+        # Nobody works on the PR yet, so there's no robot either.
         expect(dots).to_have_count(0)
+        expect(self.open_prs_row("Panel").locator(".agent-icon")).to_have_count(0)
 
         self.start_pr_session("say one")
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
@@ -9086,6 +9095,10 @@ class AgentTest(ServerTestCase):
             re.compile(r"\brunning\b")
         )
         expect(more).to_have_count(0)
+        # A robot in front of the dots says what they are.
+        expect(self.open_prs_row("Panel").locator(".agent-icon")).to_have_attribute(
+            "title", "Agents on this PR"
+        )
         # When the turn ends the dot follows, without a reload, and the
         # sessions go back to oldest first.
         expect(dots.nth(1)).to_have_attribute(
@@ -9127,6 +9140,59 @@ class AgentTest(ServerTestCase):
         ) is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertIs(hit, True)
+
+    def test_inbox_rows_line_up_their_agents(self) -> None:
+        other = self.open_pr("Lined up agents")
+        # The inboxes search again, so they list the new PR.
+        self.refresh()
+        self.start_pr_session("say alone", other.number)
+        for i in range(3):
+            self.start_pr_session(f"say {i}")
+        self.page.goto(self.url)
+        dots, _ = self.panel_row_dots()
+        expect(dots).to_have_count(3)
+        other_row = self.open_prs_row("Lined up agents")
+        expect(other_row.locator(".agent-dot")).to_have_count(1)
+
+        # Both rows' robots start at the same x, as far left as the row
+        # with three dots needs, so the one dot is left with a gap after it.
+        # A refetch of the dots can replace an element while it's measured,
+        # so a detached one is measured again.
+        def left(locator: Locator) -> float:
+            deadline = time.monotonic() + 15
+            while (box := locator.bounding_box()) is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            return box["x"]
+
+        panel_robot = self.open_prs_row("Panel").locator(".agent-icon")
+        other_robot = other_row.locator(".agent-icon")
+        self.assertEqual(left(panel_robot), left(other_robot))
+        self.assertLess(
+            left(other_row.locator(".agent-dot")) + 20,
+            left(self.open_prs_row("Panel").locator(".agent-dot").last),
+        )
+        # The pointer reaches the robot, not the row's link, so its
+        # tooltip shows; it isn't a link, so it keeps the default cursor.
+        expect(panel_robot).to_have_css("cursor", "default")
+        panel_robot.hover()
+        deadline = time.monotonic() + 15
+        while (
+            hit := panel_robot.evaluate(
+                """el => {
+                    if (!el.isConnected) return null;
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(
+                        r.left + r.width / 2, r.top + r.height / 2));
+                }"""
+            )
+        ) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIs(hit, True)
+        # The dots are filled, not rings in the border colour.
+        expect(other_row.locator(".agent-dot .agent-status")).not_to_have_css(
+            "background-color", "rgba(0, 0, 0, 0)"
+        )
 
     def hold_pr_sessions(self) -> tuple[list[Route], Callable[[], None]]:
         """Stashes the routes of the requests for the PR's sessions; calling

@@ -351,9 +351,9 @@ fn dot_title(a: &AgentDot) -> String {
     format!("{name}: {}", status_label_with(a.status, a.needs_input))
 }
 
-/// The PR's sessions as dots coloured like their status badges, most
-/// urgent first, each a link to the session. Past `MAX_DOTS` the rest
-/// are a "+N" that names them.
+/// The PR's sessions as a robot icon and dots coloured like their status
+/// badges, most urgent first, each a link to the session. Past
+/// `MAX_DOTS` the rest are a "+N" that names them.
 #[component]
 fn AgentDots(mut agents: Vec<AgentDot>) -> impl IntoView {
     // Stable, so sessions of the same urgency stay oldest first.
@@ -367,6 +367,24 @@ fn AgentDots(mut agents: Vec<AgentDot>) -> impl IntoView {
     });
     view! {
         <span class="agent-dots">
+            // A robot head, so the dots read as agents, like the threads'
+            // speech bubble.
+            <span class="agent-icon" title="Agents on this PR">
+                <svg
+                    viewBox="0 0 16 16"
+                    width="12"
+                    height="12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                >
+                    <path d="M8 1.5v2M6 7v1M10 7v1M6 10.5h4" />
+                    <rect x="2.5" y="3.5" width="11" height="9" rx="2" />
+                </svg>
+            </span>
             {agents
                 .into_iter()
                 .map(|a| {
