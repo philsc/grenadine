@@ -5,6 +5,7 @@
 //! cost. `agy` has spoken ACP since its 1.5 releases.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -382,6 +383,48 @@ impl Dialect for AntigravityDialect {
         result["usage"]["totalTokens"].as_f64()
     }
 
+    /// Runs `agy acp` inside its terminal sandbox. When `worktree` is a git
+    /// worktree whose shared `.git` directory sits outside it, `--add-dir`
+    /// grants sandbox access to that `.git` directory so `git` commands
+    /// don't fail and fall back to bypassing the sandbox.
+    fn turn_args(&self, worktree: &Path) -> Vec<OsString> {
+        let mut args = vec![OsString::from("--sandbox")];
+        if let Some(common) = git_common_dir(worktree) {
+            args.push(OsString::from("--add-dir"));
+            args.push(common.into_os_string());
+        }
+        args
+    }
+
+    /// In `plan` mode, `agy acp --sandbox` still asks for permission on
+    /// every `run_command`. Allow sandboxed ones (`BypassSandbox` absent or
+    /// `false`) automatically so exploration doesn't prompt on every step,
+    /// while still asking when `BypassSandbox` is `true` or for other tools.
+    fn auto_allow_in_mode(
+        &self,
+        mode: &PermissionMode,
+        tool_name: &str,
+        raw_inputs: &[&Value],
+    ) -> bool {
+        if *mode != PermissionMode::plan() || tool_name != "Bash" {
+            return false;
+        }
+        let mut saw_object = false;
+        for input in raw_inputs {
+            let Some(obj) = input.as_object() else {
+                continue;
+            };
+            saw_object = true;
+            if let Some(bypass) = obj.get("BypassSandbox")
+                && !bypass.is_null()
+                && bypass != &Value::Bool(false)
+            {
+                return false;
+            }
+        }
+        saw_object
+    }
+
     /// Asking before edits and commands, which is "default".
     fn job_mode(&self) -> &'static str {
         "default"
@@ -414,6 +457,32 @@ impl Dialect for AntigravityDialect {
         }
         .boxed()
     }
+}
+
+/// The shared `.git` directory of a git worktree when it sits outside
+/// `worktree`. Returns `None` for normal clones (where `.git` is a
+/// directory), non-git directories, or unreadable gitdir links.
+fn git_common_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if !std::fs::metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let line = text.lines().next()?.trim();
+    let gitdir = line.strip_prefix("gitdir:")?.trim();
+    if gitdir.is_empty() {
+        return None;
+    }
+    let gitdir = worktree.join(gitdir);
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) if !rel.trim().is_empty() => gitdir.join(rel.trim()),
+        _ => gitdir,
+    };
+    let common = common.canonicalize().ok()?;
+    let root = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    (!common.starts_with(&root)).then_some(common)
 }
 
 /// Whether a `write_file` call presents a plan: an artifact that asks
@@ -784,6 +853,7 @@ mod tests {
         let exe = acp::fake(
             dir.path(),
             json!({
+                "log_acp_args": true,
                 "session_id": "agy-job",
                 "prompts": [{"steps": [chunk, {"end": "end_turn", "usage": {"totalTokens": 9e9}}]}],
             }),
@@ -814,6 +884,13 @@ mod tests {
             json!({"sessionId": "agy-job", "modelId": "gemini-4-hydrogen-low"})
         );
         assert_eq!(sent("session/set_mode")["modeId"], "default");
+        // Background jobs don't pass --sandbox, so JobRun gates every command.
+        let acp_args: Vec<_> = log
+            .iter()
+            .filter_map(|m| m.get("acp_args"))
+            .cloned()
+            .collect();
+        assert_eq!(acp_args, [json!(["acp"])]);
         let commands: Vec<_> = log.iter().filter(|m| m["command"].is_array()).collect();
         assert_eq!(
             commands,
@@ -851,5 +928,79 @@ mod tests {
         );
         let error = list_models(&exe).await.unwrap_err().to_string();
         assert!(error.contains("Please sign in"), "{error}");
+    }
+
+    #[test]
+    fn turn_args_enables_sandbox_and_adds_worktree_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-git directory gets only --sandbox.
+        assert_eq!(DIALECT.turn_args(dir.path()), [OsString::from("--sandbox")]);
+
+        // A normal git clone (`.git` is a directory) gets only --sandbox.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "init"]);
+        assert_eq!(DIALECT.turn_args(&repo), [OsString::from("--sandbox")]);
+
+        // A linked worktree gets --sandbox plus --add-dir <repo>/.git.
+        let wt = dir.path().join("wt");
+        git(&["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()]);
+        let common = repo.join(".git").canonicalize().unwrap();
+        assert_eq!(
+            DIALECT.turn_args(&wt),
+            [
+                OsString::from("--sandbox"),
+                OsString::from("--add-dir"),
+                common.into_os_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_mode_auto_allows_only_sandboxed_commands() {
+        let plan = PermissionMode::plan();
+        let omitted = json!({"CommandLine": "git status"});
+        let sandboxed = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let unsandboxed = json!({"CommandLine": "curl https://example.com", "BypassSandbox": true});
+        let bad_type = json!({"CommandLine": "ls", "BypassSandbox": "yes"});
+
+        assert!(DIALECT.auto_allow_in_mode(&plan, "Bash", &[&omitted]));
+        assert!(DIALECT.auto_allow_in_mode(&plan, "Bash", &[&sandboxed]));
+        assert!(DIALECT.auto_allow_in_mode(&plan, "Bash", &[&omitted, &sandboxed]));
+
+        // Unsandboxed, unexpected type, or missing input object all ask.
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Bash", &[&unsandboxed]));
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Bash", &[&sandboxed, &unsandboxed]));
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Bash", &[&bad_type]));
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Bash", &[]));
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Bash", &[&Value::Null]));
+
+        // Other tools and other modes always ask.
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Edit", &[&omitted]));
+        assert!(!DIALECT.auto_allow_in_mode(&plan, "Write", &[&omitted]));
+        for mode in ["default", "accept-edits", "auto"] {
+            assert!(!DIALECT.auto_allow_in_mode(
+                &PermissionMode::from(mode),
+                "Bash",
+                &[&sandboxed],
+            ));
+        }
+
+        // Devin never auto-allows via this hook.
+        assert!(!crate::devin::DIALECT.auto_allow_in_mode(&plan, "Bash", &[&sandboxed]));
+        assert!(crate::devin::DIALECT.turn_args(Path::new(".")).is_empty());
     }
 }
