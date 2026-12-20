@@ -387,6 +387,14 @@ impl Dialect for AntigravityDialect {
     /// worktree whose shared `.git` directory sits outside it, `--add-dir`
     /// grants sandbox access to that `.git` directory so `git` commands
     /// don't fail and fall back to bypassing the sandbox.
+    ///
+    /// The trade-off: `--add-dir` adds the directory to the workspace, and
+    /// agy has no read-only form of it, so sandboxed commands may write the
+    /// whole shared `.git` like the worktree itself. That's state every
+    /// worktree of the clone shares: refs, the stash, the config and the
+    /// other worktrees' `HEAD` and index. Without it, every `git` command
+    /// would have to leave the sandbox, which asks each time and then runs
+    /// with no restrictions at all.
     fn turn_args(&self, worktree: &Path) -> Vec<OsString> {
         let mut args = vec![OsString::from("--sandbox")];
         if let Some(common) = git_common_dir(worktree) {
@@ -400,6 +408,15 @@ impl Dialect for AntigravityDialect {
     /// every `run_command`. Allow sandboxed ones (`BypassSandbox` absent or
     /// `false`) automatically so exploration doesn't prompt on every step,
     /// while still asking when `BypassSandbox` is `true` or for other tools.
+    ///
+    /// Sandboxed isn't read-only: agy's sandbox blocks the network and
+    /// writes outside the workspace, but not writes inside it, which
+    /// includes the shared `.git` that `turn_args` adds. So in plan mode on
+    /// Antigravity, commands like `git reset --hard`, `git commit`,
+    /// `git stash drop`, `git branch -D` or `rm -rf` run without asking,
+    /// unlike plan mode on the other backends. That's the price of not
+    /// prompting on every command while agy explores, which it does only
+    /// through `run_command`. File edits through agy's own tools still ask.
     fn auto_allow_in_mode(
         &self,
         mode: &PermissionMode,

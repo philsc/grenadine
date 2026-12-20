@@ -998,7 +998,14 @@ struct TurnCtx<'a, 'b> {
     /// The agent's session id, once session/new or session/load has
     /// answered.
     session: Option<String>,
-    /// The permission mode the turn is currently running in.
+    /// The permission mode the turn is currently running in. It follows
+    /// the `session/set_mode` that `run_turn` sends when a plan ends the
+    /// prompt, but not the one `permission` sends after approving an
+    /// `ExitPlanMode` request: that runs on a task of its own and can't
+    /// update it. Only Antigravity overrides
+    /// `Dialect::auto_allow_in_mode`, and its plans take the first path;
+    /// a dialect that auto-allows and approves plans through
+    /// `ExitPlanMode` would need the mode shared with those tasks.
     mode: PermissionMode,
 }
 
