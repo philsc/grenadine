@@ -10,7 +10,9 @@ use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::agents::{AgentView, NewSession, adopt_draft, status_class, status_label};
+use crate::agents::{
+    AgentView, NewSession, adopt_draft, session_status_class, session_status_label,
+};
 use crate::drafts::Drafts;
 use crate::inboxes::{load_flag, save_flag, storage};
 use crate::terminal::clamp_height;
@@ -286,7 +288,7 @@ pub fn PrAgentPanel(key: PrKey) -> impl IntoView {
                                         }
                                         title=move || {
                                             let s = current.get();
-                                            format!("{} — {}", label(&s), status_label(s.status))
+                                            format!("{} — {}", label(&s), session_status_label(&s))
                                         }
                                         on:click=move |_| {
                                             selected.set(Some(click_id.clone()));
@@ -298,7 +300,7 @@ pub fn PrAgentPanel(key: PrKey) -> impl IntoView {
                                             let text = label(&s);
                                             let title = text.clone();
                                             view! {
-                                                <span class=status_class(s.status) aria-hidden="true"></span>
+                                                <span class=session_status_class(&s) aria-hidden="true"></span>
                                                 <span class="pr-agents-tab-label" title=title>{text}</span>
                                             }
                                         }}

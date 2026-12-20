@@ -20,7 +20,7 @@ use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentSession,
     AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, GENERAL, Landed,
     LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, ServerEvent, SessionKind,
-    WrapUp, WrapUpTarget, leading_command, with_skill,
+    TERMINAL_TITLE, WrapUp, WrapUpTarget, leading_command, with_skill,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
@@ -196,6 +196,9 @@ pub enum JobKind {
     Prune,
     /// A handoff from a session's transcript, for the user.
     Handoff,
+    /// Whether a finished turn's last message asks the user for
+    /// something.
+    NeedsInput,
 }
 
 impl JobKind {
@@ -206,6 +209,7 @@ impl JobKind {
             JobKind::Scan => "scan",
             JobKind::Prune => "prune",
             JobKind::Handoff => "handoff",
+            JobKind::NeedsInput => "needs-input check",
         }
     }
 }
@@ -448,6 +452,12 @@ pub fn backend_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // `gh` posts a review to its own repository even from another
+    // directory, so the commands `auto_review::posts_review` lets through
+    // can leave the repository out.
+    if session.kind == SessionKind::AutoReview {
+        cmd.env("GH_REPO", &session.repo);
+    }
     // Keep it out of the terminal's process group, like git in
     // `Repo::command`, so Ctrl-C on the server doesn't reach it directly.
     // SAFETY: setsid is async-signal-safe and the closure touches no
@@ -542,7 +552,9 @@ pub struct Agents {
     deleting: Arc<std::sync::Mutex<HashMap<String, Deletions>>>,
     /// The scans of deleted sessions for what they left behind.
     pub scans: crate::cleanup::Scans,
-    /// Whether each new session's first prompt is summarized.
+    /// Whether each new session's first prompt is summarized, and each
+    /// finished turn's last message checked for whether it asks the user
+    /// for something.
     pub summaries: std::sync::atomic::AtomicBool,
     /// The shells opened from the sessions' pages.
     pub terminals: crate::terminal::Terminals,
@@ -596,6 +608,12 @@ struct Live {
     /// The user's handoff proposals being answered or answered since the
     /// server started, so that one starts at most one session.
     answered_handoffs: HashSet<String>,
+    /// Goes up whenever what the agent last asked the user is settled: a
+    /// turn starts, the work lands, or the user says it's done. A check
+    /// of a turn's last message only counts while this stays the same.
+    asks: u64,
+    /// The session's work was landed since its latest turn started.
+    landed: bool,
 }
 
 /// What the user sent to steer a running turn: a prompt with the names
@@ -663,6 +681,8 @@ impl Live {
             writing_handoff: false,
             finishing_review: false,
             answered_handoffs: HashSet::new(),
+            asks: 0,
+            landed: false,
         }
     }
 }
@@ -720,9 +740,6 @@ fn title(prompt: &str) -> String {
         None => line.to_owned(),
     }
 }
-
-/// What a terminal-only session is called until its first prompt.
-const TERMINAL_TITLE: &str = "Terminal session";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -1107,7 +1124,8 @@ impl Agents {
     /// With `slices`, each session's processes go into their own systemd
     /// user slice. With `scans`, deleting a session scans its transcript
     /// for what it left behind. With `summaries`, each new session's first
-    /// prompt is summarized.
+    /// prompt is summarized, and each finished turn's last message is
+    /// checked for whether it asks the user for something.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: &crate::db::Db,
@@ -1122,6 +1140,7 @@ impl Agents {
     ) -> Result<Agents> {
         db.interrupt_agents()?;
         db.interrupt_auto_reviews(now())?;
+        db.fail_open_needs_input_checks()?;
         // The backend runs in the worktrees, so a relative path would
         // resolve differently there.
         let worktrees = std::path::absolute(&worktrees)?;
@@ -1190,6 +1209,27 @@ impl Agents {
     fn with_live<T>(&self, id: &str, f: impl FnOnce(&mut Live) -> T) -> T {
         let mut live = self.live.lock().unwrap();
         f(live.entry(id.to_owned()).or_insert_with(Live::new))
+    }
+
+    /// Settles what the session's agent last asked the user, so that a
+    /// check of it still running doesn't count, and runs `f` before any
+    /// turn can start.
+    pub fn settle_ask<T>(&self, id: &str, f: impl FnOnce() -> T) -> T {
+        let mut live = self.live.lock().unwrap();
+        if let Some(l) = live.get_mut(id) {
+            l.asks += 1;
+        }
+        f()
+    }
+
+    /// Runs `f` if nothing has settled what the session's agent last
+    /// asked since `asks` was read and no turn is running or queued,
+    /// before any turn can start.
+    pub fn if_unsettled<T>(&self, id: &str, asks: u64, f: impl FnOnce() -> T) -> Option<T> {
+        self.with_existing_live(id, |l| {
+            (l.asks == asks && !l.running && l.queue.is_empty()).then(f)
+        })
+        .flatten()
     }
 
     /// Whether the session has live state.
@@ -1399,6 +1439,7 @@ pub async fn create_session(
         draft: req.draft.clone(),
         handed_off_from: handed_off_from.map(str::to_owned),
         terminal_only: req.terminal_only,
+        needs_input: false,
     };
     let starting = state.agents.starting.lock().await;
     // A second start with the same draft returns the first one's session.
@@ -2126,8 +2167,36 @@ pub async fn await_approval(
     input: &Value,
     options: Vec<ApprovalOption>,
 ) -> Option<Decision> {
+    await_approval_of(state, id, tool_use, tool_name, input, &[], options).await
+}
+
+/// `await_approval`, for a request that gives `also` as other accounts
+/// of the command `input` runs, as some agents' requests do. An
+/// unattended review lets the command through only if each of them
+/// posts its review too.
+pub async fn await_approval_of(
+    state: &State,
+    id: &str,
+    tool_use: &str,
+    tool_name: &str,
+    input: &Value,
+    also: &[String],
+    options: Vec<ApprovalOption>,
+) -> Option<Decision> {
     if matches!(state.db.agent(id), Ok(Some(s)) if s.kind == SessionKind::AutoReview) {
-        return Some(deny_unattended(state, id, tool_use, tool_name, input));
+        use crate::auto_review::{POST_ALLOWED, POST_INLINE, posts_review, posts_review_from_file};
+        let (allow, message) =
+            if own_review_command(state, id, tool_name, input, also, posts_review) {
+                (true, POST_ALLOWED)
+            } else if own_review_command(state, id, tool_name, input, also, posts_review_from_file)
+            {
+                (false, POST_INLINE)
+            } else {
+                (false, UNATTENDED_DENIAL)
+            };
+        return Some(answer_unasked(
+            state, id, tool_use, tool_name, input, allow, message,
+        ));
     }
     let rx = match request_approval(state, id, tool_use, tool_name, input, options) {
         Ok(rx) => rx,
@@ -2152,24 +2221,26 @@ pub async fn await_approval(
 pub const UNATTENDED_DENIAL: &str = "This is an unattended review that nobody can answer or \
      approve tools for. Go on without this tool.";
 
-/// Denies a request of an unattended session right away, showing the
-/// request and its denial in the transcript as if the user had answered.
-fn deny_unattended(
+/// Whether the unattended review `id` asks to run a command that
+/// `check` passes for its pull request, by every account of the command.
+fn own_review_command(
     state: &State,
     id: &str,
-    tool_use: &str,
     tool_name: &str,
     input: &Value,
-) -> Decision {
-    answer_unasked(
-        state,
-        id,
-        tool_use,
-        tool_name,
-        input,
-        false,
-        UNATTENDED_DENIAL,
-    )
+    also: &[String],
+    check: fn(&str, &PrKey) -> bool,
+) -> bool {
+    let Ok(Some(review)) = state.db.auto_review_of(id) else {
+        return false;
+    };
+    let Some(command) = input["command"].as_str() else {
+        return false;
+    };
+    tool_name == "Bash"
+        && std::iter::once(command)
+            .chain(also.iter().map(String::as_str))
+            .all(|c| check(c, &review.key))
 }
 
 /// Answers a request without asking the user, showing the request and
@@ -2434,20 +2505,36 @@ pub async fn delete(state: &Arc<State>, id: &str) -> Result<bool> {
 async fn run(state: Arc<State>, id: String) {
     let mut last = AgentStatus::Idle;
     let mut last_turn = None;
+    // Whether the user wrote the last turn's prompt.
+    let mut from_user = false;
     loop {
         // Only a wrap-up that waited for this task is the task's to go on
         // with; one that comes once it stops running is wrap_up's.
-        let (prompt, waiting) = state.agents.with_live(&id, |l| {
+        let (prompt, waiting, asks, landed) = state.agents.with_live(&id, |l| {
             let prompt = l.queue.pop_front();
             l.running = prompt.is_some();
             l.interrupted = false;
             l.background = false;
             l.turn = prompt.as_ref().map(|q| (q.mode.clone(), q.model.clone()));
-            (prompt, l.wrap_up.is_some())
+            let landed = l.landed;
+            if prompt.is_some() {
+                // Whatever the agent asked before, the new turn answers
+                // or replaces. Under the lock, so that a check of the
+                // turn before can't mark the session after this.
+                l.asks += 1;
+                l.landed = false;
+                crate::needs_input::set(&state, &id, false);
+            }
+            (prompt, l.wrap_up.is_some(), l.asks, landed)
         });
         let Some(queued) = prompt else {
             if !waiting {
-                crate::auto_review::session_done(&state, &id, last, last_turn);
+                crate::auto_review::session_done(&state, &id, last, last_turn.clone());
+                // A wrap-up's own turn that landed the work only reports
+                // that.
+                if last == AgentStatus::Idle && last_turn.is_some() && (from_user || !landed) {
+                    crate::needs_input::start(&state, &id, asks);
+                }
                 return;
             }
             if last == AgentStatus::Idle {
@@ -2457,15 +2544,12 @@ async fn run(state: Arc<State>, id: String) {
                     Ok(Some(s)) => s.backend.agent_name(),
                     _ => AgentBackend::default().agent_name(),
                 };
-                let _ = emit(
-                    &state,
-                    &id,
-                    AgentEventKind::WrapUpFailed(format!("{agent}'s turn didn't finish")),
-                );
+                wrap_up_failed(&state, &id, format!("{agent}'s turn didn't finish"));
             }
             return;
         };
         last_turn = Some((queued.mode.clone(), queued.model.clone()));
+        from_user = queued.from_user;
         let status = match turn(&state, &id, queued).await {
             Ok(status) => status,
             Err(e) => {
@@ -2543,14 +2627,10 @@ async fn continue_wrap_up(state: &Arc<State>, id: &str) {
     // A landing tool call lands the same work; it wins.
     if state.agents.with_live(id, |l| l.landing) {
         state.agents.with_live(id, |l| l.wrap_up = None);
-        let _ = emit(
+        wrap_up_failed(
             state,
             id,
-            AgentEventKind::WrapUpFailed(
-                "the agent is landing this session's work already; wrap up again once it's \
-                 done"
-                    .into(),
-            ),
+            "the agent is landing this session's work already; wrap up again once it's done".into(),
         );
         return;
     }
@@ -2583,14 +2663,31 @@ async fn continue_wrap_up(state: &Arc<State>, id: &str) {
         Err(e) => Err(e),
     };
     state.agents.with_live(id, |l| l.wrap_up = None);
-    let kind = match outcome {
-        Ok(landed) => AgentEventKind::Landed(landed),
+    match outcome {
+        Ok(landed) => {
+            let _ = emit(state, id, AgentEventKind::Landed(landed));
+        }
         Err(e) => {
             tracing::warn!("agent {id}: wrapping up: {e:#}");
-            AgentEventKind::WrapUpFailed(format!("{e:#}"))
+            wrap_up_failed(state, id, format!("{e:#}"));
         }
-    };
-    let _ = emit(state, id, kind);
+    }
+}
+
+/// Reports that the session's wrap-up failed for `reason`. That's the
+/// user's to act on, so the session needs input until a turn or the user
+/// settles it, unless a turn has taken over already.
+fn wrap_up_failed(state: &State, id: &str, reason: String) {
+    let _ = emit(state, id, AgentEventKind::WrapUpFailed(reason));
+    let marked = state
+        .agents
+        .with_existing_live(id, |l| {
+            (!l.running && l.queue.is_empty()).then(|| crate::needs_input::set(state, id, true))
+        })
+        .flatten();
+    if marked == Some(true) {
+        state.send(ServerEvent::AgentsChanged);
+    }
 }
 
 /// Why a landing that pushed its commits but opened none of its PRs
@@ -2848,6 +2945,9 @@ pub async fn land_now(
 
 fn record_landed(state: &Arc<State>, id: &str, landed: &Landed) -> Result<()> {
     state.db.set_agent_landed(id, landed)?;
+    // With the work landed, what the agent asked before is settled.
+    state.agents.with_existing_live(id, |l| l.landed = true);
+    crate::needs_input::clear(state, id);
     // Wrapping up again lands only what came after.
     match landed {
         Landed::Checkout { sha } => state.db.set_agent_base(id, sha)?,
@@ -4586,10 +4686,8 @@ async fn turn(state: &Arc<State>, id: &str, queued: Queued) -> Result<AgentStatu
     // it's titled and summarized after, and gets the repository's session
     // skill, as the New form gives a first prompt. Until then it keeps
     // its terminal-only title.
-    let naming = from_user
-        && session.kind == SessionKind::Interactive
-        && session.title == TERMINAL_TITLE
-        && session.terminal_only;
+    let naming =
+        from_user && session.kind == SessionKind::Interactive && session.unnamed_terminal();
     let prompt = if naming {
         let settings = state.db.repo_settings(&session.repo)?;
         with_skill(&prompt, settings.session_skill.as_deref())
@@ -5243,7 +5341,7 @@ echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
 "#;
 
-    fn new_repo_session() -> NewAgent {
+    pub(crate) fn new_repo_session() -> NewAgent {
         NewAgent {
             terminal_only: false,
             backend: AgentBackend::Claude,
@@ -6172,7 +6270,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.2
 
     /// A claude that goes on after its answer, for a background task,
     /// shows as waiting on it, and as working again when the task wakes it
-    /// up. A prompt sent meanwhile waits for the process to exit.
+    /// up. A prompt sent once no task it said it started runs waits for
+    /// the process to exit.
     #[tokio::test]
     async fn shows_a_wait_for_a_background_task() {
         let fx = crate::git::tests::fixture();
@@ -6194,6 +6293,7 @@ sleep 1
 echo '{{"type":"system","subtype":"task_started","task_id":"b2","tool_use_id":"toolu_2","is_backgrounded":true}}'
 sleep 2
 echo '{{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_1","status":"completed"}}'
+echo '{{"type":"system","subtype":"task_notification","task_id":"b2","tool_use_id":"toolu_2","status":"killed"}}'
 echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Done"}}]}},"parent_tool_use_id":null}}'
 sleep 1
 echo '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5}}'
@@ -6222,6 +6322,11 @@ sleep 3
         .unwrap();
         let id = &session.id;
         wait_for_status(&state, id, AgentStatus::Background).await;
+        wait_for_status(&state, id, AgentStatus::Running).await;
+        wait_for_status(&state, id, AgentStatus::Background).await;
+        // Its tasks are over, so the turn takes no hints: the prompt is a
+        // turn of its own.
+        assert!(state.agents.with_live(id, |l| l.hints.is_none()));
         send(
             &state,
             id,
@@ -6229,8 +6334,6 @@ sleep 3
             PermissionMode::from("auto"),
             None,
         );
-        wait_for_status(&state, id, AgentStatus::Running).await;
-        wait_for_status(&state, id, AgentStatus::Background).await;
         // The prompt is still waiting for the first process.
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
         let transcript = wait_for_turns(&state, id, 3).await;
@@ -6257,6 +6360,11 @@ sleep 3
                     id: "toolu_1".into(),
                     task: "b1".into(),
                     status: grenadine_core::api::TaskStatus::Completed,
+                },
+                AgentEventKind::TaskEnded {
+                    id: "toolu_2".into(),
+                    task: "b2".into(),
+                    status: grenadine_core::api::TaskStatus::Stopped,
                 },
                 AgentEventKind::Text("Done".into()),
                 ended(0.5),
@@ -7294,6 +7402,90 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(session.status, AgentStatus::Idle);
     }
 
+    /// While a background task the agent started runs, its turn takes
+    /// hints even after the answer, and Claude takes one as a turn in the
+    /// same process. Stdin closes once the task is over and the agent has
+    /// answered again. Claude Code is told to wait for the task however
+    /// long it takes.
+    #[tokio::test]
+    async fn a_prompt_during_a_background_task_is_a_hint() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            r#"#!/bin/sh
+read -r prompt
+echo "ceiling: $CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" >> {log}
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"started"}}'
+read -r hint
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Still on it"}}]}},"parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
+sleep 0.5
+echo '{{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Done"}}]}},"parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+# Its stdin closes after this answer.
+read -r more && echo "more: $more" >> {log}
+"#,
+            log = log.display()
+        );
+        let state = state_with_claude(&fx, dir.path(), &script);
+        let session = hinted_session(&state).await;
+        let id = &session.id;
+        wait_for_status(&state, id, AgentStatus::Background).await;
+        assert!(state.agents.with_live(id, |l| l.hints.is_some()));
+        hint(&state, id, "how far along?");
+        let transcript = wait_for_turns(&state, id, 3).await;
+
+        let hint_id = transcript
+            .iter()
+            .find_map(|e| match e {
+                AgentEventKind::Hint { id, prompt, .. } if prompt == "how far along?" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("no hint in the transcript");
+        assert!(
+            transcript.contains(&AgentEventKind::HintDelivered { id: hint_id }),
+            "{transcript:?}"
+        );
+        // One process, so one prompt.
+        let prompts = transcript
+            .iter()
+            .filter(|e| matches!(e, AgentEventKind::Prompt(_)))
+            .count();
+        assert_eq!(prompts, 1, "{transcript:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ceiling: 0\n");
+        let session = state.db.agent(id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Idle);
+    }
+
+    /// A task's end without its tool call's id still ends the task the
+    /// turn waits on, by its task id, so stdin closes and Claude exits.
+    #[tokio::test]
+    async fn a_task_end_without_a_tool_call_lets_the_turn_end() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"started"}'
+sleep 0.5
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","status":"completed"}'
+# Its stdin closes after the task's end; a hang here fails the test.
+read -r more
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        wait_for_status(&state, &session.id, AgentStatus::Idle).await;
+    }
+
     /// Once the agent has answered, its turn takes no more hints, even
     /// while its process goes on: a prompt sent then is a turn of its own.
     #[tokio::test]
@@ -7948,6 +8140,17 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         panic!("the wrap-up didn't finish");
     }
 
+    /// Waits for the session to be marked as needing input.
+    async fn needs_input_marked(state: &State, id: &str) {
+        for _ in 0..100 {
+            if state.db.agent(id).unwrap().unwrap().needs_input {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the session wasn't marked as needing input");
+    }
+
     #[tokio::test]
     async fn wraps_up_after_the_running_turn() {
         use crate::git::tests::run;
@@ -8034,6 +8237,17 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             wrap(&state, id, WrapUpTarget::Checkout).await,
             AgentEventKind::WrapUpFailed("there are no commits to land".into())
         );
+        // That's the user's to act on, until the next turn.
+        needs_input_marked(&state, id).await;
+        send(
+            &state,
+            id,
+            "commit b again".into(),
+            PermissionMode::from("auto"),
+            None,
+        );
+        wait_for_turns(&state, id, 4).await;
+        assert!(!state.db.agent(id).unwrap().unwrap().needs_input);
     }
 
     #[tokio::test]
@@ -8053,6 +8267,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             panic!("{:?}", state.db.agent_events(&session.id));
         };
         assert!(e.contains("conflict"), "{e}");
+        // Whatever the fix turn said, the user has to step in.
+        needs_input_marked(&state, &session.id).await;
         let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
         assert_eq!(
             log.matches("Wrap up: rebase your commits onto").count(),

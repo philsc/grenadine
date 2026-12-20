@@ -151,6 +151,10 @@ pub enum AutoReviewState {
     /// It was cancelled while queued, or its session was deleted before
     /// it finished.
     Cancelled,
+    /// No session ran: the PR's changes at this head are the same as at
+    /// an earlier reviewed head, `AutoReviewEntry::same_as`, e.g. after a
+    /// rebase.
+    Skipped,
 }
 
 /// A review of one of the viewer's PRs that the server started, by
@@ -179,6 +183,9 @@ pub struct AutoReviewEntry {
     pub cost_unit: CostUnit,
     /// Why it failed, for `Failed`.
     pub error: Option<String>,
+    /// For `Skipped`, the earlier reviewed head whose changes are the same.
+    #[serde(default)]
+    pub same_as: Option<String>,
 }
 
 /// A review's page: the review, and once its session is deleted, what
@@ -243,6 +250,25 @@ pub struct PrSummary {
 pub struct ThreadCounts {
     pub resolved: u32,
     pub total: u32,
+}
+
+/// The sessions associated with a PR, as the inbox rows show them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrAgentDots {
+    pub key: PrKey,
+    /// Oldest first; never empty.
+    pub agents: Vec<AgentDot>,
+}
+
+/// What an inbox row shows of one of its PR's sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDot {
+    pub id: String,
+    /// The session's summary, else its title; empty when it has neither.
+    pub name: String,
+    pub status: AgentStatus,
+    /// As `AgentSession::needs_input`.
+    pub needs_input: bool,
 }
 
 /// The combined state of the checks on a commit.
@@ -1521,7 +1547,8 @@ pub enum AgentStatus {
     AwaitingApproval,
     /// The agent has answered, but its process is still running and
     /// waits for a background task, e.g. a long command, to finish.
-    /// Prompts sent meanwhile wait for the process to exit.
+    /// Prompts sent meanwhile go in as hints while a task the agent said
+    /// it started runs, and otherwise wait for the process to exit.
     Background,
     /// The user stopped the last turn, or the server restarted during it.
     Interrupted,
@@ -1599,6 +1626,12 @@ pub struct AgentSession {
     /// `NewAgent::terminal_only`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_only: bool,
+    /// Whether the agent's last message asks the user for something, or
+    /// couldn't be checked for it. Only says something while the session
+    /// is idle; a session that finished and asks nothing is idle without
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_input: bool,
 }
 
 /// Who started an agent session.
@@ -1632,6 +1665,12 @@ impl SessionKind {
 }
 
 impl AgentSession {
+    /// Whether it started terminal-only and still has the title it
+    /// started with, because no prompt of the user's has named it yet.
+    pub fn unnamed_terminal(&self) -> bool {
+        self.terminal_only && self.title == TERMINAL_TITLE
+    }
+
     /// An idle Claude session `id` in `repo` that has done nothing yet,
     /// for tests to change the fields they care about.
     #[doc(hidden)]
@@ -1660,6 +1699,7 @@ impl AgentSession {
             draft: None,
             handed_off_from: None,
             terminal_only: false,
+            needs_input: false,
         }
     }
 }
@@ -2011,6 +2051,9 @@ pub fn leading_command(prompt: &str) -> Option<&str> {
 /// a plain directory of their own, with no git. Repositories are
 /// `owner/name`, so it can't name one.
 pub const GENERAL: &str = "general";
+
+/// What a terminal-only session is called until the user's first prompt.
+pub const TERMINAL_TITLE: &str = "Terminal session";
 
 /// The body of a request that starts an agent session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

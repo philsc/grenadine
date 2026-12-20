@@ -5,7 +5,6 @@
 //! syncing or what went wrong.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use grenadine_core::api::{
     AgentSession, AgentStatus, AutoReviewEntry, AutoReviewState, PrKey, SessionKind, SyncPhase,
@@ -80,21 +79,22 @@ fn label(status: &SyncStatus, now: i64) -> String {
     }
 }
 
-/// Interactive sessions waiting on the user, including ones they already
-/// looked at.
+/// Interactive sessions that can't go on without the user, including
+/// ones they already looked at: the agent waits for an answer, or its
+/// turn failed. A session that finished and asks nothing isn't one.
 fn agents_waiting(sessions: &[AgentSession]) -> usize {
     sessions
         .iter()
         .filter(|s| {
             s.kind == SessionKind::Interactive
                 && match s.status {
-                    AgentStatus::Idle
-                    | AgentStatus::AwaitingApproval
-                    | AgentStatus::Interrupted
-                    | AgentStatus::Failed
-                    // It has answered, though its process isn't done.
-                    | AgentStatus::Background => true,
-                    AgentStatus::Creating | AgentStatus::Running => false,
+                    AgentStatus::AwaitingApproval | AgentStatus::Failed => true,
+                    AgentStatus::Idle => crate::agents::needs_input(s),
+                    // The user stopped it, or its process isn't done.
+                    AgentStatus::Interrupted
+                    | AgentStatus::Background
+                    | AgentStatus::Creating
+                    | AgentStatus::Running => false,
                 }
         })
         .count()
@@ -112,7 +112,8 @@ fn reviews_waiting(reviews: &[AutoReviewEntry]) -> usize {
                     AutoReviewState::Queued
                     | AutoReviewState::Running
                     | AutoReviewState::Posted
-                    | AutoReviewState::Cancelled => false,
+                    | AutoReviewState::Cancelled
+                    | AutoReviewState::Skipped => false,
                 }
         })
         .count()
@@ -174,16 +175,7 @@ pub fn Topbar(
             .unwrap_or(0)
     };
 
-    let now = RwSignal::new((js_sys::Date::now() / 1000.0) as i64);
-    let handle = set_interval_with_handle(
-        move || now.set((js_sys::Date::now() / 1000.0) as i64),
-        Duration::from_secs(30),
-    );
-    on_cleanup(move || {
-        if let Ok(h) = handle {
-            h.clear();
-        }
-    });
+    let clock = crate::timestamps::clock();
 
     // The page each tab last showed decides what it links to; a
     // remembered session that's gone or a draft that's started or was
@@ -237,7 +229,7 @@ pub fn Topbar(
             <span class="topbar-right">
             {move || {
                 let status = updates.sync.get();
-                let at = now.get();
+                let at = clock.now();
                 let error = status.phase == SyncPhase::Idle && status.last_error.is_some();
                 let reviews_paused = status.reviews_paused_until.is_some_and(|t| t > at);
                 // Auto-reviews only wait below 2% of the GraphQL limit, by
@@ -367,20 +359,25 @@ mod tests {
 
     #[test]
     fn agents_waiting_counts() {
-        for status in [
-            AgentStatus::Idle,
-            AgentStatus::AwaitingApproval,
-            AgentStatus::Interrupted,
-            AgentStatus::Failed,
-            AgentStatus::Background,
-        ] {
+        for status in [AgentStatus::AwaitingApproval, AgentStatus::Failed] {
             assert_eq!(agents_waiting(&[session(status)]), 1, "{status:?}");
         }
-        for status in [AgentStatus::Creating, AgentStatus::Running] {
+        for status in [
+            AgentStatus::Idle,
+            AgentStatus::Interrupted,
+            AgentStatus::Background,
+            AgentStatus::Creating,
+            AgentStatus::Running,
+        ] {
             assert_eq!(agents_waiting(&[session(status)]), 0, "{status:?}");
+            // What the agent asked last only counts once it's idle.
+            let mut s = session(status);
+            s.needs_input = true;
+            let waiting = usize::from(status == AgentStatus::Idle);
+            assert_eq!(agents_waiting(&[s]), waiting, "{status:?}");
         }
         // Auto-review sessions are counted under Auto-reviews instead.
-        let mut s = session(AgentStatus::Idle);
+        let mut s = session(AgentStatus::Failed);
         s.kind = SessionKind::AutoReview;
         assert_eq!(agents_waiting(&[s]), 0);
     }
@@ -404,6 +401,7 @@ mod tests {
             cost: 0.0,
             cost_unit: CostUnit::Usd,
             error: None,
+            same_as: None,
         }
     }
 

@@ -7,11 +7,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use grenadine_core::api::{
-    AgentBackend, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession, AgentStatus,
-    AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings, Inbox,
-    InboxEdit, Landed, Person, PrDetail, PrKey, PrSummary, RepoSettings, ReviewComment,
-    ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts, Version,
-    VersionKind, leading_command,
+    AgentBackend, AgentDot, AgentEvent, AgentEventKind, AgentPr, AgentPrs, AgentSession,
+    AgentStatus, AutoReviewEntry, AutoReviewState, CiStatus, CleanupItem, CostUnit, GlobalSettings,
+    Inbox, InboxEdit, Landed, Person, PrAgentDots, PrDetail, PrKey, PrSummary, RepoSettings,
+    ReviewComment, ReviewDecision, ReviewInfo, SessionKind, SlashCommand, Stack, ThreadCounts,
+    Version, VersionKind, leading_command,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -573,6 +573,43 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE agents ADD COLUMN terminal_only INTEGER NOT NULL DEFAULT 0;
     UPDATE agents SET terminal_only = 1
         WHERE id IN (SELECT agent_id FROM agent_events WHERE event = '"terminal_only"');
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- For a skipped review, the earlier reviewed head whose changes are
+    -- the same as this one's.
+    ALTER TABLE auto_reviews ADD COLUMN same_as TEXT;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- The merge-base the PR's changes at head_oid were taken from when
+    -- it was reviewed or skipped. A later sync recomputes the version's
+    -- merge-base against the target branch's tip then, which for a PR
+    -- stacked on another one moves when the stack is restacked.
+    ALTER TABLE auto_reviews ADD COLUMN base TEXT;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- Whether each session's last message asks the user for something;
+    -- see api::AgentSession::needs_input.
+    ALTER TABLE agents ADD COLUMN needs_input INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- Whether a check of whether the session needs input is running; see
+    -- Db::fail_open_needs_input_checks.
+    ALTER TABLE agents ADD COLUMN needs_input_check INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
+    Migration::Sql(
+        r#"
+    -- Looks up a PR's inbox rows without the inbox, as Db::inbox_agents
+    -- does for every agent_prs row on each agents event.
+    CREATE INDEX inbox_prs_by_pr ON inbox_prs (repo, number);
 "#,
     ),
 ];
@@ -1661,6 +1698,52 @@ impl Db {
             .collect())
     }
 
+    /// The sessions associated with each PR, as `pr_agents` has them, for
+    /// every PR in an inbox's results that has any; PRs in key order,
+    /// sessions oldest first. PRs no inbox lists are left out, so the list
+    /// doesn't grow with every PR a session ever touched. Unlike
+    /// `pr_agents`, sessions with a backend or cost unit this build doesn't
+    /// know are kept: a dot doesn't run them.
+    pub fn inbox_agents(&self) -> Result<Vec<PrAgentDots>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.repo, p.number, a.id, COALESCE(a.summary, a.title), a.status,
+                    a.needs_input
+             FROM agent_prs p JOIN agents a ON a.id = p.agent_id
+             WHERE a.kind = 'interactive' AND a.repo = p.repo
+               AND EXISTS
+                   (SELECT 1 FROM inbox_prs i
+                    WHERE i.repo = p.repo AND i.number = p.number)
+             ORDER BY p.repo, p.number, a.created_at ASC, a.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                PrKey {
+                    repo: r.get(0)?,
+                    number: r.get(1)?,
+                },
+                AgentDot {
+                    id: r.get(2)?,
+                    name: r.get(3)?,
+                    status: parse_status(&r.get::<_, String>(4)?),
+                    needs_input: r.get(5)?,
+                },
+            ))
+        })?;
+        let mut out: Vec<PrAgentDots> = Vec::new();
+        for row in rows {
+            let (key, dot) = row?;
+            match out.last_mut() {
+                Some(last) if last.key == key => last.agents.push(dot),
+                _ => out.push(PrAgentDots {
+                    key,
+                    agents: vec![dot],
+                }),
+            }
+        }
+        Ok(out)
+    }
+
     /// Every agent session, newest first, with whether this build knows
     /// its backend and cost unit; unknown ones read as the defaults. Only
     /// for what doesn't run the session, like removing what it owns.
@@ -1785,6 +1868,70 @@ impl Db {
             params![tokens, window, id],
         )?;
         Ok(())
+    }
+
+    /// Records whether the session's last message asks the user for
+    /// something. Returns whether that changed anything.
+    /// Settles any check that is still running, too.
+    pub fn set_agent_needs_input(&self, id: &str, needs_input: bool) -> Result<bool> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE agents SET needs_input_check = 0 WHERE id = ? AND needs_input_check",
+            [id],
+        )?;
+        let changed = conn.execute(
+            "UPDATE agents SET needs_input = ?1 WHERE id = ?2 AND needs_input != ?1",
+            params![needs_input, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records whether a check of whether the session needs input is
+    /// running.
+    pub fn set_agent_needs_input_check(&self, id: &str, running: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input_check = ? WHERE id = ?",
+            params![running, id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks the sessions whose check was still running when the server
+    /// stopped as needing input, as a check that fails does: better to
+    /// show a session that doesn't wait than to hide one that does.
+    pub fn fail_open_needs_input_checks(&self) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET needs_input = 1, needs_input_check = 0 WHERE needs_input_check",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The last block of text the agent wrote since the session's last
+    /// prompt or delivered hint, if it wrote any. A text from before a
+    /// hint isn't the last message: the hint may have answered it.
+    pub fn last_agent_text(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        // Only the last text, prompt or delivered hint decides, so only
+        // that row is read and parsed. Events are stored with their kind
+        // as the only key.
+        let event: Option<String> = conn
+            .query_row(
+                r#"SELECT event FROM agent_events WHERE agent_id = ?
+                 AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%'
+                      OR event LIKE '{"hint_delivered":%')
+                 ORDER BY seq DESC LIMIT 1"#,
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str(&event)? {
+            AgentEventKind::Text(text) => Some(text),
+            _ => None,
+        })
     }
 
     pub fn set_agent_summary(&self, id: &str, summary: &str) -> Result<()> {
@@ -2130,8 +2277,10 @@ impl Db {
     }
 
     /// Queues a review of `key` asked for from its page, at `head_oid`
-    /// for now. Returns its id, or `None` when the PR already has a
-    /// review queued or running.
+    /// for now. A due review already queued for the PR becomes asked
+    /// for instead, keeping its place in the queue, so that it may start
+    /// while reviews pause. Returns the review's id, or `None` when the
+    /// PR already has a review running or asked for.
     pub fn queue_auto_review(
         &self,
         key: &PrKey,
@@ -2140,7 +2289,32 @@ impl Db {
         url: &str,
         now: i64,
     ) -> Result<Option<i64>> {
-        self.insert_auto_review(key, head_oid, title, url, "queued", true, now)
+        if let Some(id) = self.insert_auto_review(key, head_oid, title, url, "queued", true, now)? {
+            return Ok(Some(id));
+        }
+        Ok(self
+            .conn()
+            .query_row(
+                "UPDATE auto_reviews SET manual = 1
+                 WHERE repo = ? AND number = ? AND state = 'queued' AND manual = 0
+                 RETURNING id",
+                params![key.repo, key.number],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Like `queue_auto_review`, for a review that the poller found due
+    /// while every slot was taken.
+    pub fn queue_due_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        title: &str,
+        url: &str,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.insert_auto_review(key, head_oid, title, url, "queued", false, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2163,6 +2337,53 @@ impl Db {
             params![key.repo, key.number, head_oid, title, url, state, manual, now],
         )?;
         Ok((n > 0).then(|| conn.last_insert_rowid()))
+    }
+
+    /// Records that `key` at `head_oid`, whose changes are taken from
+    /// `base`, needs no review, since its changes are the same as at
+    /// `same_as`, which was reviewed. Returns its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn skip_auto_review(
+        &self,
+        key: &PrKey,
+        head_oid: &str,
+        base: &str,
+        title: &str,
+        url: &str,
+        same_as: &str,
+        now: i64,
+    ) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO auto_reviews (repo, number, head_oid, base, title, url, state,
+                                       started_at, finished_at, same_as)
+             VALUES (?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?)",
+            params![
+                key.repo, key.number, head_oid, base, title, url, now, now, same_as
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Records that the review `id` takes the PR's changes from `base`.
+    pub fn set_auto_review_base(&self, id: i64, base: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE auto_reviews SET base = ? WHERE id = ?",
+            params![base, id],
+        )?;
+        Ok(())
+    }
+
+    /// The merge-base the review `id` took the PR's changes from, if
+    /// it's known.
+    pub fn auto_review_base(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT base FROM auto_reviews WHERE id = ?", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
     }
 
     /// The queued reviews, oldest first.
@@ -2206,6 +2427,15 @@ impl Db {
             "UPDATE auto_reviews SET state = ?, error = ?, finished_at = ?
              WHERE id = ? AND state = 'queued'",
             params![auto_review_state_str(state), error, now, id],
+        )? > 0)
+    }
+
+    /// Drops the queued review `id` if nobody asked for it, so that its PR
+    /// is due again. Returns whether it was dropped.
+    pub fn drop_queued_due_auto_review(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "DELETE FROM auto_reviews WHERE id = ? AND state = 'queued' AND manual = 0",
+            [id],
         )? > 0)
     }
 
@@ -2602,7 +2832,7 @@ const AGENT_COLUMNS: &str = "id, backend, repo, pr_number, title, branch, worktr
      (SELECT COUNT(*) FROM agent_prs p \
       WHERE p.agent_id = agents.id AND p.state = 'OPEN' AND NOT p.conflicting \
       AND NOT p.queued AND p.ci = 'failing'), \
-     kind, draft_id, handed_off_from, terminal_only";
+     kind, draft_id, handed_off_from, terminal_only, needs_input";
 
 /// The session in `r`, and whether this build knows its backend and cost
 /// unit; unknown ones read as the defaults.
@@ -2642,13 +2872,14 @@ fn agent_from_row_unchecked(r: &rusqlite::Row) -> rusqlite::Result<(AgentSession
         draft: r.get(23)?,
         handed_off_from: r.get(24)?,
         terminal_only: r.get(25)?,
+        needs_input: r.get(26)?,
     };
     Ok((session, known))
 }
 
 const AUTO_REVIEW_COLUMNS: &str = "r.id, r.repo, r.number, r.title, r.url, r.head_oid, r.state, \
      r.agent_id, a.status, r.started_at, r.finished_at, COALESCE(a.cost, r.cost), \
-     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual \
+     COALESCE(a.cost_unit, r.cost_unit), r.error, r.manual, r.same_as \
      FROM auto_reviews r LEFT JOIN agents a ON a.id = r.agent_id";
 
 fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> {
@@ -2670,6 +2901,7 @@ fn auto_review_from_row(r: &rusqlite::Row) -> rusqlite::Result<AutoReviewEntry> 
         cost_unit: CostUnit::parse(&r.get::<_, String>(12)?).unwrap_or_default(),
         error: r.get(13)?,
         manual: r.get(14)?,
+        same_as: r.get(15)?,
     })
 }
 
@@ -2681,6 +2913,7 @@ fn auto_review_state_str(s: AutoReviewState) -> &'static str {
         AutoReviewState::Unposted => "unposted",
         AutoReviewState::Failed => "failed",
         AutoReviewState::Cancelled => "cancelled",
+        AutoReviewState::Skipped => "skipped",
     }
 }
 
@@ -2691,6 +2924,7 @@ fn parse_auto_review_state(s: &str) -> AutoReviewState {
         "posted" => AutoReviewState::Posted,
         "unposted" => AutoReviewState::Unposted,
         "cancelled" => AutoReviewState::Cancelled,
+        "skipped" => AutoReviewState::Skipped,
         _ => AutoReviewState::Failed,
     }
 }
@@ -3883,6 +4117,56 @@ mod tests {
         let mut dup = agent("c", AgentStatus::Idle);
         dup.draft = Some("d1".into());
         assert!(db.create_agent(&dup).is_err());
+    }
+
+    /// Whether a session needs input is kept, and its last message is
+    /// the agent's last text since the last prompt.
+    #[test]
+    fn needs_input_and_last_text_round_trip() {
+        let db = Db::in_memory();
+        let a = AgentSession {
+            pr: None,
+            ..agent("a", AgentStatus::Idle)
+        };
+        db.create_agent(&a).unwrap();
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", true).unwrap());
+        assert!(!db.set_agent_needs_input("a", true).unwrap());
+        assert!(db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", false).unwrap());
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+        assert!(!db.set_agent_needs_input("missing", true).unwrap());
+
+        // A check the server stopped during marks the session once it's
+        // back; setting the mark settles a check.
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(db.agent("a").unwrap().unwrap().needs_input);
+        assert!(db.set_agent_needs_input("a", false).unwrap());
+        db.set_agent_needs_input_check("a", true).unwrap();
+        db.set_agent_needs_input("a", false).unwrap();
+        db.fail_open_needs_input_checks().unwrap();
+        assert!(!db.agent("a").unwrap().unwrap().needs_input);
+
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        let add = |kind| db.append_agent_event("a", &kind, 0).unwrap();
+        add(AgentEventKind::Prompt("go".into()));
+        add(AgentEventKind::Text("First".into()));
+        add(AgentEventKind::Text("Second".into()));
+        add(AgentEventKind::Thinking("Hm".into()));
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Second"));
+        // A turn that wrote nothing has no last message.
+        add(AgentEventKind::Prompt("again".into()));
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        // Nor does one whose text came only before a delivered hint; a
+        // dropped hint never reached the agent.
+        add(AgentEventKind::Text("Third".into()));
+        add(AgentEventKind::HintDropped { id: "h1".into() });
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Third"));
+        add(AgentEventKind::HintDelivered { id: "h2".into() });
+        assert_eq!(db.last_agent_text("a").unwrap(), None);
+        add(AgentEventKind::Text("Fourth".into()));
+        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Fourth"));
     }
 
     #[test]

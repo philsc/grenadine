@@ -52,6 +52,8 @@ from grenadine.testing.fake_github import (
     Review,
 )
 
+# A relative time, as transcripts and PR comments show them by default.
+AGO = r"(just now|\d+[mhd] ago)"
 # How long the server may take to start listening.
 STARTUP_TIMEOUT = 30
 # The first poll searches and syncs every PR of the class's scenario,
@@ -194,6 +196,10 @@ def devin_scenario(tmp: Path) -> dict:
             {
                 "match": "Find the items that can be deleted",
                 "steps": reply({"stale": []}),
+            },
+            {
+                "match": "Decide whether the agent now waits for the user",
+                "steps": reply({"needs_input": False}),
             },
             {
                 "mode": "plan",
@@ -490,6 +496,10 @@ def antigravity_scenario(tmp: Path) -> dict:
                 "steps": reply({"stale": []}),
             },
             {
+                "match": "Decide whether the agent now waits for the user",
+                "steps": reply({"needs_input": False}),
+            },
+            {
                 "match": "Your review isn't on the pull request.",
                 "steps": [end(0)],
             },
@@ -587,6 +597,9 @@ if "--json-schema" in args:
         output = {"summary": "Task: " + first}
     elif "stale" in schema["properties"]:
         output = {"stale": []}
+    elif "needs_input" in schema["properties"]:
+        # Only `ask me`'s answer asks the user for something.
+        output = {"needs_input": request.rstrip().endswith("Which one should I take?")}
     elif "prompt" in schema["properties"]:
         # A handoff written for the user from a session's transcript.
         asked = request.split("# What the new session should do\n\n", 1)[1]
@@ -884,6 +897,9 @@ if review and "Quiet" not in review[1] and "Retried" not in review[1]:
         headers={"content-type": "application/json", "authorization": "Bearer " + os.environ["FAKE_GITHUB_TOKEN"]},
     )
     urllib.request.urlopen(request).close()
+# `ask me` ends the turn with a question for the user.
+if prompt == "ask me":
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "There are two ways.\n\nWhich one should I take?"}]}})
 # `sleep N` stalls the turn for N seconds, holding the session running.
 if prompt.startswith("sleep "):
     time.sleep(float(prompt.removeprefix("sleep ")))
@@ -937,6 +953,15 @@ def free_port() -> int:
 
 def exactly(text: str) -> re.Pattern[str]:
     return re.compile(f"^{re.escape(text)}$")
+
+
+def waits_on_user(session: dict) -> bool:
+    """Whether the Agents tab counts the session, as the server lists it."""
+    if session["kind"] != "interactive":
+        return False
+    if session["status"] == "idle":
+        return session.get("needs_input", False)
+    return session["status"] in {"awaiting_approval", "failed"}
 
 
 def expect_tab_count(count: Locator, n: int) -> None:
@@ -1680,8 +1705,10 @@ class InboxTest(ServerTestCase):
             .nth(1)
             .locator(".comment-meta a")
         )
-        expect(link).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
-        expect(link).to_have_attribute("title", local(pr.issue_comments[0].created_at))
+        expect(link).to_have_text(re.compile(AGO))
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
 
         # A version's pushed time reads the same way.
         with urllib.request.urlopen(
@@ -1692,7 +1719,24 @@ class InboxTest(ServerTestCase):
         picker = self.page.locator("details.picker")
         picker.locator("summary").click()
         vtime = picker.locator(".vtime").first
-        expect(vtime).to_have_text(re.compile(r"just now|\d+[mhd] ago"))
+        expect(vtime).to_have_text(re.compile(AGO))
+        expect(vtime).to_have_attribute("title", local(pushed_ts))
+        picker.locator("summary").click()
+
+        # The Timestamps setting switches them to local times, with the
+        # same titles.
+        self.page.get_by_role("button", name="Settings", exact=True).click()
+        setting = self.page.get_by_label("Timestamps")
+        expect(setting).to_have_value("relative")
+        setting.select_option("absolute")
+        self.page.keyboard.press("Escape")
+        absolute = re.compile(r"^(\w{3} \d{1,2}, |\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$")
+        expect(link).to_have_text(absolute)
+        expect(link.locator("time")).to_have_attribute(
+            "title", local(pr.issue_comments[0].created_at)
+        )
+        picker.locator("summary").click()
+        expect(vtime).to_have_text(absolute)
         expect(vtime).to_have_attribute("title", local(pushed_ts))
 
     def test_pr_page_shows_checks(self) -> None:
@@ -3800,6 +3844,7 @@ class ReviewTest(ServerTestCase):
         dialog = self.page.get_by_role("dialog", name="Settings")
         expect(dialog.get_by_label("Theme")).to_have_count(1)
         expect(dialog.get_by_label("Tool summaries")).to_have_count(1)
+        expect(dialog.get_by_label("Timestamps")).to_have_count(1)
         expect(dialog.get_by_label("Open PR links in grenadine")).to_have_count(0)
 
 
@@ -6597,7 +6642,7 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-prompt").first).not_to_be_in_viewport()
 
     def test_transcript_message_times(self) -> None:
-        # Prompts and agent texts carry a muted local time under them,
+        # Prompts and agent texts carry a muted relative time under them,
         # with the full local timestamp in the title.
         self.page.close()
         self.page = self.browser.new_page(timezone_id="America/Los_Angeles")
@@ -6612,11 +6657,20 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".turn-text strong")).to_have_text(
             "please write a note"
         )
-        time = re.compile(r"^\d{2}:\d{2}$")
+        relative = re.compile(rf"^{AGO}$")
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC-0[78]:00$")
         for msg in [".turn-msg-user", ".turn-msg-agent"]:
             at = transcript.locator(f"{msg} .turn-time").first
-            expect(at).to_have_text(time)
+            expect(at).to_have_text(relative)
+            expect(at).to_have_attribute("title", title)
+
+        # The Timestamps setting switches them to the local time of day.
+        self.page.get_by_role("button", name="Settings", exact=True).click()
+        self.page.get_by_label("Timestamps").select_option("absolute")
+        self.page.keyboard.press("Escape")
+        for msg in [".turn-msg-user", ".turn-msg-agent"]:
+            at = transcript.locator(f"{msg} .turn-time").first
+            expect(at).to_have_text(re.compile(r"^\d{2}:\d{2}$"))
             expect(at).to_have_attribute("title", title)
 
         # Agent text fills the transcript's width; the prompt's row hugs
@@ -6630,6 +6684,39 @@ class AgentTest(ServerTestCase):
         self.assertAlmostEqual(
             user["x"] + user["width"], box["x"] + box["width"], delta=1
         )
+        self.delete_session()
+
+    def test_transcript_times_off_screen_skip_ticks(self) -> None:
+        # Relative times follow the clock only while they're in view, and
+        # catch up as they scroll back in.
+        self.page.clock.install()
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("please write a note")
+        self.page.get_by_role("button", name="Start").click()
+        transcript = self.page.locator(".transcript")
+        expect(transcript.locator(".turn-end")).to_have_count(1)
+        follow_up = self.page.get_by_label("Follow-up")
+        for n, prompt in enumerate(["write more", "write even more"], start=2):
+            follow_up.fill(prompt)
+            follow_up.press("Enter")
+            expect(transcript.locator(".turn-end")).to_have_count(n)
+
+        self.page.set_viewport_size({"width": 1000, "height": 320})
+        first = transcript.locator(".turn-msg-user .turn-time").first
+        last = transcript.locator(".turn-msg-agent .turn-time").last
+        last.scroll_into_view_if_needed()
+        expect(first).not_to_be_in_viewport()
+        expect(last).to_be_in_viewport()
+        expect(first).to_have_text("just now")
+        expect(last).to_have_text("just now")
+
+        self.page.clock.fast_forward("31:00")
+        expect(last).to_have_text("31m ago")
+        self.assertEqual(first.text_content(), "just now")
+
+        first.scroll_into_view_if_needed()
+        expect(first).to_have_text("31m ago")
         self.delete_session()
 
     def test_denied_approval_marks_the_row(self) -> None:
@@ -8341,10 +8428,11 @@ class AgentTest(ServerTestCase):
         expect(hint).to_have_text(
             "No agent yet. Send a message to start one in this worktree."
         )
+        # The sidebar names it after the prompt, as it named the draft.
         title = self.section(self.OTHER_REPO).locator(
             ".agent-item.selected .agent-title"
         )
-        expect(title).to_have_text("Terminal session")
+        expect(title).to_have_text("write a note")
         session = Path(self.page.locator(".agent-worktree").inner_text()).name
         tabs = self.page.get_by_role("tab", name=re.compile("^Terminal"))
         expect(tabs).to_have_text(["Terminal 1"])
@@ -8380,6 +8468,118 @@ class AgentTest(ServerTestCase):
         expect(self.page.locator(".transcript .turn-files .file-chip")).to_contain_text(
             "notes.txt"
         )
+        # A follow-up being written doesn't rename it.
+        follow_up.fill("and another")
+        expect(title).to_have_text("Task: write a note")
+
+    def test_terminal_only_session_is_named_after_its_unsent_prompt(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        # Text typed before the session's page has loaded is lost when the
+        # page replaces its box.
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
+        # It follows the prompt as it's written, by its first line.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("\n  look at the logs\nthen fix them")
+        expect(title).to_have_text("look at the logs")
+        expect(title).to_have_attribute("title", "look at the logs")
+        follow_up.fill("look at the build")
+        expect(title).to_have_text("look at the build")
+        # Away from its page too.
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        href = "#" + self.page.url.split("#", 1)[1]
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        row = self.page.locator(f".agent-item[href='{href}'] .agent-title")
+        expect(row).to_have_text("look at the build")
+        row.click()
+        follow_up.fill("   ")
+        expect(title).to_have_text("Terminal session")
+
+        # Once it's sent, it goes on naming the session until the server's
+        # title arrives, however long that takes. Holding the page's
+        # session list back stands in for a turn queued behind something.
+        held: list[Route] = []
+        holding = True
+
+        def hold(route: Route) -> None:
+            if holding and route.request.method == "GET":
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/agents", hold)
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        self.wait_held(held)
+        expect(title).to_have_text("look at the build")
+        # Nor does a follow-up being written meanwhile rename it.
+        follow_up.fill("and the tests")
+        expect(title).to_have_text("look at the build")
+        holding = False
+        for route in held:
+            route.continue_()
+        expect(title).to_have_text("Task: look at the build")
+
+    def test_a_dropped_prompt_stops_naming_a_terminal_only_session(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        title = self.section(self.OTHER_REPO).locator(
+            ".agent-item.selected .agent-title"
+        )
+        expect(title).to_have_text("Terminal session")
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        session = self.page.url.rsplit("/", 1)[1]
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
+
+        # The page hears that the session was stopped before the prompt's
+        # turn ran, which drops the prompt without naming the session. What
+        # the page fetches is held until the send has been answered, and
+        # then says so.
+        held: list[Route] = []
+        stopped = False
+
+        def fake(route: Route) -> None:
+            response = route.fetch()
+            data = response.json()
+            for s in data if isinstance(data, list) else [data]:
+                if s["id"] == session:
+                    s["title"] = "Terminal session"
+                    s["summary"] = None
+                    s["status"] = "interrupted"
+            route.fulfill(response=response, json=data)
+
+        def drop(route: Route) -> None:
+            if route.request.method != "GET":
+                route.continue_()
+            elif stopped:
+                fake(route)
+            else:
+                held.append(route)
+
+        # The sidebar reads the list, the session's page the session.
+        self.page.route("**/api/agents", drop)
+        self.page.route(f"**/api/agents/{session}", drop)
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("look at the build")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        stopped = True
+        for route in held:
+            fake(route)
+        expect(title).to_have_text("Terminal session")
+        # What's written next names it again, and so does the next send.
+        follow_up.fill("look at the tests")
+        expect(title).to_have_text("look at the tests")
+        follow_up.press("Enter")
+        expect(follow_up).to_have_value("")
+        expect(title).to_have_text("look at the tests")
+        follow_up.fill("and the logs")
+        expect(title).to_have_text("look at the tests")
 
     def test_terminal_only_keeps_text_typed_while_starting(self) -> None:
         held = self.hold_agent_posts()
@@ -8720,14 +8920,17 @@ class AgentTest(ServerTestCase):
         expect(toggle).to_be_visible()
         return self.page.locator(".pr-agents-panel")
 
-    def start_pr_session(self, prompt: str) -> None:
-        """Starts a session from the PR on the Agents tab."""
+    def start_pr_session(self, prompt: str, number: int | None = None) -> None:
+        """Starts a session from the PR on the Agents tab: the panel PR,
+        unless `number` names another."""
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
         # The unlocked form shows its run hints plainly.
         expect(self.page.locator(".agent-form")).to_contain_text(
             "its own git worktree", use_inner_text=True
         )
-        self.page.get_by_label("Start from PR").fill(str(self.panel_pr.number))
+        self.page.get_by_label("Start from PR").fill(
+            str(number or self.panel_pr.number)
+        )
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Prompt").fill(prompt)
         self.page.get_by_role("button", name="Start").click()
@@ -8841,6 +9044,155 @@ class AgentTest(ServerTestCase):
         # The other tab shows its own transcript.
         tabs.nth(1).click()
         expect(transcript.locator(".turn-prompt")).to_have_text(["say two"])
+
+    def open_prs_row(self, title: str) -> Locator:
+        """The PR's row in the inbox of the viewer's open PRs."""
+        row = (
+            self.page.locator("section.inbox")
+            .filter(
+                has=self.page.locator(
+                    ".inbox-name", has_text=exactly("All your open PRs")
+                )
+            )
+            .locator(".pr-list li")
+            .filter(has=self.page.locator(".pr-title", has_text=exactly(title)))
+        )
+        expect(row).to_have_count(1)
+        return row
+
+    def panel_row_dots(self) -> tuple[Locator, Locator]:
+        """The agent dots on the panel PR's row in the inbox of the
+        viewer's open PRs, and the row's "+N"."""
+        row = self.open_prs_row("Panel")
+        return row.locator(".agent-dot"), row.locator(".agent-dots-more")
+
+    def test_inbox_rows_show_the_prs_agents(self) -> None:
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        # Nobody works on the PR yet, so there's no robot either.
+        expect(dots).to_have_count(0)
+        expect(self.open_prs_row("Panel").locator(".agent-icon")).to_have_count(0)
+
+        self.start_pr_session("say one")
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Start from PR").fill(str(self.panel_pr.number))
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("sleep 6")
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page.locator(".transcript .turn-prompt")).to_have_text(["sleep 6"])
+
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        expect(dots).to_have_count(2)
+        # The working session comes first though it started last, as a
+        # pulsing dot.
+        expect(dots.first).to_have_attribute("title", re.compile(r"sleep 6: working…$"))
+        expect(dots.first.locator(".agent-status")).to_have_class(
+            re.compile(r"\brunning\b")
+        )
+        expect(dots.nth(1)).to_have_attribute("title", re.compile(r"say one: idle$"))
+        expect(dots.nth(1).locator(".agent-status")).not_to_have_class(
+            re.compile(r"\brunning\b")
+        )
+        expect(more).to_have_count(0)
+        # A robot in front of the dots says what they are.
+        expect(self.open_prs_row("Panel").locator(".agent-icon")).to_have_attribute(
+            "title", "Agents on this PR"
+        )
+        # When the turn ends the dot follows, without a reload, and the
+        # sessions go back to oldest first.
+        expect(dots.nth(1)).to_have_attribute(
+            "title", re.compile(r"sleep 6: idle$"), timeout=15_000
+        )
+        expect(dots.first).to_have_attribute("title", re.compile(r"say one: idle$"))
+
+        # A dot opens its session, not the PR.
+        dots.first.click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]+$"))
+        expect(self.page.locator(".transcript .turn-prompt")).to_have_text(["say one"])
+
+    def test_inbox_rows_show_at_most_three_agents(self) -> None:
+        for i in range(4):
+            self.start_pr_session(f"say {i}")
+        self.page.goto(self.url)
+        dots, more = self.panel_row_dots()
+        expect(dots).to_have_count(3)
+        expect(dots.last).to_have_attribute("title", re.compile(r"say 2: idle$"))
+        # The rest are a count that names them.
+        expect(more).to_have_text("+1")
+        expect(more).to_have_attribute("title", re.compile(r"say 3: idle$"))
+        # It isn't a link, so it doesn't show the row link's pointer.
+        expect(more).to_have_css("cursor", "default")
+        # The pointer reaches the count, not the row's link, so its
+        # tooltip shows. A refetch of the dots can replace the count while
+        # it's measured, so a detached one is measured again.
+        more.hover()
+        deadline = time.monotonic() + 15
+        while (
+            hit := more.evaluate(
+                """el => {
+                    if (!el.isConnected) return null;
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(
+                        r.left + r.width / 2, r.top + r.height / 2));
+                }"""
+            )
+        ) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIs(hit, True)
+
+    def test_inbox_rows_line_up_their_agents(self) -> None:
+        other = self.open_pr("Lined up agents")
+        # The inboxes search again, so they list the new PR.
+        self.refresh()
+        self.start_pr_session("say alone", other.number)
+        for i in range(3):
+            self.start_pr_session(f"say {i}")
+        self.page.goto(self.url)
+        dots, _ = self.panel_row_dots()
+        expect(dots).to_have_count(3)
+        other_row = self.open_prs_row("Lined up agents")
+        expect(other_row.locator(".agent-dot")).to_have_count(1)
+
+        # Both rows' robots start at the same x, as far left as the row
+        # with three dots needs, so the one dot is left with a gap after it.
+        # A refetch of the dots can replace an element while it's measured,
+        # so a detached one is measured again.
+        def left(locator: Locator) -> float:
+            deadline = time.monotonic() + 15
+            while (box := locator.bounding_box()) is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            return box["x"]
+
+        panel_robot = self.open_prs_row("Panel").locator(".agent-icon")
+        other_robot = other_row.locator(".agent-icon")
+        self.assertEqual(left(panel_robot), left(other_robot))
+        self.assertLess(
+            left(other_row.locator(".agent-dot")) + 20,
+            left(self.open_prs_row("Panel").locator(".agent-dot").last),
+        )
+        # The pointer reaches the robot, not the row's link, so its
+        # tooltip shows; it isn't a link, so it keeps the default cursor.
+        expect(panel_robot).to_have_css("cursor", "default")
+        panel_robot.hover()
+        deadline = time.monotonic() + 15
+        while (
+            hit := panel_robot.evaluate(
+                """el => {
+                    if (!el.isConnected) return null;
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(
+                        r.left + r.width / 2, r.top + r.height / 2));
+                }"""
+            )
+        ) is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIs(hit, True)
+        # The dots are filled, not rings in the border colour.
+        expect(other_row.locator(".agent-dot .agent-status")).not_to_have_css(
+            "background-color", "rgba(0, 0, 0, 0)"
+        )
 
     def hold_pr_sessions(self) -> tuple[list[Route], Callable[[], None]]:
         """Stashes the routes of the requests for the PR's sessions; calling
@@ -9977,7 +10329,7 @@ class AgentTest(ServerTestCase):
         expect(plans).to_have_count(2)
         expect(plans.first).to_contain_text("Plan sent back")
         expect(plans.first.locator(".ask-times")).to_have_text(
-            re.compile(r"^Asked \d{2}:\d{2} · Sent back \d{2}:\d{2}$")
+            re.compile(rf"^Asked {AGO} · Sent back {AGO}$")
         )
         # The feedback stays in the transcript, between the two plans.
         feedback = transcript.locator(".approval.plan ~ .turn-msg .turn-prompt")
@@ -9996,7 +10348,7 @@ class AgentTest(ServerTestCase):
         revised.get_by_role("button", name="Approve plan").click()
         expect(revised).to_contain_text("Plan approved")
         expect(revised.locator(".ask-times")).to_have_text(
-            re.compile(r"^Asked \d{2}:\d{2} · Approved \d{2}:\d{2}$")
+            re.compile(rf"^Asked {AGO} · Approved {AGO}$")
         )
         expect(transcript.locator(".turn-end")).to_have_text(["Done · $0.01"])
         worktree = Path(self.page.locator(".agent-worktree").inner_text())
@@ -10060,7 +10412,7 @@ class AgentTest(ServerTestCase):
         expect(answer).to_have_css("color", "rgb(255, 255, 255)")
 
     def test_question_times(self) -> None:
-        asked = r"Asked \d{2}:\d{2}"
+        asked = rf"Asked {AGO}"
         title = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2}$")
         question = self.page.locator(".transcript .approval.questions")
         times = question.locator(".ask-times")
@@ -10079,7 +10431,7 @@ class AgentTest(ServerTestCase):
         expect(times).to_have_text(re.compile(f"^{asked}$"))
         question.get_by_label("Go ahead").check()
         question.get_by_role("button", name="Answer").click()
-        answered = re.compile(rf"^{asked} · Answered \d{{2}}:\d{{2}}$")
+        answered = re.compile(rf"^{asked} · Answered {AGO}$")
         expect(times).to_have_text(answered)
         for i in range(2):
             expect(times.locator("time").nth(i)).to_have_attribute("title", title)
@@ -10090,7 +10442,7 @@ class AgentTest(ServerTestCase):
         ask()
         question.get_by_role("button", name="Skip").click()
         expect(question).to_contain_text("Not answered")
-        expect(times).to_have_text(re.compile(rf"^{asked} · Closed \d{{2}}:\d{{2}}$"))
+        expect(times).to_have_text(re.compile(rf"^{asked} · Closed {AGO}$"))
 
         # A question that expired with the server doesn't say when.
         ask()
@@ -10253,13 +10605,7 @@ class AgentTest(ServerTestCase):
         count = tab.locator(".count")
         # Sessions left waiting by earlier tests may already count.
         with urllib.request.urlopen(f"{self.url}api/agents") as resp:
-            base = sum(
-                1
-                for s in json.load(resp)
-                if s["kind"] == "interactive"
-                and s["status"]
-                in {"idle", "awaiting_approval", "interrupted", "failed", "background"}
-            )
+            base = sum(waits_on_user(s) for s in json.load(resp))
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Prompt").fill("background 8")
@@ -10295,20 +10641,21 @@ class AgentTest(ServerTestCase):
                 }"""
             )
         )
-        expect(count).to_have_text(str(base + 1))
+        # It doesn't wait on the user meanwhile.
+        expect_tab_count(count, base)
+        # While the task runs, the agent still takes hints.
         follow_up = self.page.get_by_label("Follow-up")
-        expect(follow_up).to_have_attribute(
-            "placeholder",
-            re.compile("^Queue a follow-up for when the background task finishes"),
-        )
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
         expect(self.page.get_by_role("button", name="Stop")).to_be_visible()
 
-        # A follow-up waits for the process, then runs.
+        # A hint goes to the same process, which takes it as a turn of its
+        # own.
         follow_up.fill("after it")
         follow_up.press("Enter")
-        expect(transcript.locator(".turn-prompt").last).to_have_text(
-            "after it", timeout=20_000
-        )
+        hint = transcript.locator(".turn-hint")
+        expect(hint.locator(".turn-hint-label")).to_have_text(["Hint"], timeout=20_000)
+        expect(hint.locator(".turn-prompt")).to_have_text("after it")
+        expect(transcript.locator(".turn-prompt")).to_have_count(2)
         # The task is over, and its row says how it went.
         expect(row.get_by_role("img", name="Succeeded")).to_be_visible()
         expect(row.locator(".spinner")).to_have_count(0)
@@ -10382,13 +10729,7 @@ class AgentTest(ServerTestCase):
         count = tab.locator(".count")
         # Sessions left waiting by earlier tests may already count.
         with urllib.request.urlopen(f"{self.url}api/agents") as resp:
-            base = sum(
-                1
-                for s in json.load(resp)
-                if s["kind"] == "interactive"
-                and s["status"]
-                in {"idle", "awaiting_approval", "interrupted", "failed", "background"}
-            )
+            base = sum(waits_on_user(s) for s in json.load(resp))
         self.page.goto(self.url + "#/agents")
         expect_tab_count(count, base)
         self.page.get_by_label("Permissions").select_option(label="Auto")
@@ -10401,13 +10742,44 @@ class AgentTest(ServerTestCase):
         status = entry.locator(".agent-status")
         expect(status).to_have_text("working…")
         expect_tab_count(count, base)
-        # Idle once its turn ends, it does — without joining the title's
-        # inbox total.
+        # Nor does one that finished and asks nothing.
         expect(status).to_have_text("idle", timeout=30_000)
+        expect_tab_count(count, base)
+
+        # One whose agent ended its turn with a question needs input, and
+        # counts, without joining the title's inbox total.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(status).to_have_text("needs input", timeout=30_000)
+        expect(status).to_have_class(re.compile(r"\bwaiting\b"))
         expect(count).to_have_text(str(base + 1))
         expect(self.page).to_have_title("grenadine")
+        header = self.page.locator(".agent-header")
+        expect(header.locator(".agent-status")).to_have_text("needs input")
 
-        # Deleting it clears the count.
+        # The user can say that the question is done with.
+        header.get_by_role("button", name="Mark as done").click()
+        expect(status).to_have_text("idle")
+        expect(header.locator(".agent-status")).to_have_text("idle")
+        expect(header.get_by_role("button", name="Mark as done")).to_have_count(0)
+        expect_tab_count(count, base)
+
+        # A prompt answers the question: the session is idle again once
+        # its turn ends with nothing asked.
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(status).to_have_text("needs input", timeout=30_000)
+        follow_up.fill("sleep 1")
+        follow_up.press("Enter")
+        expect(status).to_have_text("working…")
+        expect(status).to_have_text("idle", timeout=30_000)
+        expect_tab_count(count, base)
+
+        # Deleting a session that needs input clears the count.
+        follow_up.fill("ask me")
+        follow_up.press("Enter")
+        expect(count).to_have_text(str(base + 1), timeout=30_000)
         self.delete_session()
         expect_tab_count(count, base)
 
@@ -10476,6 +10848,8 @@ class AutoReviewTest(ServerTestCase):
     ANTIGRAVITY_REPO = "test/antigravity"
     # Reviews are only asked for from the PRs' pages.
     MANUAL_REPO = "test/manual"
+    # Reviews again after new pushes.
+    REREVIEW_REPO = "test/rereview"
     REPOS: ClassVar[list[str]] = [
         scenarios.REPO,
         QUIET_REPO,
@@ -10483,6 +10857,7 @@ class AutoReviewTest(ServerTestCase):
         DEVIN_REPO,
         ANTIGRAVITY_REPO,
         MANUAL_REPO,
+        REREVIEW_REPO,
     ]
     POLL_INTERVAL: ClassVar[int] = 1
 
@@ -10639,6 +11014,58 @@ class AutoReviewTest(ServerTestCase):
             box.get_by_role("button", name="Cancel").click()
             expect(box.locator(".agent-status")).to_have_text("cancelled")
 
+    def test_asking_for_a_queued_due_review_starts_it_despite_a_pause(self) -> None:
+        self.turn_off_reviews(self.MANUAL_REPO)
+        # Reviews left running by earlier tests would take up room.
+        deadline = time.monotonic() + 60
+        while any(
+            r["state"] in {"queued", "running"}
+            for r in self.api("GET", "/api/auto-reviews")["body"]
+        ):
+            self.assertLess(time.monotonic(), deadline, "reviews are still running")
+            time.sleep(0.5)
+        asked = [self.open_pr(self.MANUAL_REPO, f"Slow busy {i}") for i in range(3)]
+        self.page.set_viewport_size({"width": 1800, "height": 900})
+        box = self.auto_review_box()
+        for pr in asked:
+            self.page.goto(f"{self.url}#/{self.MANUAL_REPO}/{pr.number}")
+            box.get_by_role("button", name="Review now").click()
+            expect(box.get_by_role("button", name="Cancel")).to_be_visible()
+        # With every slot taken, the poll queues the due one.
+        due = self.open_pr(scenarios.REPO, "Slow due change")
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{due.number}")
+        expect(box.locator(".agent-status")).to_have_text("queued", timeout=20_000)
+        expect(box).to_contain_text("Waits for one of the running reviews to end.")
+        expect(box.get_by_role("button", name="Review now")).to_have_count(0)
+
+        # While reviews pause, it waits for the pause, and asking for it
+        # takes it over.
+        reset = self.pause_until_reset(50, reset_in=60)
+        expect(box).to_contain_text(
+            re.compile(
+                r"Waits for GitHub's rate limit until \d\d:\d\d, then for a free slot\."
+            )
+        )
+        box.get_by_role("button", name="Review now").click()
+        expect(box.get_by_role("button", name="Review now")).to_have_count(0)
+        expect(box.locator(".agent-status")).to_have_text("queued")
+        expect(box).to_contain_text("Waits for one of the running reviews to end.")
+
+        # So it starts once a slot frees, before the pause ends.
+        self.page.goto(f"{self.url}#/{self.MANUAL_REPO}/{asked[0].number}")
+        box.get_by_role("button", name="Cancel").click()
+        expect(box.locator(".agent-status")).to_have_text("cancelled")
+        self.page.goto(f"{self.url}#/{scenarios.REPO}/{due.number}")
+        expect(box.locator(".agent-status")).to_have_text("working…", timeout=10_000)
+        self.assertLess(time.time(), reset)
+        for slug, pr in [(scenarios.REPO, due)] + [
+            (self.MANUAL_REPO, pr) for pr in asked[1:]
+        ]:
+            self.page.goto(f"{self.url}#/{slug}/{pr.number}")
+            box.get_by_role("button", name="Cancel").click()
+            expect(box.locator(".agent-status")).to_have_text("cancelled")
+        self.wait_for_reset(reset)
+
     def pause_until_reset(self, remaining: int, reset_in: int) -> float:
         """Has GitHub report `remaining` points until a reset in
         `reset_in` seconds, and polls so the server sees it. Returns the
@@ -10731,23 +11158,29 @@ class AutoReviewTest(ServerTestCase):
         return self.page.get_by_role("dialog", name=f"{slug} settings")
 
     def test_the_reviews_header_stays_over_the_rows_scrolled_under_it(self) -> None:
-        # Enough rows for the first one to scroll under the header.
-        titles = [f"Banded change {i}" for i in range(8)]
-        for title in titles:
-            self.open_pr(scenarios.REPO, title)
+        # Enough rows for the top one to scroll under the header.
+        for i in range(8):
+            self.open_pr(scenarios.REPO, f"Banded change {i}")
         self.page.set_viewport_size({"width": 1000, "height": 240})
         self.page.goto(self.url + "#/auto-reviews")
         sidebar = self.page.locator(".agent-sidebar")
         expect(sidebar.locator(".agent-repo-name")).to_have_text("Reviews of your PRs")
-        icon = self.review_entry(titles[0]).locator(".gh-link")
-        expect(icon).to_be_visible()
+        # The sync adds the PRs in batches, so wait for all of their rows.
+        # Rows are newest review first, so take whichever row is on top; it
+        # has the others below it to scroll into.
+        rows = sidebar.locator(".agent-entry")
+        expect(rows).to_have_count(8)
+        expect(rows.first.locator(".gh-link")).to_be_visible()
 
-        # Scroll the row's GitHub icon under the sticky header, and see
-        # what's painted at the icon's centre.
+        # Scroll the top row's GitHub icon under the sticky header, and see
+        # what's painted at the icon's centre. The icon is looked up in the
+        # same script because a refetch re-renders the rows, which would
+        # detach a handle taken before it.
         seen = sidebar.evaluate(
-            """(s, icon) => {
+            """s => {
                 const band = s.querySelector('.agent-repo-name')
                     .getBoundingClientRect();
+                const icon = s.querySelector('.agent-entry .gh-link');
                 const r = icon.getBoundingClientRect();
                 s.scrollTop += r.top + r.height / 2
                     - (band.top + band.height / 2);
@@ -10759,8 +11192,7 @@ class AutoReviewTest(ServerTestCase):
                     under: band.top < mid && mid < band.bottom,
                     hidden: hit.closest('.agent-repo-name') !== null,
                 };
-            }""",
-            icon.element_handle(),
+            }"""
         )
         self.assertEqual(seen, {"under": True, "hidden": True})
 
@@ -10885,6 +11317,37 @@ class AutoReviewTest(ServerTestCase):
         self.page.once("dialog", lambda dialog: dialog.accept())
         self.page.get_by_role("button", name="Delete", exact=True).click()
         expect(self.page).to_have_url(re.compile(r"#/auto-reviews$"))
+
+    def test_a_rebase_isnt_reviewed_again(self) -> None:
+        dialog = self.settings(self.REREVIEW_REPO)
+        dialog.get_by_label("Review again after new pushes").check()
+        dialog.get_by_role("button", name="Save").click()
+        expect(dialog).to_have_count(0)
+        pr = self.open_pr(self.REREVIEW_REPO, "Rebased change")
+        reviewed = pr.head_oid
+        self.page.goto(self.url + "#/auto-reviews")
+        entry = self.review_entry("Rebased change")
+        expect(entry.locator(".agent-status")).to_have_text("posted", timeout=60_000)
+
+        # Rebased onto a newer main, it changes what it did.
+        repo = self.gh.repo(self.REREVIEW_REPO)
+        repo.checkout("main")
+        repo.commit("Elsewhere", {"elsewhere.txt": "elsewhere"})
+        repo.push("main")
+        repo.checkout(pr.head)
+        repo.rebase("main")
+        repo.push(pr.head)
+        expect(entry).to_have_count(2, timeout=30_000)
+        skipped = entry.first
+        expect(skipped.locator(".agent-status")).to_have_text("skipped")
+        meta = skipped.locator(".agent-meta")
+        expect(meta).to_contain_text(pr.head_oid[:8])
+        expect(meta).to_contain_text(f"same changes as {reviewed[:8]}")
+        self.assertEqual(len(pr.issue_comments), 1)
+        skipped.locator("a.agent-item").click()
+        expect(self.page.locator(".agent-page")).to_contain_text(
+            "No session ran: the PR changes what it did at an earlier reviewed commit"
+        )
 
     def test_a_review_that_posts_when_asked_again(self) -> None:
         pr = self.open_pr(scenarios.REPO, "Retried change")
@@ -11237,11 +11700,11 @@ class DictationTest(ServerTestCase):
             re.compile(r"^Before phrase 1\.( phrase \d\.)* after$")
         )
         expect(start).to_be_enabled()
-        # The cursor is after the inserted text.
+        # The cursor is after the inserted text. It's put there on the
+        # frame after the box is editable again, so wait for it. The text
+        # is final by now; only the cursor is still to move.
         value = prompt.input_value()
-        self.assertEqual(
-            prompt.evaluate("t => t.selectionStart"), len(value) - len(" after")
-        )
+        expect(prompt).to_have_js_property("selectionStart", len(value) - len(" after"))
         expect(prompt).to_be_focused()
 
     def test_finishing_leaves_the_focus_where_the_user_went(self) -> None:
