@@ -70,7 +70,7 @@ pub fn status_class(s: AgentStatus) -> &'static str {
         AgentStatus::Creating => "agent-status running",
         AgentStatus::Idle => "agent-status",
         AgentStatus::Running => "agent-status running",
-        AgentStatus::AwaitingApproval => "agent-status waiting",
+        AgentStatus::AwaitingApproval => "agent-status attention",
         AgentStatus::Background => "agent-status waiting",
         AgentStatus::Interrupted => "agent-status",
         AgentStatus::Failed => "agent-status failed",
@@ -107,7 +107,7 @@ pub fn status_label_with(status: AgentStatus, needs_input: bool) -> &'static str
 /// `session_status_class` of a session with `status` and `needs_input`.
 pub fn status_class_with(status: AgentStatus, needs_input: bool) -> &'static str {
     if status == AgentStatus::Idle && needs_input {
-        "agent-status waiting"
+        "agent-status attention"
     } else {
         status_class(status)
     }
@@ -4043,7 +4043,7 @@ fn ActivityBar(
                 AgentStatus::AwaitingApproval => {
                     let waited = approval_at.get().map(|at| elapsed(now.get() - at));
                     view! {
-                        <p class="activity waiting">
+                        <p class="activity attention">
                             "Waiting for your approval"
                             {waited.map(|d| format!(" · {d}"))}
                         </p>
@@ -5909,6 +5909,25 @@ fn ContextMeter(usage: Signal<(Option<u64>, Option<u64>)>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statuses_that_wait_on_the_user_have_the_attention_class() {
+        assert_eq!(
+            status_class(AgentStatus::AwaitingApproval),
+            "agent-status attention"
+        );
+        assert_eq!(
+            status_class_with(AgentStatus::Idle, true),
+            "agent-status attention"
+        );
+        // A background task keeps the session busy; it doesn't wait on the
+        // user.
+        assert_eq!(
+            status_class(AgentStatus::Background),
+            "agent-status waiting"
+        );
+        assert_eq!(status_class_with(AgentStatus::Idle, false), "agent-status");
+    }
 
     #[test]
     fn a_sent_prompt_is_dropped_once_the_session_is_interrupted_again() {

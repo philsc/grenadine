@@ -30,6 +30,10 @@
   --warn-bg: #fff8c5;
   --warn-border: #d4a72c;
   --warn-fg: #9a6700;
+  /* Statuses that wait on the user, apart from CI's yellow. */
+  --attention-fg: #bf3989;
+  --attention-bg: #ffeff7;
+  --attention-border: #e85aad;
   --error-fg: #cf222e;
   --error-bg: #ffebe9;
   --upstream-stripe: rgba(128, 128, 128, 0.12);
@@ -61,6 +65,9 @@
   --warn-bg: rgba(187, 128, 9, 0.15);
   --warn-border: #9e6a03;
   --warn-fg: #d29922;
+  --attention-fg: #db61a2;
+  --attention-bg: rgba(219, 97, 162, 0.15);
+  --attention-border: #ad3c7e;
   --error-fg: #f85149;
   --error-bg: rgba(248, 81, 73, 0.1);
   --upstream-stripe: rgba(200, 200, 200, 0.08);
@@ -1876,6 +1883,11 @@ textarea {
   background: var(--warn-bg);
   border-color: var(--warn-border);
 }
+.agent-status.attention {
+  color: var(--fg);
+  background: var(--attention-bg);
+  border-color: var(--attention-border);
+}
 .agent-status.failed {
   color: var(--error-fg);
   border-color: var(--error-fg);
@@ -2258,8 +2270,8 @@ textarea {
   margin-top: 4px;
 }
 .approval.pending {
-  border-color: var(--warn-border);
-  background: var(--warn-bg);
+  border-color: var(--attention-border);
+  background: var(--attention-bg);
 }
 /* An agent's handoff proposal: the new-session form, inside its card. */
 .handoff .agent-form {
@@ -2376,6 +2388,11 @@ textarea {
   color: var(--fg);
   background: var(--warn-bg);
   border-color: var(--warn-border);
+}
+.activity.attention {
+  color: var(--fg);
+  background: var(--attention-bg);
+  border-color: var(--attention-border);
 }
 /* The task the session waits for, which leads to its row. A long
    command is cut short rather than wrapping; its time stays whole. */
@@ -3053,6 +3070,9 @@ body.resizing-sidebar * {
 }
 .agent-dot .agent-status.waiting {
   background: var(--warn-fg);
+}
+.agent-dot .agent-status.attention {
+  background: var(--attention-fg);
 }
 .agent-dot .agent-status.failed {
   background: var(--error-fg);

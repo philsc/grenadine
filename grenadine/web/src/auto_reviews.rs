@@ -42,7 +42,7 @@ fn state_class(s: AutoReviewState) -> &'static str {
         AutoReviewState::Queued => "agent-status waiting",
         AutoReviewState::Running => "agent-status running",
         AutoReviewState::Posted => "agent-status posted",
-        AutoReviewState::Unposted => "agent-status waiting",
+        AutoReviewState::Unposted => "agent-status attention",
         AutoReviewState::Failed => "agent-status failed",
         AutoReviewState::Cancelled | AutoReviewState::Skipped => "agent-status",
     }
@@ -555,6 +555,15 @@ mod tests {
     use grenadine_core::api::CostUnit;
 
     use super::*;
+
+    #[test]
+    fn only_unposted_reviews_wait_on_the_user() {
+        assert_eq!(
+            state_class(AutoReviewState::Unposted),
+            "agent-status attention"
+        );
+        assert_eq!(state_class(AutoReviewState::Queued), "agent-status waiting");
+    }
 
     #[test]
     fn queued_reviews_say_what_they_wait_for() {
