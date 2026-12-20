@@ -10752,7 +10752,7 @@ class AgentTest(ServerTestCase):
         follow_up.fill("ask me")
         follow_up.press("Enter")
         expect(status).to_have_text("needs input", timeout=30_000)
-        expect(status).to_have_class(re.compile(r"\bwaiting\b"))
+        expect(status).to_have_class(re.compile(r"\battention\b"))
         expect(count).to_have_text(str(base + 1))
         expect(self.page).to_have_title("grenadine")
         header = self.page.locator(".agent-header")
