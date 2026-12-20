@@ -1853,7 +1853,9 @@ impl AgentBackend {
                 ("auto", "Auto"),
                 // Plan changes before implementing, then ask the user to
                 // approve; the turn goes on in the mode picked with the
-                // approval.
+                // approval. Unlike the other backends' plan modes, it runs
+                // sandboxed commands without asking, and the sandbox lets
+                // them write the worktree and its shared `.git`.
                 ("plan", "Plan first"),
             ],
         }
