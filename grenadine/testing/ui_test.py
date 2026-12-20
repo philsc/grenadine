@@ -381,10 +381,10 @@ def antigravity_scenario(tmp: Path) -> dict:
     shapes `agy acp` 1.5 sends: a turn that asks to run a command, a
     question or a switch to accept-edits when the prompt asks for one, and
     in plan mode a plan written as an artifact, after which the prompt
-    ends. Feedback gets another plan, and an approval the work. Every prompt's answer says what it
-    took in tokens. The background jobs of an Antigravity session get a
-    summary, no cleanup items and no stale ones. It logs what grenadine
-    sends to `agy_acp.log` in `tmp`."""
+    ends. Feedback gets another plan, and an approval the work. Every
+    prompt's answer says what it took in tokens. The background jobs of an
+    Antigravity session get a summary, no cleanup items and no stale ones.
+    It logs what grenadine sends to `agy_acp.log` in `tmp`."""
 
     def update(u: dict) -> dict:
         return {"update": u}

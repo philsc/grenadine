@@ -10780,6 +10780,87 @@ pub(crate) mod devin_tests {
         assert!(approve(state, id, "exec:0#t", decision).unwrap());
     }
 
+    /// The modes Devin reports while it applies an approved plan, on the
+    /// way to the mode the user approved it in, are the user's change,
+    /// not one of Devin's own: the transcript doesn't record them.
+    #[tokio::test]
+    async fn an_approved_plans_mode_reports_are_no_change_of_devins_own() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let devin = fake(
+            dir.path(),
+            json!({
+                "session_id": "s",
+                "echo_mode": true,
+                "prompts": [{"steps": [
+                    {"update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "exit_plan_mode:0#p",
+                        "rawInput": {"plan": "the plan"},
+                        "_meta": {"cognition.ai/inferenceToolName": "exit_plan_mode"},
+                    }},
+                    {
+                        "request": "session/request_permission",
+                        "params": {
+                            "sessionId": "s",
+                            "toolCall": {"toolCallId": "exit_plan_mode:0#p"},
+                            "options": [
+                                {"optionId": "plan_accept_edits", "name": "Accept edits", "kind": "allow_once"},
+                                {"optionId": "plan_bypass", "name": "Bypass", "kind": "allow_once"},
+                                {"optionId": "reject_once", "name": "Keep planning", "kind": "reject_once"},
+                            ],
+                        },
+                    },
+                    // Devin applying `plan_accept_edits`.
+                    {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+                    chunk("done"),
+                    {"end": "end_turn"},
+                ]}],
+            }),
+        );
+        let state = state_with_devin(&fx, dir.path(), devin);
+        let session = create(
+            &state,
+            NewAgent {
+                terminal_only: false,
+                backend: AgentBackend::Devin,
+                repo: fx.clone.slug.clone(),
+                pr: None,
+                prompt: "hi".into(),
+                permission_mode: "plan".into(),
+                model: None,
+                images: Vec::new(),
+                attachments: Vec::new(),
+                draft: None,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_approval(&state, &session.id).await;
+        let decision = Decision {
+            allow: true,
+            mode: Some(PermissionMode::from("smart")),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "exit_plan_mode:0#p", decision).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+        wait_for_method(dir.path(), "session/set_mode").await;
+        let changed: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.kind, AgentEventKind::ModeChanged(_)))
+            .collect();
+        assert!(changed.is_empty(), "{changed:?}");
+        let outcome = fake_log(dir.path()).into_iter().find_map(|m| {
+            m["result"]["outcome"]["optionId"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        assert_eq!(outcome.as_deref(), Some("plan_accept_edits"));
+    }
+
     /// A listing without models is kept like a failure, not for good.
     #[tokio::test]
     async fn an_empty_listing_is_a_failure() {

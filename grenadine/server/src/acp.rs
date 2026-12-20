@@ -781,6 +781,24 @@ struct Tool {
 /// the requests about them.
 type Tools = Arc<Mutex<HashMap<String, Tool>>>;
 
+/// The permission mode a turn runs in, shared with the tasks that answer
+/// the agent's permission requests.
+type SharedMode = Arc<Mutex<TurnMode>>;
+
+/// The permission mode a turn is currently running in, and whether a plan
+/// approval is still settling it.
+#[derive(Debug)]
+struct TurnMode {
+    /// The mode permission requests are judged in.
+    mode: PermissionMode,
+    /// The id of the follow-up `session/set_mode` that `permission` sent
+    /// after approving an `ExitPlanMode` request, until it's answered.
+    /// Until then, the modes the agent reports are the approval's own
+    /// steps (e.g. Devin applying `plan_accept_edits` on the way to
+    /// `smart`), not changes of the agent's own.
+    settling: Option<u64>,
+}
+
 /// The events a `session/update` means for the transcript, tracked across
 /// a turn.
 struct Updates {
@@ -1013,13 +1031,9 @@ struct TurnCtx<'a, 'b> {
     /// plan mode on its own stops auto-allowing what
     /// `Dialect::auto_allow_in_mode` allows there. It also follows the
     /// `session/set_mode` that `run_turn` sends when a plan ends the
-    /// prompt, but not the one `permission` sends after approving an
-    /// `ExitPlanMode` request: that runs on a task of its own and can't
-    /// update it. Only Antigravity overrides
-    /// `Dialect::auto_allow_in_mode`, and its plans take the first path;
-    /// a dialect that auto-allows and approves plans through
-    /// `ExitPlanMode` would need the mode shared with those tasks.
-    mode: PermissionMode,
+    /// prompt and the mode `permission` approves an `ExitPlanMode`
+    /// request in, which is why it's shared with those tasks.
+    mode: SharedMode,
 }
 
 impl TurnCtx<'_, '_> {
@@ -1045,11 +1059,21 @@ impl TurnCtx<'_, '_> {
                 } else if let SessionUpdate::CurrentModeUpdate { current_mode_id } = &n.update {
                     // A load's replay may report modes from before; the
                     // turn sets its own right after. A mode the turn is
-                    // already in is Grenadine's own `set_mode` echoed.
-                    if !self.loading && current_mode_id != self.mode.as_str() {
-                        self.mode = PermissionMode::new(current_mode_id.clone());
-                        self.sink
-                            .event(AgentEventKind::ModeChanged(self.mode.clone()))?;
+                    // already in is Grenadine's own `set_mode` echoed, and
+                    // while a plan approval settles, the agent reports
+                    // the steps to the mode the user approved it in.
+                    let changed = {
+                        let mut m = self.mode.lock().unwrap();
+                        let changed = !self.loading
+                            && m.settling.is_none()
+                            && current_mode_id != m.mode.as_str();
+                        if changed {
+                            m.mode = PermissionMode::new(current_mode_id.clone());
+                        }
+                        changed.then(|| m.mode.clone())
+                    };
+                    if let Some(mode) = changed {
+                        self.sink.event(AgentEventKind::ModeChanged(mode))?;
                     }
                 } else if !self.loading {
                     for e in self.updates.update(&n.update) {
@@ -1067,7 +1091,14 @@ impl TurnCtx<'_, '_> {
                 }
             }
             Incoming::Request(r) => self.request(acp, r),
-            Incoming::Response(_) => {}
+            // The answer to `permission`'s follow-up `set_mode` ends its
+            // approval's settling; others nothing waits on are ignored.
+            Incoming::Response(r) => {
+                let mut m = self.mode.lock().unwrap();
+                if m.settling.is_some_and(|s| r.id == RequestId::Number(s)) {
+                    m.settling = None;
+                }
+            }
         }
         Ok(())
     }
@@ -1140,7 +1171,10 @@ pub async fn turn(
             tasks: JoinSet::new(),
             loading: false,
             session: None,
-            mode: t.mode.clone(),
+            mode: Arc::new(Mutex::new(TurnMode {
+                mode: t.mode.clone(),
+                settling: None,
+            })),
         };
         let result = run_turn(&mut rpc, session, &t, &mut ctx).await;
         (result, ctx.updates.total())
@@ -1353,7 +1387,7 @@ async fn run_turn(
         if let Some(mode) = &answer.mode {
             // Set first: the agent may report the new mode before it
             // answers, and that's no change of its own.
-            ctx.mode = mode.clone();
+            ctx.mode.lock().unwrap().mode = mode.clone();
             rpc.call_with(
                 "session/set_mode",
                 json!({"sessionId": backend_session, "modeId": mode.as_str()}),
@@ -1503,11 +1537,12 @@ async fn permission(
     state: Arc<State>,
     id: String,
     session: Option<String>,
-    mode: PermissionMode,
+    turn_mode: SharedMode,
     tools: Tools,
     rpc_id: RequestId,
     request: PermissionRequest,
 ) {
+    let mode = turn_mode.lock().unwrap().mode.clone();
     let tool_call = &request.tool_call.tool_call_id;
     let options = permission_options(&request);
     let tool = tools
@@ -1569,7 +1604,9 @@ async fn permission(
         )
         .await
     };
-    let mut follow_up = None;
+    // The mode an approved plan goes on in, and the set_mode that gets
+    // the agent there after it applied the option, if one has to.
+    let mut approved = None;
     let option = decision.and_then(|d| {
         let plan = tool.name == "ExitPlanMode";
         if let Some(message) = d.message.clone().filter(|m| !m.trim().is_empty()) {
@@ -1598,21 +1635,31 @@ async fn permission(
         if d.allow
             && tool.name == "ExitPlanMode"
             && let Some(m) = &d.mode
-            && let Some((_, mode)) = dialect.plan_option(m, &options)
+            && let Some((_, follow_up)) = dialect.plan_option(m, &options)
         {
-            follow_up = mode;
+            approved = Some((m.clone(), follow_up));
         }
         decide(dialect, &d, &tool, &options)
     });
+    let Some((approved, follow_up)) = approved else {
+        acp.respond(&rpc_id, permission_outcome(option));
+        return;
+    };
+    // Held until the follow-up is sent, so the turn takes no mode the
+    // agent reports in between for a change of its own. The turn goes on
+    // in the approved mode, which the option or the follow-up switches
+    // the agent to, so their echoes match it.
+    let mut m = turn_mode.lock().unwrap();
+    m.mode = approved;
     acp.respond(&rpc_id, permission_outcome(option));
     // The agent applies the answered option first, so a follow-up
-    // set_mode sent now lands after it. Its response arrives under an id
-    // nothing waits on, which the turn ignores.
+    // set_mode sent now lands after it. The turn sees its answer, which
+    // ends the approval's settling.
     if let (Some(mode), Some(session)) = (follow_up, session) {
-        acp.request(
+        m.settling = Some(acp.request(
             "session/set_mode",
             json!({"sessionId": session, "modeId": mode.as_str()}),
-        );
+        ));
     }
 }
 
