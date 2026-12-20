@@ -2534,6 +2534,10 @@ pub enum AgentEventKind {
     HintDelivered { id: String },
     /// The turn ended before the agent got the hint `id`.
     HintDropped { id: String },
+    /// The agent switched to another of its modes on its own, rather
+    /// than because Grenadine asked it to. The session's next prompt goes
+    /// with this mode, unless the user picks another one after it.
+    ModeChanged(PermissionMode),
 }
 
 /// How a task that a tool call started went.

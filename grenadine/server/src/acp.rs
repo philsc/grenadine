@@ -286,7 +286,14 @@ enum SessionUpdate {
     AvailableCommandsUpdate {
         available_commands: Vec<AvailableCommand>,
     },
-    /// Plans, mode changes and whatever else the transcript doesn't show.
+    /// The mode the session runs in now. ACP agents send it when they
+    /// switch modes on their own, and may also send it after a
+    /// `session/set_mode`.
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate {
+        current_mode_id: String,
+    },
+    /// Plans and whatever else the transcript doesn't show.
     #[serde(other)]
     Other,
 }
@@ -299,7 +306,9 @@ impl SessionUpdate {
             SessionUpdate::ToolCall(c) => Some(&c.meta),
             SessionUpdate::ToolCallUpdate(u) => Some(&u.meta),
             SessionUpdate::UsageUpdate(u) => Some(&u.meta),
-            SessionUpdate::AvailableCommandsUpdate { .. } | SessionUpdate::Other => None,
+            SessionUpdate::AvailableCommandsUpdate { .. }
+            | SessionUpdate::CurrentModeUpdate { .. }
+            | SessionUpdate::Other => None,
         }
     }
 
@@ -976,6 +985,7 @@ impl Updates {
             SessionUpdate::AgentMessageChunk { .. }
             | SessionUpdate::AgentThoughtChunk { .. }
             | SessionUpdate::AvailableCommandsUpdate { .. }
+            | SessionUpdate::CurrentModeUpdate { .. }
             | SessionUpdate::Other => Vec::new(),
         }
     }
@@ -999,7 +1009,10 @@ struct TurnCtx<'a, 'b> {
     /// answered.
     session: Option<String>,
     /// The permission mode the turn is currently running in. It follows
-    /// the `session/set_mode` that `run_turn` sends when a plan ends the
+    /// the agent's `current_mode_update`s, so a turn whose agent leaves
+    /// plan mode on its own stops auto-allowing what
+    /// `Dialect::auto_allow_in_mode` allows there. It also follows the
+    /// `session/set_mode` that `run_turn` sends when a plan ends the
     /// prompt, but not the one `permission` sends after approving an
     /// `ExitPlanMode` request: that runs on a task of its own and can't
     /// update it. Only Antigravity overrides
@@ -1029,6 +1042,15 @@ impl TurnCtx<'_, '_> {
                     names.sort();
                     names.dedup();
                     self.sink.commands(self.dialect.backend(), &names)?;
+                } else if let SessionUpdate::CurrentModeUpdate { current_mode_id } = &n.update {
+                    // A load's replay may report modes from before; the
+                    // turn sets its own right after. A mode the turn is
+                    // already in is Grenadine's own `set_mode` echoed.
+                    if !self.loading && current_mode_id != self.mode.as_str() {
+                        self.mode = PermissionMode::new(current_mode_id.clone());
+                        self.sink
+                            .event(AgentEventKind::ModeChanged(self.mode.clone()))?;
+                    }
                 } else if !self.loading {
                     for e in self.updates.update(&n.update) {
                         self.sink.event(e)?;
@@ -1329,13 +1351,15 @@ async fn run_turn(
             break result;
         };
         if let Some(mode) = &answer.mode {
+            // Set first: the agent may report the new mode before it
+            // answers, and that's no change of its own.
+            ctx.mode = mode.clone();
             rpc.call_with(
                 "session/set_mode",
                 json!({"sessionId": backend_session, "modeId": mode.as_str()}),
                 |acp, m| ctx.handle(acp, m),
             )
             .await?;
-            ctx.mode = mode.clone();
         }
         if stopped() {
             break result;
@@ -2127,6 +2151,12 @@ mod tests {
             update(r#"{"sessionUpdate":"plan","entries":[]}"#),
             SessionUpdate::Other
         ));
+        match update(r#"{"sessionUpdate":"current_mode_update","currentModeId":"default"}"#) {
+            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                assert_eq!(current_mode_id, "default");
+            }
+            u => panic!("{u:?}"),
+        }
         match update(
             r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"foo","description":"d","input":null}]}"#,
         ) {

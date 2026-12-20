@@ -11,6 +11,8 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
   Antigravity that has its models there. session/set_model is answered
   either way.
 - `load`: the updates session/load replays before it answers.
+- `echo_mode`: when true, session/set_mode sends a `current_mode_update`
+  with the new mode before it answers.
 - `gate`: session/new waits until this file exists, for up to 10 s.
 - `ask_on_new`: a request method that session/new sends before it
   answers; it answers once the client has replied.
@@ -220,6 +222,8 @@ for line in sys.stdin:
         answer(id, session({"configOptions": config_options(False)}))
     elif method == "session/set_mode":
         mode = params.get("modeId")
+        if scenario.get("echo_mode"):
+            update({"sessionUpdate": "current_mode_update", "currentModeId": mode})
         answer(id, {})
     elif method == "session/set_config_option":
         answer(id, {"configOptions": config_options(False)})

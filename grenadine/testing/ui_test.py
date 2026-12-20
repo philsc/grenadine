@@ -379,9 +379,9 @@ def devin_scenario(tmp: Path) -> dict:
 def antigravity_scenario(tmp: Path) -> dict:
     """What the fake `agy acp` (//grenadine/testing:fake_acp) plays, in the
     shapes `agy acp` 1.5 sends: a turn that asks to run a command, a
-    question when the prompt asks for one, and in plan mode a plan written
-    as an artifact, after which the prompt ends. Feedback gets another
-    plan, and an approval the work. Every prompt's answer says what it
+    question or a switch to accept-edits when the prompt asks for one, and
+    in plan mode a plan written as an artifact, after which the prompt
+    ends. Feedback gets another plan, and an approval the work. Every prompt's answer says what it
     took in tokens. The background jobs of an Antigravity session get a
     summary, no cleanup items and no stale ones. It logs what grenadine
     sends to `agy_acp.log` in `tmp`."""
@@ -511,6 +511,19 @@ def antigravity_scenario(tmp: Path) -> dict:
             {
                 "match": "I approve the plan",
                 "steps": [text("Did the thing."), end(3000)],
+            },
+            {
+                "match": "switch modes",
+                "steps": [
+                    text("Switching."),
+                    update(
+                        {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": "accept-edits",
+                        }
+                    ),
+                    end(500),
+                ],
             },
             {
                 "mode": "plan",
@@ -6433,6 +6446,23 @@ class AgentTest(ServerTestCase):
         expect(
             self.page.locator(".composer").get_by_label("Permissions")
         ).to_have_value("accept-edits")
+        self.delete_session()
+
+    def test_antigravity_switches_modes_on_its_own(self) -> None:
+        transcript = self.start_antigravity_session("Plan first", "switch modes")
+        picker = self.page.locator(".composer").get_by_label("Permissions")
+        # The transcript says the agent left plan mode, and the composer
+        # goes on in the agent's mode rather than switching it back.
+        expect(transcript.locator(".mode-changed")).to_have_text(
+            "Antigravity switched to Accept edits."
+        )
+        expect(picker).to_have_value("accept-edits")
+        # A mode picked after it sticks, even when the page opens the
+        # session again.
+        picker.select_option(label="Auto")
+        self.page.reload()
+        expect(transcript.locator(".mode-changed")).to_have_count(1)
+        expect(picker).to_have_value("auto")
         self.delete_session()
 
     def test_general_session(self) -> None:

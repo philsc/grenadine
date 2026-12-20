@@ -327,6 +327,7 @@ pub fn delete_session(
                 if let Some(s) = storage() {
                     let _ = s.remove_item(&draft_key(&id));
                     let _ = s.remove_item(&mode_key(&id));
+                    let _ = s.remove_item(&mode_change_key(&id));
                     let _ = s.remove_item(&session_model_key(&id));
                 }
                 forget_unsent(&id);
@@ -1177,6 +1178,59 @@ fn DraftEntry(id: String, route: Signal<Route>) -> impl IntoView {
 /// change what the others go on with.
 fn mode_key(id: &str) -> String {
     format!("grenadine.agent-permission-mode.{id}")
+}
+
+/// Where the seq of the last `ModeChanged` the session's picker took is
+/// kept, so the picker takes each of the agent's mode changes once and a
+/// mode the user picks after it sticks.
+fn mode_change_key(id: &str) -> String {
+    format!("grenadine.agent-mode-change.{id}")
+}
+
+/// The latest mode the agent switched to on its own since the last
+/// prompt, with its event's seq. A prompt after it was sent with a mode
+/// of the user's, which the turn switched the agent to.
+fn agent_mode_change(events: &[Arc<AgentEvent>]) -> Option<(u64, PermissionMode)> {
+    events.iter().rev().find_map(|e| match &e.kind {
+        AgentEventKind::Prompt(_) => Some(None),
+        AgentEventKind::ModeChanged(m) => e.seq.map(|seq| Some((seq, m.clone()))),
+        _ => None,
+    })?
+}
+
+/// Has the session's picker follow the agent's own mode changes: each
+/// one newer than the last it took, and only to a mode the backend
+/// offers. Whether the page saw it happen or opens the session later, the
+/// next prompt then goes on in the agent's mode rather than switching it
+/// back.
+fn follow_agent_mode(
+    id: &str,
+    backend: Signal<Option<AgentBackend>>,
+    events: RwSignal<Vec<Arc<AgentEvent>>>,
+    mode: RwSignal<PermissionMode>,
+) {
+    let key = mode_change_key(id);
+    let change = Memo::new(move |_| events.with(|e| agent_mode_change(e)));
+    Effect::new(move |_| {
+        let Some(backend) = backend.get() else {
+            return;
+        };
+        let Some((seq, changed)) = change.get() else {
+            return;
+        };
+        let Some(s) = storage() else { return };
+        let taken = s.get_item(&key).ok().flatten();
+        if taken
+            .and_then(|t| t.parse::<u64>().ok())
+            .is_some_and(|t| t >= seq)
+        {
+            return;
+        }
+        let _ = s.set_item(&key, &seq.to_string());
+        if backend.has_mode(changed.as_str()) && changed != mode.get_untracked() {
+            mode.set(changed);
+        }
+    });
 }
 
 /// What the keys of a session's half-answered questions start with.
@@ -2941,6 +2995,7 @@ pub fn AgentView(
     // first.
     let draft = Memo::new(move |_| current.with(|s| s.as_ref().and_then(StartedFrom::of)));
     let mode = mode_signal(&id, backend, draft);
+    follow_agent_mode(&id, backend, events, mode);
     // The model the session last said it runs; the stream's is newer
     // than the loaded session's.
     let reported = Signal::derive(move || {
@@ -4791,6 +4846,15 @@ fn Transcript(
                                 {format!("Writing the handoff failed: {error}")}
                             </p>
                         }.into_any(),
+                        AgentEventKind::ModeChanged(m) => view! {
+                            <p class="turn-end mode-changed">
+                                {format!(
+                                    "{} switched to {}.",
+                                    backend.agent_name(),
+                                    backend.mode_label(m.as_str()).unwrap_or(m.as_str()),
+                                )}
+                            </p>
+                        }.into_any(),
                         AgentEventKind::HandedOff { id: child, title } => view! {
                             <p class="turn-end handed-off">
                                 "Handed off to " <a href=agent_hash(child)>{title.clone()}</a>
@@ -6121,6 +6185,33 @@ mod tests {
 
     fn seqs(batch: &Batch) -> Vec<u64> {
         batch.events.iter().filter_map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn the_agents_mode_change_counts_until_the_next_prompt() {
+        let stored = |seq: u64, kind: AgentEventKind| {
+            Arc::new(AgentEvent {
+                seq: Some(seq),
+                at: None,
+                kind,
+            })
+        };
+        let changed = |m: &str| AgentEventKind::ModeChanged(PermissionMode::from(m));
+        let mut events = vec![
+            stored(1, AgentEventKind::Prompt("hi".into())),
+            stored(2, changed("default")),
+            stored(3, AgentEventKind::Text("a".into())),
+            stored(4, changed("accept-edits")),
+            stored(5, AgentEventKind::Text("b".into())),
+        ];
+        assert_eq!(
+            agent_mode_change(&events),
+            Some((4, PermissionMode::from("accept-edits")))
+        );
+        // A prompt after it went with the user's mode.
+        events.push(stored(6, AgentEventKind::Prompt("again".into())));
+        assert_eq!(agent_mode_change(&events), None);
+        assert_eq!(agent_mode_change(&[]), None);
     }
 
     #[test]

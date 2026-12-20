@@ -12194,6 +12194,7 @@ mod antigravity_tests {
             dir.path(),
             json!({
                 "session_id": "agy-perm",
+                "echo_mode": true,
                 "prompts": [
                     {
                         "match": "I approve the plan",
@@ -12261,6 +12262,9 @@ mod antigravity_tests {
             approvals_asked(&state, &session.id),
             ["cmd_unsandboxed", "edit_1", "call_plan", "cmd_after"]
         );
+        // agy reported each mode Grenadine set, which isn't a change of
+        // its own.
+        assert!(modes_changed(&state, &session.id).is_empty());
         // Every permission response selected `allow` (`allow_once`).
         let outcomes: Vec<_> = fake_log(dir.path())
             .into_iter()
@@ -12271,6 +12275,115 @@ mod antigravity_tests {
             })
             .collect();
         assert_eq!(outcomes, ["allow", "allow", "allow", "allow", "allow"]);
+    }
+
+    /// A session/update saying agy now runs in `mode`.
+    fn mode_update(mode: &str) -> Value {
+        json!({"update": {"sessionUpdate": "current_mode_update", "currentModeId": mode}})
+    }
+
+    /// The modes the session's transcript says the agent switched to.
+    fn modes_changed(state: &State, id: &str) -> Vec<String> {
+        state
+            .db
+            .agent_events(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ModeChanged(m) => Some(m.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// When agy leaves plan mode on its own, the turn follows it: sandboxed
+    /// commands ask again, and the transcript says so. A report of the mode
+    /// the turn is already in is only an echo and isn't recorded.
+    #[tokio::test]
+    async fn an_antigravity_turn_follows_the_agents_own_mode_changes() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let before_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let after_in = json!({"CommandLine": "git diff", "BypassSandbox": false});
+        let [b_start, b_done] = tool("cmd_before", "run_command", before_in.clone());
+        let [a_start, a_done] = tool("cmd_after", "run_command", after_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "prompts": [{
+                    "mode": "plan",
+                    "steps": [
+                        mode_update("plan"),
+                        b_start,
+                        permission_step("cmd_before", "run_command", before_in),
+                        b_done,
+                        mode_update("default"),
+                        a_start,
+                        permission_step("cmd_after", "run_command", after_in),
+                        a_done,
+                        chunk("done"),
+                        end(10),
+                    ],
+                }],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+
+        wait_for_approval_id(&state, &session.id, "cmd_after").await;
+        assert_eq!(approvals_asked(&state, &session.id), ["cmd_after"]);
+        assert_eq!(modes_changed(&state, &session.id), ["default"]);
+        let allow = Decision {
+            allow: true,
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "cmd_after", allow).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+        assert_eq!(modes_changed(&state, &session.id), ["default"]);
+    }
+
+    /// The modes a `session/load` replays are from before the turn, which
+    /// sets its own right after: they neither change the turn's mode nor
+    /// show in the transcript.
+    #[tokio::test]
+    async fn an_antigravity_load_ignores_replayed_mode_changes() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let [c_start, c_done] = tool("cmd_2", "run_command", cmd_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "load": [mode_update("default")["update"]],
+                "prompts": [
+                    {
+                        "match": "again",
+                        "steps": [
+                            c_start,
+                            permission_step("cmd_2", "run_command", cmd_in),
+                            c_done,
+                            end(10),
+                        ],
+                    },
+                    {"steps": [chunk("ok"), end(10)]},
+                ],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_turns(&state, &session.id, 1).await;
+
+        send(&state, &session.id, "again".into(), "plan".into(), None);
+        wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            requests(dir.path())
+                .iter()
+                .any(|(method, _)| method == "session/load")
+        );
+        assert!(approvals_asked(&state, &session.id).is_empty());
+        assert!(modes_changed(&state, &session.id).is_empty());
     }
 
     /// Outside `plan` mode, sandboxed `run_command` requests still prompt.
