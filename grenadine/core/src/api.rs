@@ -1899,6 +1899,19 @@ impl AgentBackend {
         self.after_plan().contains(&mode)
     }
 
+    /// Whether Grenadine itself asks the user less in `mode`, so that only
+    /// the user may pick it: a Devin turn in `bypass` starts handoffs
+    /// without asking, and an Antigravity one in `plan` runs sandboxed
+    /// commands. An agent that reports such a mode on its own doesn't get
+    /// that, and the session's next prompt doesn't go with it.
+    pub fn only_user_picks(self, mode: &str) -> bool {
+        match self {
+            AgentBackend::Claude => false,
+            AgentBackend::Devin => mode == "bypass",
+            AgentBackend::Antigravity => mode == "plan",
+        }
+    }
+
     /// What the picker calls `mode`, if the backend has it.
     pub fn mode_label(self, mode: &str) -> Option<&'static str> {
         self.modes()
@@ -2536,7 +2549,8 @@ pub enum AgentEventKind {
     HintDropped { id: String },
     /// The agent switched to another of its modes on its own, rather
     /// than because Grenadine asked it to. The session's next prompt goes
-    /// with this mode, unless the user picks another one after it.
+    /// with this mode, unless the user picks another one after it or it's
+    /// one that `AgentBackend::only_user_picks`.
     ModeChanged(PermissionMode),
 }
 

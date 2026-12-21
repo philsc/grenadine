@@ -292,6 +292,8 @@ enum SessionUpdate {
     #[serde(rename_all = "camelCase")]
     CurrentModeUpdate {
         current_mode_id: String,
+        #[serde(rename = "_meta", default)]
+        meta: Value,
     },
     /// Plans and whatever else the transcript doesn't show.
     #[serde(other)]
@@ -302,13 +304,12 @@ impl SessionUpdate {
     fn meta(&self) -> Option<&Value> {
         match self {
             SessionUpdate::AgentMessageChunk { meta, .. }
-            | SessionUpdate::AgentThoughtChunk { meta, .. } => Some(meta),
+            | SessionUpdate::AgentThoughtChunk { meta, .. }
+            | SessionUpdate::CurrentModeUpdate { meta, .. } => Some(meta),
             SessionUpdate::ToolCall(c) => Some(&c.meta),
             SessionUpdate::ToolCallUpdate(u) => Some(&u.meta),
             SessionUpdate::UsageUpdate(u) => Some(&u.meta),
-            SessionUpdate::AvailableCommandsUpdate { .. }
-            | SessionUpdate::CurrentModeUpdate { .. }
-            | SessionUpdate::Other => None,
+            SessionUpdate::AvailableCommandsUpdate { .. } | SessionUpdate::Other => None,
         }
     }
 
@@ -789,14 +790,26 @@ type SharedMode = Arc<Mutex<TurnMode>>;
 /// approval is still settling it.
 #[derive(Debug)]
 struct TurnMode {
-    /// The mode permission requests are judged in.
+    /// The mode permission requests are judged in, the same as
+    /// `turn_settings` has.
     mode: PermissionMode,
+    /// The mode the agent runs in. It differs from `mode` once the agent
+    /// switched on its own to one that `AgentBackend::only_user_picks`.
+    agent: PermissionMode,
     /// The id of the follow-up `session/set_mode` that `permission` sent
     /// after approving an `ExitPlanMode` request, until it's answered.
     /// Until then, the modes the agent reports are the approval's own
     /// steps (e.g. Devin applying `plan_accept_edits` on the way to
     /// `smart`), not changes of the agent's own.
     settling: Option<u64>,
+}
+
+impl TurnMode {
+    /// Goes on in `mode`, which the user picked.
+    fn pick(&mut self, mode: PermissionMode) {
+        self.agent = mode.clone();
+        self.mode = mode;
+    }
 }
 
 /// The events a `session/update` means for the transcript, tracked across
@@ -1034,10 +1047,12 @@ struct TurnCtx<'a, 'b> {
     /// The permission mode the turn is currently running in. It follows
     /// the agent's `current_mode_update`s, so a turn whose agent leaves
     /// plan mode on its own stops auto-allowing what
-    /// `Dialect::auto_allow_in_mode` allows there. It also follows the
-    /// `session/set_mode` that `run_turn` sends when a plan ends the
-    /// prompt and the mode `permission` approves an `ExitPlanMode`
-    /// request in, which is why it's shared with those tasks.
+    /// `Dialect::auto_allow_in_mode` allows there. An agent that enters a
+    /// mode that `AgentBackend::only_user_picks` leaves it as it was. It
+    /// also follows the `session/set_mode` that `run_turn` sends when a
+    /// plan ends the prompt and the mode `permission` approves an
+    /// `ExitPlanMode` request in, which is why it's shared with those
+    /// tasks.
     mode: SharedMode,
 }
 
@@ -1061,22 +1076,39 @@ impl TurnCtx<'_, '_> {
                     names.sort();
                     names.dedup();
                     self.sink.commands(self.dialect.backend(), &names)?;
-                } else if let SessionUpdate::CurrentModeUpdate { current_mode_id } = &n.update {
+                } else if let SessionUpdate::CurrentModeUpdate {
+                    current_mode_id, ..
+                } = &n.update
+                {
+                    // A subagent's mode isn't the session's.
+                    if n.update.subagent(self.dialect).is_some() {
+                        return Ok(());
+                    }
                     // Until the turn has set its mode, the agent may
                     // report the one its session starts in, or a load's
                     // replay the ones from before. A mode the turn is
                     // already in is Grenadine's own `set_mode` echoed, and
                     // while a plan approval settles, the agent reports
                     // the steps to the mode the user approved it in.
+                    // A mode in which Grenadine asks less is only the
+                    // user's to pick, so requests, handoffs and feedback
+                    // go on by the mode from before.
+                    let followed = !self
+                        .dialect
+                        .backend()
+                        .only_user_picks(current_mode_id.as_str());
                     let changed = {
                         let mut m = self.mode.lock().unwrap();
                         let changed = self.mode_set
                             && m.settling.is_none()
-                            && current_mode_id != m.mode.as_str();
+                            && current_mode_id != m.agent.as_str();
                         if changed {
-                            m.mode = PermissionMode::new(current_mode_id.clone());
+                            m.agent = PermissionMode::new(current_mode_id.clone());
+                            if followed {
+                                m.mode = m.agent.clone();
+                            }
                         }
-                        changed.then(|| m.mode.clone())
+                        changed.then(|| m.agent.clone())
                     };
                     if let Some(mode) = changed {
                         // What the agent wrote before it switched comes
@@ -1084,7 +1116,9 @@ impl TurnCtx<'_, '_> {
                         for e in self.updates.flush() {
                             self.sink.event(e)?;
                         }
-                        set_turn_mode(self.state, self.id, &mode);
+                        if followed {
+                            set_turn_mode(self.state, self.id, &mode);
+                        }
                         self.sink.event(AgentEventKind::ModeChanged(mode))?;
                     }
                 } else if !self.loading {
@@ -1186,6 +1220,7 @@ pub async fn turn(
             session: None,
             mode: Arc::new(Mutex::new(TurnMode {
                 mode: t.mode.clone(),
+                agent: t.mode.clone(),
                 settling: None,
             })),
         };
@@ -1401,7 +1436,7 @@ async fn run_turn(
         if let Some(mode) = &answer.mode {
             // Set first: the agent may report the new mode before it
             // answers, and that's no change of its own.
-            ctx.mode.lock().unwrap().mode = mode.clone();
+            ctx.mode.lock().unwrap().pick(mode.clone());
             set_turn_mode(&state, id, mode);
             rpc.call_with(
                 "session/set_mode",
@@ -1666,7 +1701,7 @@ async fn permission(
     // the agent to, so their echoes match it.
     let mut m = turn_mode.lock().unwrap();
     set_turn_mode(&state, &id, &approved);
-    m.mode = approved;
+    m.pick(approved);
     acp.respond(&rpc_id, permission_outcome(option));
     // The agent applies the answered option first, so a follow-up
     // set_mode sent now lands after it. The turn sees its answer, which
@@ -2215,7 +2250,9 @@ mod tests {
             SessionUpdate::Other
         ));
         match update(r#"{"sessionUpdate":"current_mode_update","currentModeId":"default"}"#) {
-            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+            SessionUpdate::CurrentModeUpdate {
+                current_mode_id, ..
+            } => {
                 assert_eq!(current_mode_id, "default");
             }
             u => panic!("{u:?}"),

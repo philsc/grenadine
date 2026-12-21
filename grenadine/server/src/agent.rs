@@ -10883,6 +10883,51 @@ pub(crate) mod devin_tests {
         assert_eq!(outcome.as_deref(), Some("plan_accept_edits"));
     }
 
+    /// Neither Devin's own switch to bypass mode, in which handoffs start
+    /// without asking, nor a subagent's mode changes the mode the turn's
+    /// handoffs go by. Only Devin's own switch is in the transcript.
+    #[tokio::test]
+    async fn devins_own_bypass_and_a_subagents_mode_dont_change_the_turns() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let [exec_call, exec_request] = exec_asking(true);
+        let devin = fake(
+            dir.path(),
+            json!({
+                "session_id": "s",
+                "prompts": [{"steps": [
+                    {"update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "ask",
+                        "_meta": {"cognition.ai/subagent_context": {"parentAgentId": "sub-1"}},
+                    }},
+                    {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "bypass"}},
+                    exec_call,
+                    exec_request,
+                    {"end": "end_turn"},
+                ]}],
+            }),
+        );
+        let state = state_with_devin(&fx, dir.path(), devin);
+        let session = start(&state, &fx).await;
+        wait_for_approval(&state, &session.id).await;
+        let (mode, _) = turn_settings(&state, &session.id).unwrap();
+        assert_eq!(mode.as_str(), "accept-edits");
+        let changed: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ModeChanged(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changed, [PermissionMode::from("bypass")]);
+        allow(&state, &session.id);
+        wait_for_turns(&state, &session.id, 1).await;
+    }
+
     /// When Devin enters plan mode on its own, approving its plan takes
     /// the turn out of it again: feedback on a command denied after that
     /// goes on in the approved mode rather than back in planning.
@@ -12550,6 +12595,47 @@ mod antigravity_tests {
             .collect();
         assert_eq!(set, ["plan", "default"]);
         assert_eq!(modes_changed(&state, &session.id), ["default"]);
+    }
+
+    /// When agy enters plan mode on its own, the transcript says so, but
+    /// sandboxed commands go on asking: only the user's pick of plan mode
+    /// allows them. That also holds when agy returns to a plan mode it left.
+    #[tokio::test]
+    async fn an_antigravity_agent_cant_allow_itself_commands_with_plan_mode() {
+        for (picked, reported) in [
+            ("default", &["plan"][..]),
+            ("plan", &["default", "plan"][..]),
+        ] {
+            let fx = crate::git::tests::fixture();
+            let dir = tempfile::tempdir().unwrap();
+            let reset_in = json!({"CommandLine": "git reset --hard", "BypassSandbox": false});
+            let [r_start, r_done] = tool("cmd_reset", "run_command", reset_in.clone());
+            let mut steps: Vec<_> = reported.iter().map(|m| mode_update(m)).collect();
+            steps.extend([
+                r_start,
+                permission_step("cmd_reset", "run_command", reset_in),
+                r_done,
+                end(10),
+            ]);
+            let agy = fake(
+                dir.path(),
+                json!({"session_id": "agy-perm", "prompts": [{"steps": steps}]}),
+            );
+            let state = state_with_antigravity(&fx, dir.path(), agy);
+            let session = start(&state, &fx, picked, None).await;
+
+            wait_for_approval_id(&state, &session.id, "cmd_reset").await;
+            // What feedback on a denial and a handoff go by.
+            let (mode, _) = turn_settings(&state, &session.id).unwrap();
+            assert_eq!(mode.as_str(), "default");
+            assert_eq!(modes_changed(&state, &session.id), reported);
+            let allow = Decision {
+                allow: true,
+                ..Default::default()
+            };
+            assert!(approve(&state, &session.id, "cmd_reset", allow).unwrap());
+            wait_for_turns(&state, &session.id, 1).await;
+        }
     }
 
     /// The modes a `session/load` replays are from before the turn, which

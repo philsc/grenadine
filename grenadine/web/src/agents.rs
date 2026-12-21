@@ -1193,8 +1193,13 @@ fn mode_change_key(id: &str) -> String {
 /// agent to. The prompt a denial's feedback makes goes on in the agent's
 /// mode instead, so a page that first opens the session after it misses
 /// the change. An approved plan hides it too, since the agent goes on in
-/// the mode the user approved the plan in.
-fn agent_mode_change(events: &[Arc<AgentEvent>]) -> Option<(u64, PermissionMode)> {
+/// the mode the user approved the plan in. A switch to a mode that
+/// `AgentBackend::only_user_picks` is skipped, so the next prompt goes with
+/// the mode from before it.
+fn agent_mode_change(
+    backend: AgentBackend,
+    events: &[Arc<AgentEvent>],
+) -> Option<(u64, PermissionMode)> {
     let mut plan = None;
     let mut change = None;
     for e in events {
@@ -1208,7 +1213,7 @@ fn agent_mode_change(events: &[Arc<AgentEvent>]) -> Option<(u64, PermissionMode)
             AgentEventKind::ApprovalResolved {
                 id, allow: true, ..
             } if plan == Some(id) => change = None,
-            AgentEventKind::ModeChanged(m) => {
+            AgentEventKind::ModeChanged(m) if !backend.only_user_picks(m.as_str()) => {
                 if let Some(seq) = e.seq {
                     change = Some((seq, m));
                 }
@@ -1235,7 +1240,11 @@ fn follow_agent_mode(
     mode: RwSignal<PermissionMode>,
 ) {
     let (key, taken_key) = (mode_key(id), mode_change_key(id));
-    let change = Memo::new(move |_| events.with(|e| agent_mode_change(e)));
+    let change = Memo::new(move |_| {
+        backend
+            .get()
+            .and_then(|b| events.with(|e| agent_mode_change(b, e)))
+    });
     // Keeps the seq of the last change this view handled, so that it
     // handles each once, however often the session updates.
     Effect::new(move |handled: Option<Option<u64>>| {
@@ -6255,13 +6264,38 @@ mod tests {
             stored(5, AgentEventKind::Text("b".into())),
         ];
         assert_eq!(
-            agent_mode_change(&events),
+            agent_mode_change(AgentBackend::Devin, &events),
             Some((4, PermissionMode::from("accept-edits")))
         );
         // A prompt after it went with the user's mode.
         events.push(stored(6, AgentEventKind::Prompt("again".into())));
-        assert_eq!(agent_mode_change(&events), None);
-        assert_eq!(agent_mode_change(&[]), None);
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), None);
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &[]), None);
+    }
+
+    /// Only the user picks a mode in which Grenadine asks less, so the
+    /// picker stays on the mode from before the agent's switch to it.
+    #[test]
+    fn the_picker_skips_modes_only_the_user_picks() {
+        let changed = |seq: u64, m: &str| {
+            Arc::new(AgentEvent {
+                seq: Some(seq),
+                at: None,
+                kind: AgentEventKind::ModeChanged(PermissionMode::from(m)),
+            })
+        };
+        let devin = AgentBackend::Devin;
+        let agy = AgentBackend::Antigravity;
+        assert_eq!(agent_mode_change(devin, &[changed(1, "bypass")]), None);
+        assert_eq!(agent_mode_change(agy, &[changed(1, "plan")]), None);
+        // Devin's plan mode doesn't loosen anything.
+        let plan = Some((1, PermissionMode::plan()));
+        assert_eq!(agent_mode_change(devin, &[changed(1, "plan")]), plan);
+        // The change before it still counts.
+        assert_eq!(
+            agent_mode_change(agy, &[changed(1, "accept-edits"), changed(2, "plan")]),
+            Some((1, PermissionMode::from("accept-edits")))
+        );
     }
 
     #[test]
@@ -6299,13 +6333,13 @@ mod tests {
             stored(6, resolved("b", false)),
             stored(7, requested("c", "ExitPlanMode")),
         ];
-        assert_eq!(agent_mode_change(&events), plan);
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), plan);
         events.push(stored(8, resolved("c", true)));
-        assert_eq!(agent_mode_change(&events), None);
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), None);
         // A change after the approval is the agent's own again.
         events.push(stored(9, changed("default")));
         assert_eq!(
-            agent_mode_change(&events),
+            agent_mode_change(AgentBackend::Devin, &events),
             Some((9, PermissionMode::from("default")))
         );
     }
