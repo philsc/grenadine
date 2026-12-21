@@ -1188,8 +1188,10 @@ fn mode_change_key(id: &str) -> String {
 }
 
 /// The latest mode the agent switched to on its own since the last
-/// prompt, with its event's seq. A prompt after it was sent with a mode
-/// of the user's, which the turn switched the agent to.
+/// prompt, with its event's seq. A prompt after it hides it: the user's
+/// go with a mode they picked, which the turn switched the agent to. The
+/// prompt a denial's feedback makes goes on in the agent's mode instead,
+/// so a page that first opens the session after it misses the change.
 fn agent_mode_change(events: &[Arc<AgentEvent>]) -> Option<(u64, PermissionMode)> {
     events.iter().rev().find_map(|e| match &e.kind {
         AgentEventKind::Prompt(_) => Some(None),
@@ -1200,9 +1202,9 @@ fn agent_mode_change(events: &[Arc<AgentEvent>]) -> Option<(u64, PermissionMode)
 
 /// Has the session's picker follow the agent's own mode changes: each
 /// one newer than the last it took, and only to a mode the backend
-/// offers. Whether the page saw it happen or opens the session later, the
-/// next prompt then goes on in the agent's mode rather than switching it
-/// back.
+/// offers. Whether the page saw it happen or opens the session later, but
+/// before another prompt, the next prompt then goes on in the agent's mode
+/// rather than switching it back.
 fn follow_agent_mode(
     id: &str,
     backend: Signal<Option<AgentBackend>>,

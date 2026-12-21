@@ -1402,6 +1402,7 @@ async fn run_turn(
             // Set first: the agent may report the new mode before it
             // answers, and that's no change of its own.
             ctx.mode.lock().unwrap().mode = mode.clone();
+            set_turn_mode(&state, id, mode);
             rpc.call_with(
                 "session/set_mode",
                 json!({"sessionId": backend_session, "modeId": mode.as_str()}),
@@ -1664,6 +1665,7 @@ async fn permission(
     // in the approved mode, which the option or the follow-up switches
     // the agent to, so their echoes match it.
     let mut m = turn_mode.lock().unwrap();
+    set_turn_mode(&state, &id, &approved);
     m.mode = approved;
     acp.respond(&rpc_id, permission_outcome(option));
     // The agent applies the answered option first, so a follow-up
