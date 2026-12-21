@@ -11,6 +11,8 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
   Antigravity that has its models there. session/set_model is answered
   either way.
 - `load`: the updates session/load replays before it answers.
+- `start_mode`: the mode that session/new and session/load report with a
+  `current_mode_update` right after they answer.
 - `echo_mode`: when true, session/set_mode sends a `current_mode_update`
   with the new mode before it answers.
 - `gate`: session/new waits until this file exists, for up to 10 s.
@@ -108,6 +110,16 @@ def answer(id, result):
 def update(u):
     params = {"sessionId": scenario.get("session_id", ""), "update": u}
     send({"jsonrpc": "2.0", "method": "session/update", "params": params})
+
+
+def report_start_mode():
+    if "start_mode" in scenario:
+        update(
+            {
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": scenario["start_mode"],
+            }
+        )
 
 
 def config_options(listed):
@@ -216,10 +228,12 @@ for line in sys.stdin:
                 }
             ),
         )
+        report_start_mode()
     elif method == "session/load":
         for u in scenario.get("load", []):
             update(u)
         answer(id, session({"configOptions": config_options(False)}))
+        report_start_mode()
     elif method == "session/set_mode":
         mode = params.get("modeId")
         if scenario.get("echo_mode"):

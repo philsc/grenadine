@@ -1023,6 +1023,11 @@ struct TurnCtx<'a, 'b> {
     /// While a `session/load` replays the conversation, its updates are
     /// discarded.
     loading: bool,
+    /// Whether the agent has answered the turn's first
+    /// `session/set_mode`. The modes it reports before that are the ones
+    /// a `session/load` replays or the one its session starts in, not
+    /// changes of its own.
+    mode_set: bool,
     /// The agent's session id, once session/new or session/load has
     /// answered.
     session: Option<String>,
@@ -1057,14 +1062,15 @@ impl TurnCtx<'_, '_> {
                     names.dedup();
                     self.sink.commands(self.dialect.backend(), &names)?;
                 } else if let SessionUpdate::CurrentModeUpdate { current_mode_id } = &n.update {
-                    // A load's replay may report modes from before; the
-                    // turn sets its own right after. A mode the turn is
+                    // Until the turn has set its mode, the agent may
+                    // report the one its session starts in, or a load's
+                    // replay the ones from before. A mode the turn is
                     // already in is Grenadine's own `set_mode` echoed, and
                     // while a plan approval settles, the agent reports
                     // the steps to the mode the user approved it in.
                     let changed = {
                         let mut m = self.mode.lock().unwrap();
-                        let changed = !self.loading
+                        let changed = self.mode_set
                             && m.settling.is_none()
                             && current_mode_id != m.mode.as_str();
                         if changed {
@@ -1170,6 +1176,7 @@ pub async fn turn(
             updates: Updates::new(dialect),
             tasks: JoinSet::new(),
             loading: false,
+            mode_set: false,
             session: None,
             mode: Arc::new(Mutex::new(TurnMode {
                 mode: t.mode.clone(),
@@ -1301,6 +1308,7 @@ async fn run_turn(
         |acp, m| ctx.handle(acp, m),
     )
     .await?;
+    ctx.mode_set = true;
     if let Some(m) = t.model.as_deref().filter(|m| *m != "default") {
         let (method, params) = dialect.set_model(&backend_session, m);
         let result = rpc

@@ -12467,6 +12467,49 @@ mod antigravity_tests {
         assert!(modes_changed(&state, &session.id).is_empty());
     }
 
+    /// An agent may report the mode its session starts in before the turn
+    /// has set its own. Neither that nor the echo of the turn's mode after
+    /// it is a change of the agent's own, in a new session or a loaded one.
+    #[tokio::test]
+    async fn an_antigravity_sessions_starting_mode_is_no_change() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let [c_start, c_done] = tool("cmd_{turn}", "run_command", cmd_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "start_mode": "default",
+                "echo_mode": true,
+                "prompts": [{
+                    "mode": "plan",
+                    "steps": [
+                        c_start,
+                        permission_step("cmd_{turn}", "run_command", cmd_in),
+                        c_done,
+                        end(10),
+                    ],
+                }],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_turns(&state, &session.id, 1).await;
+        assert!(modes_changed(&state, &session.id).is_empty());
+
+        send(&state, &session.id, "again".into(), "plan".into(), None);
+        wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            requests(dir.path())
+                .iter()
+                .any(|(method, _)| method == "session/load")
+        );
+        assert!(modes_changed(&state, &session.id).is_empty());
+        // Both turns ran in plan mode, which allows sandboxed commands.
+        assert!(approvals_asked(&state, &session.id).is_empty());
+    }
+
     /// Outside `plan` mode, sandboxed `run_command` requests still prompt.
     #[tokio::test]
     async fn an_antigravity_default_turn_prompts_for_sandboxed_commands() {
