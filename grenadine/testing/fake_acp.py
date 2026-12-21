@@ -29,6 +29,7 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
     the reply is only logged.
   - `{"end": REASON}` answers the prompt with that stop reason, and with
     `"usage": U` its usage; the steps after it still run.
+  - `{"sleep": SECONDS}` waits before the next step.
   - `{"stderr": TEXT}` writes TEXT to stderr.
   - `{"exit": true}` exits without answering.
 
@@ -178,6 +179,8 @@ def run_steps():
                 result["usage"] = step["usage"]
             answer(prompt, result)
             prompt = None
+        elif "sleep" in step:
+            time.sleep(step["sleep"])
         elif "stderr" in step:
             sys.stderr.write(step["stderr"] + "\n")
             sys.stderr.flush()

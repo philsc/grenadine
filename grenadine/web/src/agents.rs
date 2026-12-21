@@ -3033,13 +3033,17 @@ pub fn AgentView(
             save_flag(&show_thinking_key(&id), show_thinking.get());
         }
     });
-    // Approving a plan also picks the mode the follow-ups go with.
-    let backend = Signal::derive(move || current.with(|s| s.as_ref().map(|s| s.backend)));
+    // A memo, so that the mode is only stored when it or the backend
+    // changes. Storing it on every update of the session would put a
+    // background tab's old mode over one that another tab just stored.
+    let backend: Signal<Option<AgentBackend>> =
+        Memo::new(move |_| current.with(|s| s.as_ref().map(|s| s.backend))).into();
     // A session the page didn't start itself, e.g. one an agent's handoff
     // started, takes the mode and model its draft started it with once
     // the session says which draft that was. The sidebar may get there
     // first.
     let draft = Memo::new(move |_| current.with(|s| s.as_ref().and_then(StartedFrom::of)));
+    // Approving a plan also picks the mode the follow-ups go with.
     let mode = mode_signal(&id, backend, draft);
     follow_agent_mode(&id, backend, events, mode);
     // The model the session last said it runs; the stream's is newer

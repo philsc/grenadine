@@ -468,6 +468,15 @@ def antigravity_scenario(tmp: Path) -> dict:
     }
     first = plan("plan", "# The plan\n\nDo the thing.\n")
     revised = plan("revised", "# The plan\n\nDo the thing in detail.\n")
+    switch_modes = [
+        text("Switching."),
+        update(
+            {
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": "accept-edits",
+            }
+        ),
+    ]
     return {
         "log": str(tmp / "agy_acp.log"),
         "session_id": "agy-test",
@@ -513,18 +522,10 @@ def antigravity_scenario(tmp: Path) -> dict:
                 "steps": [text("Did the thing."), end(3000)],
             },
             {
-                "match": "switch modes",
-                "steps": [
-                    text("Switching."),
-                    update(
-                        {
-                            "sessionUpdate": "current_mode_update",
-                            "currentModeId": "accept-edits",
-                        }
-                    ),
-                    end(500),
-                ],
+                "match": "switch modes, then work on",
+                "steps": [*switch_modes, {"sleep": 2}, end(500)],
             },
+            {"match": "switch modes", "steps": [*switch_modes, end(500)]},
             {
                 "mode": "plan",
                 "steps": [*first, text("Please reply to approve."), end(1000)],
@@ -6501,14 +6502,19 @@ class AgentTest(ServerTestCase):
                 };
             }"""
         )
-        self.page.get_by_label("Follow-up").fill("switch modes")
+        self.page.get_by_label("Follow-up").fill("switch modes, then work on")
         self.page.get_by_label("Follow-up").press("Enter")
         expect(transcript.locator(".mode-changed")).to_have_count(2)
         expect(pickers[0]).to_have_value("accept-edits")
         expect(pickers[1]).to_have_value("auto")
+        # The turn's end updates the session in the other tab too, which
+        # mustn't store that tab's old mode over the agent's.
+        expect(transcript.locator(".turn-end.muted")).to_have_count(2)
+        expect(other.locator(".agent-status-line .agent-status")).to_have_text("idle")
         other.evaluate("window.releaseFrames()")
         expect(other.locator(".transcript .mode-changed")).to_have_count(2)
         expect(pickers[1]).to_have_value("accept-edits")
+        expect(pickers[0]).to_have_value("accept-edits")
         self.delete_session()
 
     def test_general_session(self) -> None:
