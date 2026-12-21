@@ -287,7 +287,25 @@ fn words(text: &str) -> Vec<String> {
         }
         joining = open != 0;
     }
-    out
+    // A line that started with one of these would become a list item,
+    // quote, heading and so on, so each stays with the word before it.
+    let mut joined: Vec<String> = Vec::with_capacity(out.len());
+    for word in out {
+        match joined.last_mut() {
+            Some(last) if starts_block(&word) => {
+                last.push(' ');
+                last.push_str(&word);
+            }
+            _ => joined.push(word),
+        }
+    }
+    joined
+}
+
+/// Whether a line starting with `word` would start a block other than a
+/// paragraph.
+fn starts_block(word: &str) -> bool {
+    list_marker(&format!("{word} ")).is_some() || is_verbatim(word) || fence_marker(word).is_some()
 }
 
 #[cfg(test)]
@@ -478,6 +496,28 @@ Assisted-By: Claude"
         let lines: Vec<_> = out.lines().collect();
         assert_eq!(lines[1], "word  ");
         assert!(lines[2].starts_with("Second line"), "{out}");
+    }
+
+    /// A word that would make a list item, quote or heading at the start of
+    /// a line never starts one.
+    #[test]
+    fn never_starts_a_line_with_a_block_marker() {
+        for marker in [
+            "-", "+", "*", ">", "2.", "3)", "#12", "|", "<br>", "---", "```",
+        ] {
+            for pad in 0..8 {
+                let body = format!(
+                    "{}{} {marker} tail of the sentence goes on",
+                    "word ".repeat(13),
+                    "x".repeat(pad)
+                );
+                let out = reflow(&body, 72);
+                for line in out.lines().skip(1) {
+                    assert!(!starts_block(line.split(' ').next().unwrap()), "{out}");
+                }
+                assert_eq!(reflow(&out, 72), out);
+            }
+        }
     }
 
     #[test]
