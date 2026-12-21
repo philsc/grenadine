@@ -16,17 +16,22 @@ pub fn reflow(text: &str, width: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let trailers = trailers_start(&lines);
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<&str> = None;
-    let mut in_list = false;
+    // The block whose lines are all kept, up to the one that ends it.
+    let mut code: Option<CodeBlock> = None;
+    // The columns where the text of the open list items starts, outermost
+    // first.
+    let mut items: Vec<usize> = Vec::new();
+    // Whether the last line belongs to a paragraph or list item.
+    let mut in_paragraph = false;
     // Whether an HTML block started since the last blank line.
     let mut in_html = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if let Some(f) = fence {
+        if let Some(c) = code {
             out.push(line.to_owned());
-            if line.trim_start().starts_with(f) {
-                fence = None;
+            if c.ends_at(line) {
+                code = None;
             }
             i += 1;
             continue;
@@ -37,48 +42,52 @@ pub fn reflow(text: &str, width: usize) -> String {
             continue;
         }
         let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
         if trimmed.is_empty() {
             out.push(String::new());
+            in_paragraph = false;
             in_html = false;
             i += 1;
             continue;
         }
-        if let Some(f) = fence_marker(trimmed) {
-            fence = Some(f);
+        let blanks = line.len() - trimmed.len();
+        let indent = columns(&line[..blanks]);
+        items.retain(|text| *text <= indent);
+        // Indented code, which can't follow a paragraph's line directly.
+        if !in_paragraph && indent >= items.last().unwrap_or(&0) + 4 {
             out.push(line.to_owned());
             i += 1;
             continue;
         }
         let marker = list_marker(trimmed);
-        let html = if in_html {
-            trimmed.starts_with('<')
+        let text = trimmed[marker.unwrap_or(0)..].trim_start();
+        if let Some(m) = marker {
+            let pad = trimmed.len() - m - text.len();
+            // With more spaces than that, the item starts with code.
+            items.push(indent + m + if pad < 4 { pad } else { 0 });
+        }
+        let html = if in_html && marker.is_none() {
+            text.starts_with('<')
         } else {
-            starts_html_block(trimmed) || is_lone_tag(trimmed)
+            starts_html_block(text) || is_lone_tag(text)
         };
-        if marker.is_none() && (html || is_verbatim(trimmed) || (indent >= 4 && !in_list)) {
+        code = match fence_marker(text) {
+            Some((c, len)) => Some(CodeBlock::Fence(c, len)),
+            None if html && leaves_raw_tag_open(text) => Some(CodeBlock::RawTag),
+            None => None,
+        };
+        if code.is_some() || (marker.is_none() && (html || is_verbatim(trimmed))) {
             out.push(line.to_owned());
-            in_list = false;
+            in_paragraph = false;
             in_html |= html;
             i += 1;
             continue;
         }
         // A paragraph or list item: this line and the ones that continue
         // it, up to a blank line or the start of another block.
+        in_paragraph = true;
         let (prefix, hang) = match marker {
-            Some(m) => {
-                in_list = true;
-                let prefix = line[..indent + m].to_owned();
-                let hang = " ".repeat(prefix.chars().count());
-                (prefix, hang)
-            }
-            None => {
-                if indent == 0 {
-                    in_list = false;
-                }
-                let prefix = " ".repeat(indent);
-                (prefix.clone(), prefix)
-            }
+            Some(m) => (line[..blanks + m].to_owned(), " ".repeat(indent + m)),
+            None => (line[..blanks].to_owned(), " ".repeat(indent)),
         };
         let start = i;
         i += 1;
@@ -181,15 +190,46 @@ fn is_trailer(line: &str) -> bool {
     })
 }
 
-/// The fence that opens a fenced code block, if `trimmed` starts one.
-fn fence_marker(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else {
-        None
+/// A block whose lines are all code, blank ones included.
+#[derive(Clone, Copy)]
+enum CodeBlock {
+    /// Opened by a run of this character that's this long.
+    Fence(char, usize),
+    /// Opened by one of `RAW_TAGS`.
+    RawTag,
+}
+
+impl CodeBlock {
+    /// Whether `line` is the block's last. A fence ends at a run at least as
+    /// long as the one that opened it, with nothing after it.
+    fn ends_at(self, line: &str) -> bool {
+        match self {
+            CodeBlock::Fence(c, len) => {
+                let run = line.trim();
+                run.len() >= len && run.chars().all(|r| r == c)
+            }
+            CodeBlock::RawTag => closes_raw_tag(line),
+        }
     }
+}
+
+/// The character and length of the fence that opens a fenced code block, if
+/// `trimmed` starts one. With another backtick after a run of them, it's a
+/// code span instead.
+fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let c = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = trimmed.trim_start_matches(c);
+    let len = trimmed.len() - rest.len();
+    (len >= 3 && (c == '~' || !rest.contains('`'))).then_some((c, len))
+}
+
+/// The width of a line's leading whitespace, with tab stops every four
+/// columns as in CommonMark.
+fn columns(blanks: &str) -> usize {
+    blanks.chars().fold(0, |n, c| match c {
+        '\t' => n / 4 * 4 + 4,
+        _ => n + 1,
+    })
 }
 
 /// The length of the list marker `trimmed` starts with, the space after it
@@ -235,6 +275,36 @@ const BLOCK_TAGS: &[&str] = &[
     "script", "search", "section", "style", "summary", "table", "tbody", "td",
     "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul",
 ];
+
+/// The tags whose text is kept up to the closing tag, blank lines included,
+/// from CommonMark's HTML block condition 1.
+const RAW_TAGS: &[&str] = &["pre", "script", "style", "textarea"];
+
+/// Whether a line of an HTML block opens one of `RAW_TAGS` without closing
+/// it. Tags in a comment don't count.
+fn leaves_raw_tag_open(line: &str) -> bool {
+    if line.starts_with("<!") {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower
+        .match_indices('<')
+        .rfind(|(at, _)| {
+            RAW_TAGS.iter().any(|tag| {
+                lower[at + 1..]
+                    .strip_prefix(tag)
+                    .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '>']))
+            })
+        })
+        .is_some_and(|(at, _)| !closes_raw_tag(&lower[at..]))
+}
+
+fn closes_raw_tag(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    RAW_TAGS
+        .iter()
+        .any(|tag| lower.contains(&format!("</{tag}>")))
+}
 
 /// Whether a line starting with `text` would end the paragraph before it and
 /// start an HTML block: a block tag, a comment or a declaration, but not an
@@ -497,6 +567,66 @@ Assisted-By: Claude
 Co-authored-by: Someone With A Long Name <someone.with.a.long.name@example.com>"
         );
         assert_eq!(reflow(&body, 72), body);
+    }
+
+    /// Joining the lines of code would be silent, since the result fits.
+    #[test]
+    fn keeps_the_lines_of_code_blocks() {
+        let long = "arg ".repeat(20);
+        let code = format!("first line\n{long}\nlast line");
+        let indented = |by: &str| format!("{by}{}", code.replace('\n', &format!("\n{by}")));
+        for body in [
+            // Raw HTML, with a blank line, attributes, or inside other tags.
+            format!("<pre>\n{code}\n\n{code}\n</pre>"),
+            format!("Text.\n<PRE lang=\"sh\">{code}\n\n{code}</PRE>"),
+            format!("<details><pre>\n{code}\n\n{code}\n</pre></details>"),
+            format!("- <pre>\n{}\n  </pre>", indented("  ")),
+            format!("<textarea>\n{code}\n</textarea>"),
+            // Fences that only end at one that's long enough and bare.
+            format!("````\n```\n{code}\n```\n{code}\n````"),
+            format!("~~~~\n~~~\n{code}\n~~~~~"),
+            format!("```\n```sh\n{code}\n```"),
+            format!("- ```sh\n{}\n  ```", indented("  ")),
+            // Indented code, in list items too.
+            format!("- item\n\n{}", indented("      ")),
+            format!("- item\n\n{}\n\n{}", indented("      "), indented("      ")),
+            format!("10. item\n\n{}", indented("        ")),
+            format!("- item\n  - nested\n\n{}", indented("        ")),
+            format!("- item\n  - nested\n\n  Text.\n\n{}", indented("      ")),
+            format!("- item\n\n{}", indented("      - ")),
+            format!("- item\n\n{}", indented("\t\t")),
+            format!("Text.\n\n{}", indented("\t")),
+            format!("- item\n\nText.\n\n{}", indented("    ")),
+        ] {
+            assert_eq!(reflow(&body, 72), body);
+            // What comes after the block is still wrapped.
+            let out = reflow(&format!("{body}\n\nMore {long}"), 72);
+            let more = out.strip_prefix(&format!("{body}\n\n"));
+            assert!(more.is_some_and(fits), "{out}");
+        }
+    }
+
+    /// Paragraphs of list items aren't code, however deep the item is.
+    #[test]
+    fn wraps_paragraphs_in_list_items() {
+        let long = "word ".repeat(20);
+        for lead in [
+            "- item\n\n  ",
+            "- item\n\n    ",
+            "-   item\n\n       ",
+            "1. item\n\n    ",
+            "- item\n  - nested\n\n    ",
+            "- item\n    - nested\n\n        ",
+            "- item\n\n  - nested ",
+            "- item\n\n\t",
+            "- item\n  ```\n  code\n  ```\n  ",
+            "```code``` ",
+            "<pre>code</pre>\n",
+        ] {
+            let out = reflow(&format!("{lead}{long}"), 72);
+            assert!(fits(&out), "{out}");
+            assert_eq!(reflow(&out, 72), out);
+        }
     }
 
     #[test]
