@@ -3716,6 +3716,13 @@ pub(crate) mod tests {
     /// and every mutation with success, recording each request's query
     /// and variables.
     pub(crate) async fn stub_github(node: serde_json::Value) -> (String, Requests) {
+        stub_changing_github(Arc::new(std::sync::Mutex::new(node))).await
+    }
+
+    /// Like `stub_github`, with a node the test can change.
+    pub(crate) async fn stub_changing_github(
+        node: Arc<std::sync::Mutex<serde_json::Value>>,
+    ) -> (String, Requests) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = seen.clone();
         let app = Router::new().route(
@@ -3732,7 +3739,7 @@ pub(crate) mod tests {
                     let data = if query.trim_start().starts_with("mutation") {
                         serde_json::json!({ "updatePullRequest": { "clientMutationId": null } })
                     } else {
-                        serde_json::json!({ "repository": { "pullRequest": node } })
+                        serde_json::json!({ "repository": { "pullRequest": *node.lock().unwrap() } })
                     };
                     Json(serde_json::json!({ "data": data }))
                 }

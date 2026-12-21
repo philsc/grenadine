@@ -717,7 +717,8 @@ async fn manage_prs(
 
 /// Changes the title or description of the pull request `args.pr`, the
 /// description rewrapped for GitHub's squash merge. The user is asked
-/// first unless the session manages the pull request.
+/// first unless the session manages the pull request, and the edit is
+/// refused if the text it replaces changed while they were asked.
 async fn edit_pr(
     state: &Arc<State>,
     session: &AgentSession,
@@ -757,10 +758,15 @@ async fn edit_pr(
     if title == Some("") {
         bail!("`title` is empty");
     }
+    let key = PrKey {
+        repo: session.repo.clone(),
+        number,
+    };
     let managed = agent::landed_prs(session)
         .iter()
         .any(|pr| pr.number == number);
     if !managed {
+        let before = state.github.pr_node(&key, "title body").await?;
         let mut input = json!({"pr": number});
         if let Some(title) = title {
             input["title"] = title.into();
@@ -779,11 +785,20 @@ async fn edit_pr(
             }) => bail!("The user didn't allow editing #{number}: {why}"),
             _ => bail!("The user didn't allow editing #{number}."),
         }
+        // The card may have been open for long.
+        let now = state.github.pr_node(&key, "title body").await?;
+        for (edited, field, what) in [
+            (title.is_some(), "title", "title"),
+            (body.is_some(), "body", "description"),
+        ] {
+            if edited && before[field] != now[field] {
+                bail!(
+                    "The {what} of #{number} changed while the user was asked, so nothing \
+                     was edited. Read it again and call edit_pr with the change made to it."
+                );
+            }
+        }
     }
-    let key = PrKey {
-        repo: session.repo.clone(),
-        number,
-    };
     state
         .github
         .update_pr_text(&key, title, body.as_deref())
@@ -1902,7 +1917,15 @@ mod tests {
     async fn edit_pr_state(
         f: impl FnOnce(&mut AgentSession),
     ) -> (Arc<State>, crate::api::tests::Requests) {
-        let (api, seen) = crate::api::tests::stub_github(json!({"id": "PR"})).await;
+        edit_pr_state_with(Arc::new(std::sync::Mutex::new(json!({"id": "PR"}))), f).await
+    }
+
+    /// Like `edit_pr_state`, with GitHub describing the PRs as `node`.
+    async fn edit_pr_state_with(
+        node: Arc<std::sync::Mutex<Value>>,
+        f: impl FnOnce(&mut AgentSession),
+    ) -> (Arc<State>, crate::api::tests::Requests) {
+        let (api, seen) = crate::api::tests::stub_changing_github(node).await;
         let state = crate::api::tests::edit_state(&api);
         let mut session = AgentSession {
             status: AgentStatus::Running,
@@ -2008,6 +2031,45 @@ mod tests {
             }
         }
         assert_eq!(edits(&seen).len(), 1);
+    }
+
+    /// Allowing an edit doesn't overwrite a title or description that
+    /// changed while the card was open; a change to the other one is fine.
+    #[tokio::test]
+    async fn edit_pr_keeps_changes_made_while_asking() {
+        let node = Arc::new(std::sync::Mutex::new(
+            json!({"id": "PR", "title": "Old", "body": "Old."}),
+        ));
+        let (state, seen) = edit_pr_state_with(node.clone(), |_| {}).await;
+        for (n, (args, refused)) in [
+            (json!({"pr": 9, "body": "Mine."}), true),
+            (json!({"pr": 9, "title": "Mine"}), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_task = tokio::spawn({
+                let state = state.clone();
+                async move { tool(&state, "edit_pr", args).await }
+            });
+            let ids = requested_ids(&state, n + 1).await;
+            node.lock().unwrap()["body"] = format!("Theirs {n}.").into();
+            let decision = Decision {
+                allow: true,
+                ..Decision::default()
+            };
+            assert!(agent::approve(&state, ID, &ids[n], decision).unwrap());
+            let (text, failed) = call_task.await.unwrap();
+            assert_eq!(failed, refused, "{text}");
+            if refused {
+                assert!(text.starts_with("The description of #9 changed"), "{text}");
+                assert!(edits(&seen).is_empty());
+            }
+        }
+        assert_eq!(
+            edits(&seen),
+            [json!({"pullRequestId": "PR", "title": "Mine"})]
+        );
     }
 
     #[tokio::test]

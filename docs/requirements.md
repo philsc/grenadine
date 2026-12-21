@@ -793,13 +793,16 @@ so it holds with no page open.
 **AGENT-PR-EDIT-1.** Agents must be able to change a PR's title and
 description with `edit_pr`. It must rewrap the description's paragraphs
 and list items that have a line over 72 columns, keep the trailers at the
-end as they are, and name the other lines that stay longer.
+end as they are, and name the other lines that stay longer. A last
+paragraph that may be prose rather than trailers, such as one starting
+with "Note: ", may be kept too, but then its long lines must be named.
 _Why:_ GitHub's squash merge breaks lines over 72 columns without joining
 the rest, which leaves one-word lines in the commit message.
 
 **AGENT-PR-EDIT-2.** `edit_pr` must ask the user before it changes a PR
-the session doesn't manage, showing the new text. Unattended reviews must
-be refused.
+the session doesn't manage, showing the new text. If the title or
+description it replaces changed on GitHub while the user was asked, the
+edit must be refused. Unattended reviews must be refused.
 
 **AGENT-STACK-LEASE-1.** The first push of each PR a session took over
 must only go through while the PR's branch is still at the head

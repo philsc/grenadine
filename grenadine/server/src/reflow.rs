@@ -106,22 +106,32 @@ pub fn reflow(text: &str, width: usize) -> String {
     s
 }
 
-/// The lines of `text` over `width` chars, leaving out the trailers. After
-/// `reflow` those are the ones it can't break, such as code and URLs.
+/// The lines of `text` over `width` chars, leaving out the clear trailers.
+/// After `reflow` those are the ones it can't break, such as code and URLs,
+/// and the ones it left alone since they may be trailers, such as a last
+/// paragraph that starts with "Note: ".
 pub fn overlong(text: &str, width: usize) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();
-    lines[..trailers_start(&lines)]
-        .iter()
-        .copied()
-        .filter(|l| l.chars().count() > width)
-        .collect()
+    let trailers = trailers_start(&lines);
+    // Whether the trailer that an indented line continues is a clear one.
+    let mut clear = false;
+    let mut out = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        if i >= trailers && !line.starts_with([' ', '\t']) {
+            clear = is_clear_trailer(line);
+        }
+        if !clear && line.chars().count() > width {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// Where the trailers at the end of `lines` start: the last paragraph, when
 /// another paragraph comes before it, it starts with a `Token: value`
 /// trailer and every other line is one too, continues one by being
-/// indented, or is git's "(cherry picked from commit ...)".
-/// `lines.len()` when there are none.
+/// indented without being a list item, or is git's "(cherry picked from
+/// commit ...)". `lines.len()` when there are none.
 fn trailers_start(lines: &[&str]) -> usize {
     let end = lines
         .iter()
@@ -133,13 +143,25 @@ fn trailers_start(lines: &[&str]) -> usize {
     let last = &lines[blank + 1..end];
     let has_body = lines[..blank].iter().any(|l| !l.trim().is_empty());
     let belongs = |l: &str| {
-        is_trailer(l) || l.starts_with([' ', '\t']) || l.starts_with("(cherry picked from commit ")
+        is_trailer(l)
+            || (l.starts_with([' ', '\t']) && list_marker(l.trim_start()).is_none())
+            || l.starts_with(CHERRY_PICK)
     };
     if has_body && last.first().is_some_and(|l| is_trailer(l)) && last.iter().all(|l| belongs(l)) {
         blank + 1
     } else {
         lines.len()
     }
+}
+
+/// How the line starts that `git cherry-pick -x` adds.
+const CHERRY_PICK: &str = "(cherry picked from commit ";
+
+/// Whether a line of the trailers can't be prose such as "Note: ...": its
+/// token has a hyphen, as in "Reviewed-by", or it's git's cherry-pick line.
+fn is_clear_trailer(line: &str) -> bool {
+    line.starts_with(CHERRY_PICK)
+        || (is_trailer(line) && line.split(':').next().is_some_and(|t| t.contains('-')))
 }
 
 fn is_trailer(line: &str) -> bool {
@@ -387,6 +409,25 @@ Assisted-By: Claude"
         );
         assert_eq!(reflow(&body, 72), body);
         assert!(overlong(&body, 72).is_empty());
+    }
+
+    /// A last paragraph that may be trailers isn't wrapped, but its long
+    /// lines are named.
+    #[test]
+    fn finds_long_lines_that_only_look_like_trailers() {
+        let long = "word ".repeat(20);
+        let note = format!("Note: {long}");
+        let more = format!("  more {long}");
+        let body = format!("Text.\n\n{note}\n{more}\nReviewed-by: {long}\n  and {long}");
+        assert_eq!(reflow(&body, 72), body);
+        assert_eq!(overlong(&body, 72), [note.as_str(), more.as_str()]);
+    }
+
+    #[test]
+    fn wraps_a_last_paragraph_with_a_nested_list() {
+        let long = "word ".repeat(20);
+        let body = format!("Text.\n\nFollow-ups: {long}\n  - an item {long}");
+        assert!(fits(&reflow(&body, 72)));
     }
 
     #[test]
