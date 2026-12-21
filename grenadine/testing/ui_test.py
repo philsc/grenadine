@@ -6471,6 +6471,46 @@ class AgentTest(ServerTestCase):
         expect(picker).to_have_value("auto")
         self.delete_session()
 
+    def test_every_tab_follows_the_agents_mode_change(self) -> None:
+        # The tabs of a context share their local storage.
+        context = self.browser.new_context()
+        self.addCleanup(context.close)
+        self.page = context.new_page()
+        transcript = self.start_antigravity_session("Plan first", "switch modes")
+        expect(transcript.locator(".turn-end.muted")).to_have_count(1)
+        other = context.new_page()
+        other.goto(self.page.url)
+        # With both tabs open and on another mode, the agent switches again.
+        tabs = [self.page, other]
+        pickers = [t.locator(".composer").get_by_label("Permissions") for t in tabs]
+        for tab, picker in zip(tabs, pickers, strict=True):
+            expect(tab.locator(".transcript .mode-changed")).to_have_count(1)
+            expect(picker).to_have_value("accept-edits")
+        for picker in pickers:
+            picker.select_option(label="Auto")
+        # The other tab is in the background, where a browser holds back
+        # animation frames, so it sees the change after this one took it.
+        other.evaluate(
+            """() => {
+                const request = window.requestAnimationFrame.bind(window);
+                const held = [];
+                window.requestAnimationFrame = (f) => held.push(f);
+                window.releaseFrames = () => {
+                    window.requestAnimationFrame = request;
+                    held.forEach((f) => request(f));
+                };
+            }"""
+        )
+        self.page.get_by_label("Follow-up").fill("switch modes")
+        self.page.get_by_label("Follow-up").press("Enter")
+        expect(transcript.locator(".mode-changed")).to_have_count(2)
+        expect(pickers[0]).to_have_value("accept-edits")
+        expect(pickers[1]).to_have_value("auto")
+        other.evaluate("window.releaseFrames()")
+        expect(other.locator(".transcript .mode-changed")).to_have_count(2)
+        expect(pickers[1]).to_have_value("accept-edits")
+        self.delete_session()
+
     def test_general_session(self) -> None:
         self.page.set_viewport_size({"width": 1800, "height": 900})
         self.page.goto(self.url + "#/agents")
