@@ -34,7 +34,7 @@ use tokio::task::JoinSet;
 
 use crate::agent::{
     Budget, Decision, JobSpec, JobTools, Stopper, Turn, TurnSink, await_approval,
-    await_approval_of, backend_command, queue_next, stderr_tail,
+    await_approval_of, backend_command, queue_next, set_turn_mode, stderr_tail,
 };
 use crate::mcp::ALLOWED_TOOLS;
 use crate::sync::State;
@@ -1079,6 +1079,12 @@ impl TurnCtx<'_, '_> {
                         changed.then(|| m.mode.clone())
                     };
                     if let Some(mode) = changed {
+                        // What the agent wrote before it switched comes
+                        // first in the transcript.
+                        for e in self.updates.flush() {
+                            self.sink.event(e)?;
+                        }
+                        set_turn_mode(self.state, self.id, &mode);
                         self.sink.event(AgentEventKind::ModeChanged(mode))?;
                     }
                 } else if !self.loading {

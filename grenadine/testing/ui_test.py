@@ -6456,6 +6456,12 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".mode-changed")).to_have_text(
             "Antigravity switched to Accept edits."
         )
+        # What the agent wrote before it switched stays above that.
+        expect(
+            transcript.locator(".turn-text, .mode-changed").filter(
+                has_text=re.compile("Switching|switched")
+            )
+        ).to_have_text(["Switching.", "Antigravity switched to Accept edits."])
         expect(picker).to_have_value("accept-edits")
         # A mode picked after it sticks, even when the page opens the
         # session again.

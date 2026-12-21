@@ -593,7 +593,8 @@ struct Live {
     /// Permission requests by tool use ID.
     pending: HashMap<String, PendingRequest>,
     /// The mode and model the running turn goes with, for follow-ups a
-    /// denied request queues.
+    /// denied request queues and for handoffs. The mode follows the
+    /// agent's own changes.
     turn: Option<(PermissionMode, Option<String>)>,
     /// The wrap-up in progress, if any.
     wrap_up: Option<Pending>,
@@ -2735,6 +2736,16 @@ impl Drop for Landing {
 /// between turns.
 pub fn turn_settings(state: &State, id: &str) -> Option<(PermissionMode, Option<String>)> {
     state.agents.with_live(id, |l| l.turn.clone())
+}
+
+/// Makes the running turn go on in `mode`, which its agent switched to
+/// on its own; between turns there's nothing to change.
+pub fn set_turn_mode(state: &State, id: &str, mode: &PermissionMode) {
+    state.agents.with_live(id, |l| {
+        if let Some((turn_mode, _)) = &mut l.turn {
+            *turn_mode = mode.clone();
+        }
+    });
 }
 
 /// The sessions a restart of the server would interrupt: those running a
@@ -12378,8 +12389,10 @@ mod antigravity_tests {
     }
 
     /// When agy leaves plan mode on its own, the turn follows it: sandboxed
-    /// commands ask again, and the transcript says so. A report of the mode
-    /// the turn is already in is only an echo and isn't recorded.
+    /// commands ask again, and the transcript says so, after what agy wrote
+    /// before. Feedback on a denied command goes on in agy's mode too. A
+    /// report of the mode the turn is already in is only an echo and isn't
+    /// recorded.
     #[tokio::test]
     async fn an_antigravity_turn_follows_the_agents_own_mode_changes() {
         let fx = crate::git::tests::fixture();
@@ -12392,21 +12405,26 @@ mod antigravity_tests {
             dir.path(),
             json!({
                 "session_id": "agy-perm",
-                "prompts": [{
-                    "mode": "plan",
-                    "steps": [
-                        mode_update("plan"),
-                        b_start,
-                        permission_step("cmd_before", "run_command", before_in),
-                        b_done,
-                        mode_update("default"),
-                        a_start,
-                        permission_step("cmd_after", "run_command", after_in),
-                        a_done,
-                        chunk("done"),
-                        end(10),
-                    ],
-                }],
+                "prompts": [
+                    {"match": "Use git log", "steps": [chunk("ok"), end(20)]},
+                    {
+                        "mode": "plan",
+                        "steps": [
+                            mode_update("plan"),
+                            b_start,
+                            permission_step("cmd_before", "run_command", before_in),
+                            b_done,
+                            chunk("one"),
+                            mode_update("default"),
+                            chunk("two"),
+                            a_start,
+                            permission_step("cmd_after", "run_command", after_in),
+                            a_done,
+                            chunk("done"),
+                            end(10),
+                        ],
+                    },
+                ],
             }),
         );
         let state = state_with_antigravity(&fx, dir.path(), agy);
@@ -12414,13 +12432,37 @@ mod antigravity_tests {
 
         wait_for_approval_id(&state, &session.id, "cmd_after").await;
         assert_eq!(approvals_asked(&state, &session.id), ["cmd_after"]);
-        assert_eq!(modes_changed(&state, &session.id), ["default"]);
-        let allow = Decision {
-            allow: true,
+        let written: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::Text(t) => Some(t),
+                AgentEventKind::ModeChanged(m) => Some(format!("switched to {}", m.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, ["one", "switched to default", "two"]);
+        // What a handoff goes by.
+        let (mode, _) = turn_settings(&state, &session.id).unwrap();
+        assert_eq!(mode.as_str(), "default");
+
+        let deny = Decision {
+            allow: false,
+            message: Some("Use git log".into()),
             ..Default::default()
         };
-        assert!(approve(&state, &session.id, "cmd_after", allow).unwrap());
-        wait_for_turns(&state, &session.id, 1).await;
+        assert!(approve(&state, &session.id, "cmd_after", deny).unwrap());
+        wait_for_turns(&state, &session.id, 2).await;
+        assert_eq!(prompts(dir.path()), ["hi", "Use git log"]);
+        // The feedback's turn doesn't switch agy back to plan mode.
+        let set: Vec<_> = requests(dir.path())
+            .into_iter()
+            .filter(|(method, _)| method == "session/set_mode")
+            .map(|(_, params)| params["modeId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(set, ["plan", "default"]);
         assert_eq!(modes_changed(&state, &session.id), ["default"]);
     }
 
