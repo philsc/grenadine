@@ -379,12 +379,12 @@ def devin_scenario(tmp: Path) -> dict:
 def antigravity_scenario(tmp: Path) -> dict:
     """What the fake `agy acp` (//grenadine/testing:fake_acp) plays, in the
     shapes `agy acp` 1.5 sends: a turn that asks to run a command, a
-    question when the prompt asks for one, and in plan mode a plan written
-    as an artifact, after which the prompt ends. Feedback gets another
-    plan, and an approval the work. Every prompt's answer says what it
-    took in tokens. The background jobs of an Antigravity session get a
-    summary, no cleanup items and no stale ones. It logs what grenadine
-    sends to `agy_acp.log` in `tmp`."""
+    question or a switch to accept-edits when the prompt asks for one, and
+    in plan mode a plan written as an artifact, after which the prompt
+    ends. Feedback gets another plan, and an approval the work. Every
+    prompt's answer says what it took in tokens. The background jobs of an
+    Antigravity session get a summary, no cleanup items and no stale ones.
+    It logs what grenadine sends to `agy_acp.log` in `tmp`."""
 
     def update(u: dict) -> dict:
         return {"update": u}
@@ -468,6 +468,15 @@ def antigravity_scenario(tmp: Path) -> dict:
     }
     first = plan("plan", "# The plan\n\nDo the thing.\n")
     revised = plan("revised", "# The plan\n\nDo the thing in detail.\n")
+    switch_modes = [
+        text("Switching."),
+        update(
+            {
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": "accept-edits",
+            }
+        ),
+    ]
     return {
         "log": str(tmp / "agy_acp.log"),
         "session_id": "agy-test",
@@ -512,6 +521,11 @@ def antigravity_scenario(tmp: Path) -> dict:
                 "match": "I approve the plan",
                 "steps": [text("Did the thing."), end(3000)],
             },
+            {
+                "match": "switch modes, then work on",
+                "steps": [*switch_modes, {"sleep": 2}, end(500)],
+            },
+            {"match": "switch modes", "steps": [*switch_modes, end(500)]},
             {
                 "mode": "plan",
                 "steps": [*first, text("Please reply to approve."), end(1000)],
@@ -6433,6 +6447,74 @@ class AgentTest(ServerTestCase):
         expect(
             self.page.locator(".composer").get_by_label("Permissions")
         ).to_have_value("accept-edits")
+        self.delete_session()
+
+    def test_antigravity_switches_modes_on_its_own(self) -> None:
+        transcript = self.start_antigravity_session("Plan first", "switch modes")
+        picker = self.page.locator(".composer").get_by_label("Permissions")
+        # The transcript says the agent left plan mode, and the composer
+        # goes on in the agent's mode rather than switching it back.
+        expect(transcript.locator(".mode-changed")).to_have_text(
+            "Antigravity switched to Accept edits."
+        )
+        # What the agent wrote before it switched stays above that.
+        expect(
+            transcript.locator(".turn-text, .mode-changed").filter(
+                has_text=re.compile("Switching|switched")
+            )
+        ).to_have_text(["Switching.", "Antigravity switched to Accept edits."])
+        expect(picker).to_have_value("accept-edits")
+        # A mode picked after it sticks, even when the page opens the
+        # session again.
+        picker.select_option(label="Auto")
+        self.page.reload()
+        expect(transcript.locator(".mode-changed")).to_have_count(1)
+        expect(picker).to_have_value("auto")
+        self.delete_session()
+
+    def test_every_tab_follows_the_agents_mode_change(self) -> None:
+        # The tabs of a context share their local storage.
+        context = self.browser.new_context()
+        self.addCleanup(context.close)
+        self.page = context.new_page()
+        transcript = self.start_antigravity_session("Plan first", "switch modes")
+        expect(transcript.locator(".turn-end.muted")).to_have_count(1)
+        other = context.new_page()
+        other.goto(self.page.url)
+        # With both tabs open and on another mode, the agent switches again.
+        tabs = [self.page, other]
+        pickers = [t.locator(".composer").get_by_label("Permissions") for t in tabs]
+        for tab, picker in zip(tabs, pickers, strict=True):
+            expect(tab.locator(".transcript .mode-changed")).to_have_count(1)
+            expect(picker).to_have_value("accept-edits")
+        for picker in pickers:
+            picker.select_option(label="Auto")
+        # The other tab is in the background, where a browser holds back
+        # animation frames, so it sees the change after this one took it.
+        other.evaluate(
+            """() => {
+                const request = window.requestAnimationFrame.bind(window);
+                const held = [];
+                window.requestAnimationFrame = (f) => held.push(f);
+                window.releaseFrames = () => {
+                    window.requestAnimationFrame = request;
+                    held.forEach((f) => request(f));
+                };
+            }"""
+        )
+        self.page.get_by_label("Follow-up").fill("switch modes, then work on")
+        self.page.get_by_label("Follow-up").press("Enter")
+        expect(transcript.locator(".mode-changed")).to_have_count(2)
+        expect(pickers[0]).to_have_value("accept-edits")
+        expect(pickers[1]).to_have_value("auto")
+        # The turn's end updates the session in the other tab too, which
+        # mustn't store that tab's old mode over the agent's.
+        expect(transcript.locator(".turn-end.muted")).to_have_count(2)
+        expect(other.locator(".agent-status-line .agent-status")).to_have_text("idle")
+        other.evaluate("window.releaseFrames()")
+        expect(other.locator(".transcript .mode-changed")).to_have_count(2)
+        expect(pickers[1]).to_have_value("accept-edits")
+        expect(pickers[0]).to_have_value("accept-edits")
         self.delete_session()
 
     def test_general_session(self) -> None:

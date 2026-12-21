@@ -593,7 +593,8 @@ struct Live {
     /// Permission requests by tool use ID.
     pending: HashMap<String, PendingRequest>,
     /// The mode and model the running turn goes with, for follow-ups a
-    /// denied request queues.
+    /// denied request queues and for handoffs. The mode follows the
+    /// agent's own changes.
     turn: Option<(PermissionMode, Option<String>)>,
     /// The wrap-up in progress, if any.
     wrap_up: Option<Pending>,
@@ -2735,6 +2736,17 @@ impl Drop for Landing {
 /// between turns.
 pub fn turn_settings(state: &State, id: &str) -> Option<(PermissionMode, Option<String>)> {
     state.agents.with_live(id, |l| l.turn.clone())
+}
+
+/// Makes the running turn go on in `mode`, which its agent switched to
+/// on its own or the user approved its plan in; between turns there's
+/// nothing to change.
+pub fn set_turn_mode(state: &State, id: &str, mode: &PermissionMode) {
+    state.agents.with_live(id, |l| {
+        if let Some((turn_mode, _)) = &mut l.turn {
+            *turn_mode = mode.clone();
+        }
+    });
 }
 
 /// The sessions a restart of the server would interrupt: those running a
@@ -10692,6 +10704,31 @@ pub(crate) mod devin_tests {
         ]
     }
 
+    /// The steps that ask the user to approve a plan, and wait for the
+    /// answer.
+    fn plan_asking() -> [Value; 2] {
+        [
+            json!({"update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "exit_plan_mode:0#p",
+                "rawInput": {"plan": "the plan"},
+                "_meta": {"cognition.ai/inferenceToolName": "exit_plan_mode"},
+            }}),
+            json!({
+                "request": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {"toolCallId": "exit_plan_mode:0#p"},
+                    "options": [
+                        {"optionId": "plan_accept_edits", "name": "Accept edits", "kind": "allow_once"},
+                        {"optionId": "plan_bypass", "name": "Bypass", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Keep planning", "kind": "reject_once"},
+                    ],
+                },
+            }),
+        ]
+    }
+
     /// A scenario whose prompts take `steps`; resuming the session
     /// replays an answer.
     fn scenario(session: &str, steps: Vec<Value>) -> Value {
@@ -10778,6 +10815,189 @@ pub(crate) mod devin_tests {
             ..Default::default()
         };
         assert!(approve(state, id, "exec:0#t", decision).unwrap());
+    }
+
+    /// The modes Devin reports while it applies an approved plan, on the
+    /// way to the mode the user approved it in, are the user's change,
+    /// not one of Devin's own: the transcript doesn't record them.
+    #[tokio::test]
+    async fn an_approved_plans_mode_reports_are_no_change_of_devins_own() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let [plan_call, plan_request] = plan_asking();
+        let devin = fake(
+            dir.path(),
+            json!({
+                "session_id": "s",
+                "echo_mode": true,
+                "prompts": [{"steps": [
+                    plan_call,
+                    plan_request,
+                    // Devin applying `plan_accept_edits`.
+                    {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+                    chunk("done"),
+                    {"end": "end_turn"},
+                ]}],
+            }),
+        );
+        let state = state_with_devin(&fx, dir.path(), devin);
+        let session = create(
+            &state,
+            NewAgent {
+                terminal_only: false,
+                backend: AgentBackend::Devin,
+                repo: fx.clone.slug.clone(),
+                pr: None,
+                prompt: "hi".into(),
+                permission_mode: "plan".into(),
+                model: None,
+                images: Vec::new(),
+                attachments: Vec::new(),
+                draft: None,
+            },
+        )
+        .await
+        .unwrap();
+        wait_for_approval(&state, &session.id).await;
+        let decision = Decision {
+            allow: true,
+            mode: Some(PermissionMode::from("smart")),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "exit_plan_mode:0#p", decision).unwrap());
+        wait_for_turns(&state, &session.id, 1).await;
+        wait_for_method(dir.path(), "session/set_mode").await;
+        let changed: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.kind, AgentEventKind::ModeChanged(_)))
+            .collect();
+        assert!(changed.is_empty(), "{changed:?}");
+        let outcome = fake_log(dir.path()).into_iter().find_map(|m| {
+            m["result"]["outcome"]["optionId"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        assert_eq!(outcome.as_deref(), Some("plan_accept_edits"));
+    }
+
+    /// Neither Devin's own switch to bypass mode, in which handoffs start
+    /// without asking, nor a subagent's mode changes the mode the turn's
+    /// handoffs go by. Only Devin's own switch is in the transcript.
+    #[tokio::test]
+    async fn devins_own_bypass_and_a_subagents_mode_dont_change_the_turns() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let [exec_call, exec_request] = exec_asking(true);
+        let devin = fake(
+            dir.path(),
+            json!({
+                "session_id": "s",
+                "prompts": [{"steps": [
+                    {"update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "ask",
+                        "_meta": {"cognition.ai/subagent_context": {"parentAgentId": "sub-1"}},
+                    }},
+                    {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "bypass"}},
+                    exec_call,
+                    exec_request,
+                    {"end": "end_turn"},
+                ]}],
+            }),
+        );
+        let state = state_with_devin(&fx, dir.path(), devin);
+        let session = start(&state, &fx).await;
+        wait_for_approval(&state, &session.id).await;
+        let (mode, _) = turn_settings(&state, &session.id).unwrap();
+        assert_eq!(mode.as_str(), "accept-edits");
+        let changed: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ModeChanged(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changed, [PermissionMode::from("bypass")]);
+        allow(&state, &session.id);
+        wait_for_turns(&state, &session.id, 1).await;
+    }
+
+    /// When Devin enters plan mode on its own, approving its plan takes
+    /// the turn out of it again: feedback on a command denied after that
+    /// goes on in the approved mode rather than back in planning.
+    #[tokio::test]
+    async fn feedback_after_devins_own_plan_goes_on_in_the_approved_mode() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let [plan_call, plan_request] = plan_asking();
+        let [exec_call, exec_request] = exec_asking(true);
+        let devin = fake(
+            dir.path(),
+            json!({
+                "session_id": "s",
+                "echo_mode": true,
+                "prompts": [
+                    {"match": "Use git log", "steps": [chunk("ok"), {"end": "end_turn"}]},
+                    {"steps": [
+                        {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"}},
+                        plan_call,
+                        plan_request,
+                        exec_call,
+                        exec_request,
+                        chunk("done"),
+                        {"end": "end_turn"},
+                    ]},
+                ],
+            }),
+        );
+        let state = state_with_devin(&fx, dir.path(), devin);
+        let session = start(&state, &fx).await;
+        let turn_mode = || {
+            let (mode, _) = turn_settings(&state, &session.id).unwrap();
+            mode.as_str().to_owned()
+        };
+        wait_for_approval(&state, &session.id).await;
+        assert_eq!(turn_mode(), "plan");
+        let decision = Decision {
+            allow: true,
+            mode: Some(PermissionMode::from("smart")),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "exit_plan_mode:0#p", decision).unwrap());
+
+        let asked = || {
+            state
+                .agents
+                .with_live(&session.id, |l| l.pending.contains_key("exec:0#t"))
+        };
+        for _ in 0..1500 {
+            if asked() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(asked(), "devin never asked for the command");
+        assert_eq!(turn_mode(), "smart");
+        let deny = Decision {
+            allow: false,
+            message: Some("Use git log".into()),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "exec:0#t", deny).unwrap());
+        wait_for_turns(&state, &session.id, 2).await;
+        // The turn's own, the approval's follow-up and the feedback's turn.
+        let set: Vec<_> = fake_log(dir.path())
+            .into_iter()
+            .filter(|m| m["method"] == "session/set_mode")
+            .map(|m| m["params"]["modeId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(set, ["accept-edits", "smart", "smart"]);
     }
 
     /// A listing without models is kept like a failure, not for good.
@@ -12194,6 +12414,7 @@ mod antigravity_tests {
             dir.path(),
             json!({
                 "session_id": "agy-perm",
+                "echo_mode": true,
                 "prompts": [
                     {
                         "match": "I approve the plan",
@@ -12254,6 +12475,9 @@ mod antigravity_tests {
 
         // Now in `default` mode in the same turn, a sandboxed command prompts.
         wait_for_approval_id(&state, &session.id, "cmd_after").await;
+        // What feedback on a denial and a handoff go by.
+        let (mode, _) = turn_settings(&state, &session.id).unwrap();
+        assert_eq!(mode.as_str(), "default");
         assert!(approve(&state, &session.id, "cmd_after", allow()).unwrap());
         wait_for_turns(&state, &session.id, 1).await;
 
@@ -12261,6 +12485,9 @@ mod antigravity_tests {
             approvals_asked(&state, &session.id),
             ["cmd_unsandboxed", "edit_1", "call_plan", "cmd_after"]
         );
+        // agy reported each mode Grenadine set, which isn't a change of
+        // its own.
+        assert!(modes_changed(&state, &session.id).is_empty());
         // Every permission response selected `allow` (`allow_once`).
         let outcomes: Vec<_> = fake_log(dir.path())
             .into_iter()
@@ -12271,6 +12498,230 @@ mod antigravity_tests {
             })
             .collect();
         assert_eq!(outcomes, ["allow", "allow", "allow", "allow", "allow"]);
+    }
+
+    /// A session/update saying agy now runs in `mode`.
+    fn mode_update(mode: &str) -> Value {
+        json!({"update": {"sessionUpdate": "current_mode_update", "currentModeId": mode}})
+    }
+
+    /// The modes the session's transcript says the agent switched to.
+    fn modes_changed(state: &State, id: &str) -> Vec<String> {
+        state
+            .db
+            .agent_events(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::ModeChanged(m) => Some(m.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// When agy leaves plan mode on its own, the turn follows it: sandboxed
+    /// commands ask again, and the transcript says so, after what agy wrote
+    /// before. Feedback on a denied command goes on in agy's mode too. A
+    /// report of the mode the turn is already in is only an echo and isn't
+    /// recorded.
+    #[tokio::test]
+    async fn an_antigravity_turn_follows_the_agents_own_mode_changes() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let before_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let after_in = json!({"CommandLine": "git diff", "BypassSandbox": false});
+        let [b_start, b_done] = tool("cmd_before", "run_command", before_in.clone());
+        let [a_start, a_done] = tool("cmd_after", "run_command", after_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "prompts": [
+                    {"match": "Use git log", "steps": [chunk("ok"), end(20)]},
+                    {
+                        "mode": "plan",
+                        "steps": [
+                            mode_update("plan"),
+                            b_start,
+                            permission_step("cmd_before", "run_command", before_in),
+                            b_done,
+                            chunk("one"),
+                            mode_update("default"),
+                            chunk("two"),
+                            a_start,
+                            permission_step("cmd_after", "run_command", after_in),
+                            a_done,
+                            chunk("done"),
+                            end(10),
+                        ],
+                    },
+                ],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+
+        wait_for_approval_id(&state, &session.id, "cmd_after").await;
+        assert_eq!(approvals_asked(&state, &session.id), ["cmd_after"]);
+        let written: Vec<_> = state
+            .db
+            .agent_events(&session.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                AgentEventKind::Text(t) => Some(t),
+                AgentEventKind::ModeChanged(m) => Some(format!("switched to {}", m.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, ["one", "switched to default", "two"]);
+        // What a handoff goes by.
+        let (mode, _) = turn_settings(&state, &session.id).unwrap();
+        assert_eq!(mode.as_str(), "default");
+
+        let deny = Decision {
+            allow: false,
+            message: Some("Use git log".into()),
+            ..Default::default()
+        };
+        assert!(approve(&state, &session.id, "cmd_after", deny).unwrap());
+        wait_for_turns(&state, &session.id, 2).await;
+        assert_eq!(prompts(dir.path()), ["hi", "Use git log"]);
+        // The feedback's turn doesn't switch agy back to plan mode.
+        let set: Vec<_> = requests(dir.path())
+            .into_iter()
+            .filter(|(method, _)| method == "session/set_mode")
+            .map(|(_, params)| params["modeId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(set, ["plan", "default"]);
+        assert_eq!(modes_changed(&state, &session.id), ["default"]);
+    }
+
+    /// When agy enters plan mode on its own, the transcript says so, but
+    /// sandboxed commands go on asking: only the user's pick of plan mode
+    /// allows them. That also holds when agy returns to a plan mode it left.
+    #[tokio::test]
+    async fn an_antigravity_agent_cant_allow_itself_commands_with_plan_mode() {
+        for (picked, reported) in [
+            ("default", &["plan"][..]),
+            ("plan", &["default", "plan"][..]),
+        ] {
+            let fx = crate::git::tests::fixture();
+            let dir = tempfile::tempdir().unwrap();
+            let reset_in = json!({"CommandLine": "git reset --hard", "BypassSandbox": false});
+            let [r_start, r_done] = tool("cmd_reset", "run_command", reset_in.clone());
+            let mut steps: Vec<_> = reported.iter().map(|m| mode_update(m)).collect();
+            steps.extend([
+                r_start,
+                permission_step("cmd_reset", "run_command", reset_in),
+                r_done,
+                end(10),
+            ]);
+            let agy = fake(
+                dir.path(),
+                json!({"session_id": "agy-perm", "prompts": [{"steps": steps}]}),
+            );
+            let state = state_with_antigravity(&fx, dir.path(), agy);
+            let session = start(&state, &fx, picked, None).await;
+
+            wait_for_approval_id(&state, &session.id, "cmd_reset").await;
+            // What feedback on a denial and a handoff go by.
+            let (mode, _) = turn_settings(&state, &session.id).unwrap();
+            assert_eq!(mode.as_str(), "default");
+            assert_eq!(modes_changed(&state, &session.id), reported);
+            let allow = Decision {
+                allow: true,
+                ..Default::default()
+            };
+            assert!(approve(&state, &session.id, "cmd_reset", allow).unwrap());
+            wait_for_turns(&state, &session.id, 1).await;
+        }
+    }
+
+    /// The modes a `session/load` replays are from before the turn, which
+    /// sets its own right after: they neither change the turn's mode nor
+    /// show in the transcript.
+    #[tokio::test]
+    async fn an_antigravity_load_ignores_replayed_mode_changes() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let [c_start, c_done] = tool("cmd_2", "run_command", cmd_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "load": [mode_update("default")["update"]],
+                "prompts": [
+                    {
+                        "match": "again",
+                        "steps": [
+                            c_start,
+                            permission_step("cmd_2", "run_command", cmd_in),
+                            c_done,
+                            end(10),
+                        ],
+                    },
+                    {"steps": [chunk("ok"), end(10)]},
+                ],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_turns(&state, &session.id, 1).await;
+
+        send(&state, &session.id, "again".into(), "plan".into(), None);
+        wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            requests(dir.path())
+                .iter()
+                .any(|(method, _)| method == "session/load")
+        );
+        assert!(approvals_asked(&state, &session.id).is_empty());
+        assert!(modes_changed(&state, &session.id).is_empty());
+    }
+
+    /// An agent may report the mode its session starts in before the turn
+    /// has set its own. Neither that nor the echo of the turn's mode after
+    /// it is a change of the agent's own, in a new session or a loaded one.
+    #[tokio::test]
+    async fn an_antigravity_sessions_starting_mode_is_no_change() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_in = json!({"CommandLine": "git status", "BypassSandbox": false});
+        let [c_start, c_done] = tool("cmd_{turn}", "run_command", cmd_in.clone());
+        let agy = fake(
+            dir.path(),
+            json!({
+                "session_id": "agy-perm",
+                "start_mode": "default",
+                "echo_mode": true,
+                "prompts": [{
+                    "mode": "plan",
+                    "steps": [
+                        c_start,
+                        permission_step("cmd_{turn}", "run_command", cmd_in),
+                        c_done,
+                        end(10),
+                    ],
+                }],
+            }),
+        );
+        let state = state_with_antigravity(&fx, dir.path(), agy);
+        let session = start(&state, &fx, "plan", None).await;
+        wait_for_turns(&state, &session.id, 1).await;
+        assert!(modes_changed(&state, &session.id).is_empty());
+
+        send(&state, &session.id, "again".into(), "plan".into(), None);
+        wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            requests(dir.path())
+                .iter()
+                .any(|(method, _)| method == "session/load")
+        );
+        assert!(modes_changed(&state, &session.id).is_empty());
+        // Both turns ran in plan mode, which allows sandboxed commands.
+        assert!(approvals_asked(&state, &session.id).is_empty());
     }
 
     /// Outside `plan` mode, sandboxed `run_command` requests still prompt.

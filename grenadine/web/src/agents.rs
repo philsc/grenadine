@@ -327,6 +327,7 @@ pub fn delete_session(
                 if let Some(s) = storage() {
                     let _ = s.remove_item(&draft_key(&id));
                     let _ = s.remove_item(&mode_key(&id));
+                    let _ = s.remove_item(&mode_change_key(&id));
                     let _ = s.remove_item(&session_model_key(&id));
                 }
                 forget_unsent(&id);
@@ -1177,6 +1178,114 @@ fn DraftEntry(id: String, route: Signal<Route>) -> impl IntoView {
 /// change what the others go on with.
 fn mode_key(id: &str) -> String {
     format!("grenadine.agent-permission-mode.{id}")
+}
+
+/// Where the seq of the last `ModeChanged` the session's picker took is
+/// kept, so the picker takes each of the agent's mode changes once and a
+/// mode the user picks after it sticks.
+fn mode_change_key(id: &str) -> String {
+    format!("grenadine.agent-mode-change.{id}")
+}
+
+/// The latest mode the agent switched to on its own since the last
+/// prompt or approved plan, with its event's seq. A prompt after it hides
+/// it: the user's go with a mode they picked, which the turn switched the
+/// agent to. The prompt a denial's feedback makes goes on in the agent's
+/// mode instead, so a page that first opens the session after it misses
+/// the change. An approved plan hides it too, since the agent goes on in
+/// the mode the user approved the plan in. A switch to a mode that
+/// `AgentBackend::only_user_picks` is skipped, so the next prompt goes with
+/// the mode from before it.
+fn agent_mode_change(
+    backend: AgentBackend,
+    events: &[Arc<AgentEvent>],
+) -> Option<(u64, PermissionMode)> {
+    let mut plan = None;
+    let mut change = None;
+    for e in events {
+        match &e.kind {
+            AgentEventKind::Prompt(_) => change = None,
+            AgentEventKind::ApprovalRequested { id, tool_name, .. }
+                if tool_name == "ExitPlanMode" =>
+            {
+                plan = Some(id);
+            }
+            AgentEventKind::ApprovalResolved {
+                id, allow: true, ..
+            } if plan == Some(id) => change = None,
+            AgentEventKind::ModeChanged(m) if !backend.only_user_picks(m.as_str()) => {
+                if let Some(seq) = e.seq {
+                    change = Some((seq, m));
+                }
+            }
+            _ => {}
+        }
+    }
+    change.map(|(seq, m)| (seq, m.clone()))
+}
+
+/// Has the session's picker follow the agent's own mode changes: each
+/// one newer than the last it took, and only to a mode the backend
+/// offers. Whether the page saw it happen or opens the session later, but
+/// before another prompt, the next prompt then goes on in the agent's mode
+/// rather than switching it back.
+///
+/// The first of the session's tabs to see a change takes it for all of
+/// them. The others go on with the mode stored for the session: the
+/// agent's, or the one the user picked since.
+fn follow_agent_mode(
+    id: &str,
+    backend: Signal<Option<AgentBackend>>,
+    events: RwSignal<Vec<Arc<AgentEvent>>>,
+    mode: RwSignal<PermissionMode>,
+) {
+    let (key, taken_key) = (mode_key(id), mode_change_key(id));
+    let change = Memo::new(move |_| {
+        backend
+            .get()
+            .and_then(|b| events.with(|e| agent_mode_change(b, e)))
+    });
+    // Keeps the seq of the last change this view handled, so that it
+    // handles each once, however often the session updates.
+    Effect::new(move |handled: Option<Option<u64>>| {
+        let handled = handled.flatten();
+        let Some(backend) = backend.get() else {
+            return handled;
+        };
+        let Some((seq, changed)) = change.get() else {
+            return handled;
+        };
+        if handled.is_some_and(|h| h >= seq) {
+            return handled;
+        }
+        let Some(s) = storage() else { return handled };
+        let taken = s
+            .get_item(&taken_key)
+            .ok()
+            .flatten()
+            .and_then(|t| t.parse::<u64>().ok())
+            .is_some_and(|t| t >= seq);
+        let offered = backend.has_mode(changed.as_str());
+        let next = if taken {
+            stored_mode(&key).filter(|m| offered && backend.has_mode(m))
+        } else {
+            offered.then(|| changed.as_str().to_owned())
+        };
+        if !taken {
+            // The mode goes first: a tab that sees the change as taken
+            // reads it.
+            if let Some(m) = &next {
+                let _ = s.set_item(&key, m);
+            }
+            let _ = s.set_item(&taken_key, &seq.to_string());
+        }
+        if let Some(m) = next.map(PermissionMode::new)
+            && m != mode.get_untracked()
+        {
+            mode.set(m);
+        }
+        Some(seq)
+    });
 }
 
 /// What the keys of a session's half-answered questions start with.
@@ -2933,14 +3042,19 @@ pub fn AgentView(
             save_flag(&show_thinking_key(&id), show_thinking.get());
         }
     });
-    // Approving a plan also picks the mode the follow-ups go with.
-    let backend = Signal::derive(move || current.with(|s| s.as_ref().map(|s| s.backend)));
+    // A memo, so that the mode is only stored when it or the backend
+    // changes. Storing it on every update of the session would put a
+    // background tab's old mode over one that another tab just stored.
+    let backend: Signal<Option<AgentBackend>> =
+        Memo::new(move |_| current.with(|s| s.as_ref().map(|s| s.backend))).into();
     // A session the page didn't start itself, e.g. one an agent's handoff
     // started, takes the mode and model its draft started it with once
     // the session says which draft that was. The sidebar may get there
     // first.
     let draft = Memo::new(move |_| current.with(|s| s.as_ref().and_then(StartedFrom::of)));
+    // Approving a plan also picks the mode the follow-ups go with.
     let mode = mode_signal(&id, backend, draft);
+    follow_agent_mode(&id, backend, events, mode);
     // The model the session last said it runs; the stream's is newer
     // than the loaded session's.
     let reported = Signal::derive(move || {
@@ -4791,6 +4905,15 @@ fn Transcript(
                                 {format!("Writing the handoff failed: {error}")}
                             </p>
                         }.into_any(),
+                        AgentEventKind::ModeChanged(m) => view! {
+                            <p class="turn-end mode-changed">
+                                {format!(
+                                    "{} switched to {}.",
+                                    backend.agent_name(),
+                                    backend.mode_label(m.as_str()).unwrap_or(m.as_str()),
+                                )}
+                            </p>
+                        }.into_any(),
                         AgentEventKind::HandedOff { id: child, title } => view! {
                             <p class="turn-end handed-off">
                                 "Handed off to " <a href=agent_hash(child)>{title.clone()}</a>
@@ -6140,6 +6263,104 @@ mod tests {
 
     fn seqs(batch: &Batch) -> Vec<u64> {
         batch.events.iter().filter_map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn the_agents_mode_change_counts_until_the_next_prompt() {
+        let stored = |seq: u64, kind: AgentEventKind| {
+            Arc::new(AgentEvent {
+                seq: Some(seq),
+                at: None,
+                kind,
+            })
+        };
+        let changed = |m: &str| AgentEventKind::ModeChanged(PermissionMode::from(m));
+        let mut events = vec![
+            stored(1, AgentEventKind::Prompt("hi".into())),
+            stored(2, changed("default")),
+            stored(3, AgentEventKind::Text("a".into())),
+            stored(4, changed("accept-edits")),
+            stored(5, AgentEventKind::Text("b".into())),
+        ];
+        assert_eq!(
+            agent_mode_change(AgentBackend::Devin, &events),
+            Some((4, PermissionMode::from("accept-edits")))
+        );
+        // A prompt after it went with the user's mode.
+        events.push(stored(6, AgentEventKind::Prompt("again".into())));
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), None);
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &[]), None);
+    }
+
+    /// Only the user picks a mode in which Grenadine asks less, so the
+    /// picker stays on the mode from before the agent's switch to it.
+    #[test]
+    fn the_picker_skips_modes_only_the_user_picks() {
+        let changed = |seq: u64, m: &str| {
+            Arc::new(AgentEvent {
+                seq: Some(seq),
+                at: None,
+                kind: AgentEventKind::ModeChanged(PermissionMode::from(m)),
+            })
+        };
+        let devin = AgentBackend::Devin;
+        let agy = AgentBackend::Antigravity;
+        assert_eq!(agent_mode_change(devin, &[changed(1, "bypass")]), None);
+        assert_eq!(agent_mode_change(agy, &[changed(1, "plan")]), None);
+        // Devin's plan mode doesn't loosen anything.
+        let plan = Some((1, PermissionMode::plan()));
+        assert_eq!(agent_mode_change(devin, &[changed(1, "plan")]), plan);
+        // The change before it still counts.
+        assert_eq!(
+            agent_mode_change(agy, &[changed(1, "accept-edits"), changed(2, "plan")]),
+            Some((1, PermissionMode::from("accept-edits")))
+        );
+    }
+
+    #[test]
+    fn an_approved_plan_hides_the_agents_mode_change() {
+        let stored = |seq: u64, kind: AgentEventKind| {
+            Arc::new(AgentEvent {
+                seq: Some(seq),
+                at: None,
+                kind,
+            })
+        };
+        let changed = |m: &str| AgentEventKind::ModeChanged(PermissionMode::from(m));
+        let requested = |id: &str, tool: &str| AgentEventKind::ApprovalRequested {
+            id: id.into(),
+            tool_name: tool.into(),
+            input: "{}".into(),
+            options: Vec::new(),
+        };
+        let resolved = |id: &str, allow: bool| AgentEventKind::ApprovalResolved {
+            id: id.into(),
+            allow,
+            message: None,
+            answers: None,
+            expired: false,
+        };
+        let plan = Some((2, PermissionMode::from("plan")));
+        // Neither another approved request nor a plan sent back changes
+        // the agent's mode.
+        let mut events = vec![
+            stored(1, AgentEventKind::Prompt("hi".into())),
+            stored(2, changed("plan")),
+            stored(3, requested("a", "Bash")),
+            stored(4, resolved("a", true)),
+            stored(5, requested("b", "ExitPlanMode")),
+            stored(6, resolved("b", false)),
+            stored(7, requested("c", "ExitPlanMode")),
+        ];
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), plan);
+        events.push(stored(8, resolved("c", true)));
+        assert_eq!(agent_mode_change(AgentBackend::Devin, &events), None);
+        // A change after the approval is the agent's own again.
+        events.push(stored(9, changed("default")));
+        assert_eq!(
+            agent_mode_change(AgentBackend::Devin, &events),
+            Some((9, PermissionMode::from("default")))
+        );
     }
 
     #[test]

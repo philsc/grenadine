@@ -11,6 +11,10 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
   Antigravity that has its models there. session/set_model is answered
   either way.
 - `load`: the updates session/load replays before it answers.
+- `start_mode`: the mode that session/new and session/load report with a
+  `current_mode_update` right after they answer.
+- `echo_mode`: when true, session/set_mode sends a `current_mode_update`
+  with the new mode before it answers.
 - `gate`: session/new waits until this file exists, for up to 10 s.
 - `ask_on_new`: a request method that session/new sends before it
   answers; it answers once the client has replied.
@@ -25,6 +29,7 @@ over stdio, and plays the scenario `--scenario` names, a JSON file:
     the reply is only logged.
   - `{"end": REASON}` answers the prompt with that stop reason, and with
     `"usage": U` its usage; the steps after it still run.
+  - `{"sleep": SECONDS}` waits before the next step.
   - `{"stderr": TEXT}` writes TEXT to stderr.
   - `{"exit": true}` exits without answering.
 
@@ -108,6 +113,16 @@ def update(u):
     send({"jsonrpc": "2.0", "method": "session/update", "params": params})
 
 
+def report_start_mode():
+    if "start_mode" in scenario:
+        update(
+            {
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": scenario["start_mode"],
+            }
+        )
+
+
 def config_options(listed):
     model = {"id": "model", "currentValue": scenario.get("model", "swe-2")}
     if listed:
@@ -164,6 +179,8 @@ def run_steps():
                 result["usage"] = step["usage"]
             answer(prompt, result)
             prompt = None
+        elif "sleep" in step:
+            time.sleep(step["sleep"])
         elif "stderr" in step:
             sys.stderr.write(step["stderr"] + "\n")
             sys.stderr.flush()
@@ -214,12 +231,16 @@ for line in sys.stdin:
                 }
             ),
         )
+        report_start_mode()
     elif method == "session/load":
         for u in scenario.get("load", []):
             update(u)
         answer(id, session({"configOptions": config_options(False)}))
+        report_start_mode()
     elif method == "session/set_mode":
         mode = params.get("modeId")
+        if scenario.get("echo_mode"):
+            update({"sessionUpdate": "current_mode_update", "currentModeId": mode})
         answer(id, {})
     elif method == "session/set_config_option":
         answer(id, {"configOptions": config_options(False)})
