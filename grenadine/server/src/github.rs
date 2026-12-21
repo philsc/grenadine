@@ -1923,6 +1923,39 @@ impl GitHub {
         Ok(())
     }
 
+    /// The title and message GitHub squashes the PR with by default, when
+    /// they are the PR's title and description and a merge request can
+    /// replace them. It can't when open PRs below the PR in its GitHub
+    /// stack merge with it.
+    pub async fn squash_message(&self, key: &PrKey) -> Result<Option<(String, String)>> {
+        let pr = self
+            .pr_node(
+                key,
+                "title body
+                 repository { squashMergeCommitTitle squashMergeCommitMessage }
+                 stackEntry { position }
+                 stack {
+                   entries(first: 100) { nodes { position pullRequest { state } } }
+                 }",
+            )
+            .await?;
+        if str_at(&pr, "/repository/squashMergeCommitTitle") != "PR_TITLE"
+            || str_at(&pr, "/repository/squashMergeCommitMessage") != "PR_BODY"
+        {
+            return Ok(None);
+        }
+        let own = pr.pointer("/stackEntry/position").and_then(Value::as_u64);
+        let merges_others = nodes(&pr, "/stack/entries/nodes")
+            .any(|e| e["position"].as_u64() < own && str_at(e, "/pullRequest/state") == "OPEN");
+        if merges_others {
+            return Ok(None);
+        }
+        Ok(Some((
+            format!("{} (#{})", str_at(&pr, "/title"), key.number),
+            str_at(&pr, "/body").replace("\r\n", "\n"),
+        )))
+    }
+
     /// Whether the PR is in a GitHub stack, which merging and queueing
     /// go through the merge-async API for.
     pub async fn in_stack(&self, key: &PrKey) -> Result<bool> {

@@ -699,7 +699,12 @@ page must then show that push so the viewer can merge it.
 
 **REVIEW-MERGE-10.** Squash merges must offer to edit the commit message,
 starting from "_title_ (#_number_)" and the description. Without edits,
-GitHub's default message must be used.
+GitHub's default message must be used, except when that is the PR's title
+and description and the description has paragraphs or list items with a
+line over 72 columns. Those must then be rewrapped, as must an edited
+message's. The trailers at the end must stay as they are.
+_Why:_ GitHub breaks lines over 72 columns without joining the rest,
+which leaves one-word lines in the commit message.
 
 **REVIEW-MERGE-11.** Unless the repository deletes merged branches
 itself, the merge box must offer to delete the head branch, checked
