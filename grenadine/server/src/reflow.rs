@@ -9,9 +9,9 @@
 pub const COMMIT_WIDTH: usize = 72;
 
 /// `text` with every paragraph and list item that has a line over `width`
-/// chars rewrapped at `width`. Code, headings, tables, quotes, HTML and the
-/// trailers at the end are kept as they are, as are paragraphs and items
-/// that already fit.
+/// chars rewrapped at `width`. Code, headings, tables, quotes, HTML, link
+/// definitions and the trailers at the end are kept as they are, as are
+/// paragraphs and items that already fit.
 pub fn reflow(text: &str, width: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let trailers = trailers_start(&lines);
@@ -75,7 +75,25 @@ pub fn reflow(text: &str, width: usize) -> String {
             None if html && leaves_raw_tag_open(text) => Some(CodeBlock::RawTag),
             None => None,
         };
-        if code.is_some() || (marker.is_none() && (html || is_verbatim(trimmed))) {
+        if code.is_none() && !html && !ends_table(text) && is_delimiter_row(lines.get(i + 1)) {
+            // A table: this line has its header, and its rows may start with
+            // any text.
+            let start = i;
+            i += 2;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                if ends_table(lines[i].trim_start()) {
+                    break;
+                }
+                i += 1;
+            }
+            out.extend(lines[start..i].iter().map(|l| (*l).to_owned()));
+            in_paragraph = false;
+            continue;
+        }
+        if code.is_some()
+            || is_link_definition(text)
+            || (marker.is_none() && (html || is_verbatim(trimmed)))
+        {
             out.push(line.to_owned());
             in_paragraph = false;
             in_html |= html;
@@ -85,9 +103,11 @@ pub fn reflow(text: &str, width: usize) -> String {
         // A paragraph or list item: this line and the ones that continue
         // it, up to a blank line or the start of another block.
         in_paragraph = true;
-        let (prefix, hang) = match marker {
-            Some(m) => (line[..blanks + m].to_owned(), " ".repeat(indent + m)),
-            None => (line[..blanks].to_owned(), " ".repeat(indent)),
+        let hang = " ".repeat(indent + marker.unwrap_or(0));
+        let prefix = match footnote_marker(text) {
+            // The note's text has to start on the marker's line.
+            Some(f) => line[..line.len() - text.len() + f].to_owned(),
+            None => line[..blanks + marker.unwrap_or(0)].to_owned(),
         };
         let start = i;
         i += 1;
@@ -97,6 +117,14 @@ pub fn reflow(text: &str, width: usize) -> String {
                 break;
             }
             if is_verbatim(t) || starts_html_block(t) || (in_html && t.starts_with('<')) {
+                break;
+            }
+            // A link definition can't really interrupt a paragraph, but the
+            // lines before it may be the end of another one.
+            if is_link_definition(t)
+                || footnote_marker(t).is_some()
+                || is_delimiter_row(lines.get(i + 1))
+            {
                 break;
             }
             i += 1;
@@ -253,6 +281,69 @@ fn is_verbatim(trimmed: &str) -> bool {
         || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_'))
 }
 
+/// Whether a line is the one below a table's header, such as "--- | :-:".
+fn is_delimiter_row(line: Option<&&str>) -> bool {
+    line.is_some_and(|l| {
+        l.contains('|')
+            && l.contains('-')
+            && l.trim()
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    })
+}
+
+/// Whether a line starts a block that can't be a table's header or row.
+fn ends_table(trimmed: &str) -> bool {
+    !trimmed.starts_with('|') && starts_block(trimmed)
+}
+
+/// The label of the link or footnote definition that `trimmed` may start
+/// with, and what comes after its "]:".
+fn definition(trimmed: &str) -> Option<(&str, &str)> {
+    let (label, rest) = trimmed.strip_prefix('[')?.split_once("]:")?;
+    (!label.trim().is_empty() && !label.contains(['[', ']'])).then_some((label, rest))
+}
+
+/// Whether a line is a link definition such as `[1]: https://example.com
+/// "Title"`. Its URL or title may also follow on the next lines, but with
+/// any other text it's prose.
+fn is_link_definition(trimmed: &str) -> bool {
+    let Some((label, rest)) = definition(trimmed) else {
+        return false;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if label.starts_with('^') {
+        return false;
+    }
+    let end = match rest.strip_prefix('<') {
+        Some(url) => url.find('>').map(|at| at + 2),
+        None => rest.find([' ', '\t']),
+    };
+    let title = rest[end.unwrap_or(rest.len())..].trim_start();
+    let close = match title.chars().next() {
+        None => return true,
+        Some(c @ ('"' | '\'')) => c,
+        Some('(') => ')',
+        Some(_) => return false,
+    };
+    title[1..]
+        .find(close)
+        .is_none_or(|at| at + 2 == title.len())
+}
+
+/// The length of the footnote marker `trimmed` starts with, the spaces after
+/// it included: 6 for "[^1]: ". `None` if the note has no text there.
+fn footnote_marker(trimmed: &str) -> Option<usize> {
+    let (label, rest) = definition(trimmed)?;
+    let text = rest.trim_start();
+    let name = label.strip_prefix('^')?;
+    (!name.is_empty() && !name.contains([' ', '\t']) && !text.is_empty())
+        .then_some(trimmed.len() - text.len())
+}
+
 /// Whether a line is a heading: one to six "#" and then a space or nothing,
 /// unlike "#12".
 fn is_heading(trimmed: &str) -> bool {
@@ -385,15 +476,19 @@ fn segments(unit: &[&str], prefix: usize) -> Vec<(String, &'static str)> {
 
 /// `text` wrapped at `width`, the first line after `lead` and the others
 /// after `hang`. A word longer than a line gets a line of its own, except
-/// after a tag that would start an HTML block if it were alone.
+/// after a tag that would start an HTML block if it were alone, or text that
+/// would be a link definition.
 fn wrap(text: &str, lead: &str, hang: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = lead.to_owned();
     let mut empty = true;
     for word in words(text) {
         let len = line.chars().count() + word.chars().count() + usize::from(!empty);
-        let lone_tag = lines.is_empty() && is_lone_tag(&line[lead.len()..]);
-        if !empty && len > width && !lone_tag {
+        let keep = lines.is_empty() && {
+            let so_far = &line[lead.len()..];
+            is_lone_tag(so_far) || is_link_definition(so_far)
+        };
+        if !empty && len > width && !keep {
             lines.push(std::mem::replace(&mut line, hang.to_owned()));
             empty = true;
         }
@@ -462,6 +557,7 @@ fn starts_block(word: &str) -> bool {
         || is_verbatim(word)
         || starts_html_block(word)
         || fence_marker(word).is_some()
+        || definition(word).is_some_and(|(label, _)| label.starts_with('^'))
 }
 
 #[cfg(test)]
@@ -735,6 +831,7 @@ Assisted-By: Claude"
             "</details>",
             "<details",
             "<!--",
+            "[^2]:",
         ] {
             for pad in 0..8 {
                 let body = format!(
@@ -824,6 +921,74 @@ Assisted-By: Claude"
             assert!(out.starts_with(&format!("{lead}{tag} shows\n")), "{out}");
             assert_eq!(reflow(&out, 72), out);
         }
+    }
+
+    /// A definition with more text after its URL isn't one anymore.
+    #[test]
+    fn keeps_link_definitions() {
+        let url = format!("https://example.com/{}", "x".repeat(70));
+        for body in [
+            format!("[1]: {url}\n[2]: https://example.com/b\n[3]: https://example.com/c"),
+            format!("[1]: https://example.com/b\n[a b]: <{url}> \"A title\"\n[3]: /c (Title)"),
+            format!("[1]:\n{url}\n[2]: https://example.com/b"),
+            format!("[1]: {url}\n  'A title'\n[2]: https://example.com/b"),
+            format!("- [1]: {url}\n  [2]: https://example.com/b"),
+        ] {
+            assert_eq!(reflow(&body, 72), body);
+        }
+        let long = "word ".repeat(20);
+        let defs = "[1]: https://example.com/a\n[2]: https://example.com/b";
+        let out = reflow(&format!("Text {long}\n{defs}\nMore {long}"), 72);
+        assert!(fits(&out), "{out}");
+        assert!(out.contains(&format!("\n{defs}\nMore")), "{out}");
+    }
+
+    /// Prose that starts like a link definition is wrapped, but never so
+    /// that its first line becomes one, which would hide it.
+    #[test]
+    fn wraps_prose_that_starts_like_a_link_definition() {
+        let long = "word ".repeat(20);
+        assert!(fits(&reflow(&format!("[note]: {long}"), 72)));
+        let start = format!("[1]: https://example.com/{} has", "x".repeat(70));
+        let out = reflow(&format!("{start} {long}"), 72);
+        assert_eq!(out.lines().next(), Some(start.as_str()));
+        assert!(fits(out.split_once('\n').unwrap().1), "{out}");
+        assert_eq!(reflow(&out, 72), out);
+    }
+
+    #[test]
+    fn wraps_each_footnote_on_its_own() {
+        let long = "word ".repeat(20);
+        let url = format!("https://example.com/{}", "x".repeat(70));
+        let body = format!("Text {long}\n[^1]: One {long}\n[^b]: Two\n[^3]: {url} {long}");
+        let out = reflow(&body, 72);
+        let starts: Vec<_> = out.lines().filter(|l| l.starts_with("[^")).collect();
+        assert_eq!(starts.len(), 3, "{out}");
+        assert!(starts[0].starts_with("[^1]: One word"));
+        assert_eq!(starts[1], "[^b]: Two");
+        // A marker without text on its line would be an empty note.
+        assert_eq!(starts[2], format!("[^3]: {url}"));
+        assert_eq!(overlong(&out, 72), [starts[2]]);
+        assert_eq!(reflow(&out, 72), out);
+    }
+
+    #[test]
+    fn keeps_tables_without_leading_pipes() {
+        let long = "word ".repeat(20);
+        for table in [
+            format!("Name | What\n--- | ---\na | {long}\nb | short"),
+            format!("Name | {long}\n:-- | --:\na | b\nb | short"),
+            format!("| Name | What |\n|---|---|\na | {long}\n| b | c |\nd | {long}"),
+            format!("- Name | What\n  --- | ---\n  a | {long}\n  b | short"),
+        ] {
+            assert_eq!(reflow(&table, 72), table);
+            // The text around it is still wrapped, and a block ends it.
+            let out = reflow(&format!("Text {long}\n{table}\n- Item {long}"), 72);
+            let (before, after) = out.split_once(&format!("\n{table}\n")).expect(&out);
+            assert!(fits(before) && fits(after), "{out}");
+        }
+        let code = format!("a | b\n--- | ---\nc | d\n```\ncode\n\n{long}\ncode\n```");
+        assert_eq!(reflow(&code, 72), code);
     }
 
     #[test]
