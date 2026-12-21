@@ -783,7 +783,13 @@ async fn merge(
             default.and_then(|(title, body)| {
                 let body = body.trim_end();
                 let wrapped = reflow(body, COMMIT_WIDTH);
-                (wrapped != body).then_some((title, wrapped))
+                // `reflow` also empties blank lines that have spaces, which
+                // isn't worth replacing GitHub's message for.
+                let changed = !wrapped
+                    .lines()
+                    .map(str::trim_end)
+                    .eq(body.lines().map(str::trim_end));
+                changed.then_some((title, wrapped))
             })
         }
         None => None,
@@ -3854,11 +3860,18 @@ pub(crate) mod tests {
             node
         };
         let rewrapped = Some(("T (#7)".to_owned(), wrapped.clone()));
+        let trailer = format!("Co-authored-by: {long}<someone@example.com>");
         for (node, method, expected) in [
             (node(&body, "PR_BODY", None), Squash, &rewrapped),
             (node(&body, "PR_BODY", Some("MERGED")), Squash, &rewrapped),
             (node(&body, "PR_BODY", Some("OPEN")), Squash, &None),
             (node("Fits.\r\n", "PR_BODY", None), Squash, &None),
+            (
+                node("Fits.\r\n  \r\nAlso fits.", "PR_BODY", None),
+                Squash,
+                &None,
+            ),
+            (node(&trailer, "PR_BODY", None), Squash, &None),
             (node(&body, "COMMIT_MESSAGES", None), Squash, &None),
             (node(&body, "PR_BODY", None), Merge, &None),
             // The lookup fails, which doesn't stop the merge.
@@ -3874,6 +3887,10 @@ pub(crate) mod tests {
         assert_eq!(
             merge_message(node("", "PR_BODY", None), Squash, Some(("Mine", &edited))).await,
             Some(("Mine".to_owned(), wrapped))
+        );
+        assert_eq!(
+            merge_message(node("", "PR_BODY", None), Squash, Some(("Mine", &trailer))).await,
+            Some(("Mine".to_owned(), trailer))
         );
     }
 
