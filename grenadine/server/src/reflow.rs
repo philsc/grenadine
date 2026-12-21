@@ -18,6 +18,8 @@ pub fn reflow(text: &str, width: usize) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut fence: Option<&str> = None;
     let mut in_list = false;
+    // Whether an HTML block started since the last blank line.
+    let mut in_html = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -38,6 +40,7 @@ pub fn reflow(text: &str, width: usize) -> String {
         let indent = line.len() - trimmed.len();
         if trimmed.is_empty() {
             out.push(String::new());
+            in_html = false;
             i += 1;
             continue;
         }
@@ -48,9 +51,15 @@ pub fn reflow(text: &str, width: usize) -> String {
             continue;
         }
         let marker = list_marker(trimmed);
-        if marker.is_none() && (is_verbatim(trimmed) || (indent >= 4 && !in_list)) {
+        let html = if in_html {
+            trimmed.starts_with('<')
+        } else {
+            starts_html_block(trimmed) || is_lone_tag(trimmed)
+        };
+        if marker.is_none() && (html || is_verbatim(trimmed) || (indent >= 4 && !in_list)) {
             out.push(line.to_owned());
             in_list = false;
+            in_html |= html;
             i += 1;
             continue;
         }
@@ -78,7 +87,7 @@ pub fn reflow(text: &str, width: usize) -> String {
             if t.is_empty() || list_marker(t).is_some() || fence_marker(t).is_some() {
                 break;
             }
-            if is_verbatim(t) {
+            if is_verbatim(t) || starts_html_block(t) || (in_html && t.starts_with('<')) {
                 break;
             }
             i += 1;
@@ -195,12 +204,12 @@ fn list_marker(trimmed: &str) -> Option<usize> {
 }
 
 /// Whether a line is one of the blocks that's never rewrapped: a heading,
-/// table row, quote, HTML or thematic break.
+/// table row, quote or thematic break. HTML has checks of its own, since it
+/// depends on the lines before it.
 fn is_verbatim(trimmed: &str) -> bool {
     is_heading(trimmed)
         || trimmed.starts_with('|')
         || trimmed.starts_with('>')
-        || trimmed.starts_with('<')
         || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_'))
 }
 
@@ -227,11 +236,11 @@ const BLOCK_TAGS: &[&str] = &[
     "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul",
 ];
 
-/// Whether `word` at the start of a line would end the paragraph before it
-/// and start an HTML block: a block tag, a comment or a declaration, but
-/// not an autolink or an inline tag.
-fn starts_html_block(word: &str) -> bool {
-    let Some(rest) = word.strip_prefix('<') else {
+/// Whether a line starting with `text` would end the paragraph before it and
+/// start an HTML block: a block tag, a comment or a declaration, but not an
+/// autolink or an inline tag. The line's first word is enough to tell.
+fn starts_html_block(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
         return false;
     };
     if rest.starts_with(['!', '?']) {
@@ -242,8 +251,37 @@ fn starts_html_block(word: &str) -> bool {
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(rest.len());
     let (tag, after) = rest.split_at(end);
-    (after.is_empty() || after.starts_with('>') || after.starts_with("/>"))
+    (after.is_empty() || after.starts_with([' ', '\t', '>']) || after.starts_with("/>"))
         && BLOCK_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag))
+}
+
+/// Whether a line is a single tag of any kind, such as "<br>" or
+/// "<picture>". That starts an HTML block too, but only where a paragraph
+/// could start, not in the middle of one (CommonMark's condition 7).
+fn is_lone_tag(line: &str) -> bool {
+    let Some(rest) = line.trim_end().strip_prefix('<') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let after = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+    // An autolink's first word goes on with another character, e.g. ":".
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !after.starts_with([' ', '\t', '/', '>'])
+    {
+        return false;
+    }
+    // The tag ends at the first ">" outside of a quoted attribute.
+    let mut quote = None;
+    for (i, c) in after.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return i + 1 == after.len(),
+            None => {}
+        }
+    }
+    false
 }
 
 /// The text of a paragraph or list item, with the first line's `prefix`
@@ -276,14 +314,16 @@ fn segments(unit: &[&str], prefix: usize) -> Vec<(String, &'static str)> {
 }
 
 /// `text` wrapped at `width`, the first line after `lead` and the others
-/// after `hang`. A word longer than a line gets a line of its own.
+/// after `hang`. A word longer than a line gets a line of its own, except
+/// after a tag that would start an HTML block if it were alone.
 fn wrap(text: &str, lead: &str, hang: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = lead.to_owned();
     let mut empty = true;
     for word in words(text) {
         let len = line.chars().count() + word.chars().count() + usize::from(!empty);
-        if !empty && len > width {
+        let lone_tag = lines.is_empty() && is_lone_tag(&line[lead.len()..]);
+        if !empty && len > width && !lone_tag {
             lines.push(std::mem::replace(&mut line, hang.to_owned()));
             empty = true;
         }
@@ -348,10 +388,10 @@ fn words(text: &str) -> Vec<String> {
 /// paragraph. This has to be exact about words that can come in long runs,
 /// such as "#12,", since the words it holds for can't be split.
 fn starts_block(word: &str) -> bool {
-    if word.starts_with('<') {
-        return starts_html_block(word);
-    }
-    list_marker(&format!("{word} ")).is_some() || is_verbatim(word) || fence_marker(word).is_some()
+    list_marker(&format!("{word} ")).is_some()
+        || is_verbatim(word)
+        || starts_html_block(word)
+        || fence_marker(word).is_some()
 }
 
 #[cfg(test)]
@@ -600,6 +640,59 @@ Assisted-By: Claude"
                 assert_eq!(out.split_whitespace().count(), body.split(' ').count());
                 assert_eq!(reflow(&out, 72), out);
             }
+        }
+    }
+
+    /// Lines that start with an autolink or an inline tag belong to their
+    /// paragraph, so text that was wrapped before one is rewrapped whole.
+    #[test]
+    fn rewraps_lines_that_start_with_inline_html() {
+        for word in ["<foo@example.com>", "<https://example.com>", "<br>", "<T>"] {
+            let run = vec![word; 20].join(" ");
+            let once = reflow(&format!("Part of the stack {run}"), 72);
+            let edited = once.replacen("Part", "This is a much longer opening for part", 1);
+            assert_eq!(
+                reflow(&edited, 72),
+                reflow(&edited.replace('\n', " "), 72),
+                "{word}"
+            );
+        }
+        let long = "word ".repeat(20);
+        for start in [
+            "<kbd>Enter</kbd> does this.",
+            "<https://example.com>",
+            "<T> is",
+        ] {
+            assert!(fits(&reflow(&format!("{start} {long}"), 72)), "{start}");
+        }
+    }
+
+    #[test]
+    fn keeps_html_blocks() {
+        let long = "x".repeat(70);
+        for body in [
+            format!("<br>\n<img alt=\"a > b\" src=\"{long}\">"),
+            format!("<img alt=\"a > b\" src=\"{long}\">"),
+            format!("<picture>\n<source srcset=\"{long}\"> <img src=\"{long}\">\n</picture>"),
+            format!("<div align=\"center\"> <img src=\"{long}\"> </div>"),
+            format!("<!-- a comment {long} -->"),
+        ] {
+            assert_eq!(reflow(&body, 72), body);
+        }
+        let body = format!("Text {long} more\n<details open>\n<summary>S</summary>");
+        assert!(reflow(&body, 72).ends_with("more\n<details open>\n<summary>S</summary>"));
+    }
+
+    /// Alone on the first line, the tag would start an HTML block, and the
+    /// markdown after it would show as it is.
+    #[test]
+    fn never_leaves_a_tag_alone_on_the_first_line() {
+        let tag = format!("<img src=\"{}\">", "x".repeat(55));
+        for lead in ["", "- "] {
+            let body = format!("{lead}{tag} shows **this** and more");
+            let out = reflow(&body, 72);
+            assert!(out.starts_with(&format!("{lead}{tag} shows\n")), "{out}");
+            assert_eq!(reflow(&out, 72), out);
         }
     }
 
