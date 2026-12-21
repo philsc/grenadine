@@ -2123,7 +2123,7 @@ async fn image(AxState(state): St, Path(id): Path<String>) -> ApiResult<Response
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use grenadine_core::api::Side;
 
@@ -3709,15 +3709,13 @@ mod tests {
         assert!(state.db.pr_sync_error(&key).unwrap().is_some());
     }
 
+    /// The query and variables of each request `stub_github` got.
+    pub(crate) type Requests = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
     /// A GraphQL endpoint that answers the `pr_node` lookup with `node`
     /// and every mutation with success, recording each request's query
     /// and variables.
-    async fn stub_github(
-        node: serde_json::Value,
-    ) -> (
-        String,
-        Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
-    ) {
+    pub(crate) async fn stub_github(node: serde_json::Value) -> (String, Requests) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = seen.clone();
         let app = Router::new().route(
@@ -3748,7 +3746,7 @@ mod tests {
 
     /// A test state with `owner/name` configured and a GitHub client
     /// pointed at `api`.
-    fn edit_state(api: &str) -> Arc<State> {
+    pub(crate) fn edit_state(api: &str) -> Arc<State> {
         let fx = crate::git::tests::fixture();
         let cloned = Arc::new(crate::sync::ClonedRepo {
             repo: fx.clone.clone(),

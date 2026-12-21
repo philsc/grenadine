@@ -4,6 +4,10 @@
 //! and list items without their indent. A body whose lines already fit is
 //! left alone.
 
+/// The longest line GitHub's squash merge leaves whole when it makes a
+/// PR's description the commit's message.
+pub const COMMIT_WIDTH: usize = 72;
+
 /// `text` with every paragraph and list item that has a line over `width`
 /// chars rewrapped at `width`. Code, headings, tables, quotes, HTML and the
 /// trailers at the end are kept as they are, as are paragraphs and items
@@ -102,9 +106,22 @@ pub fn reflow(text: &str, width: usize) -> String {
     s
 }
 
+/// The lines of `text` over `width` chars, leaving out the trailers. After
+/// `reflow` those are the ones it can't break, such as code and URLs.
+pub fn overlong(text: &str, width: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[..trailers_start(&lines)]
+        .iter()
+        .copied()
+        .filter(|l| l.chars().count() > width)
+        .collect()
+}
+
 /// Where the trailers at the end of `lines` start: the last paragraph, when
-/// another paragraph comes before it and every one of its lines is a
-/// `Token: value` trailer. `lines.len()` when there are none.
+/// another paragraph comes before it, it starts with a `Token: value`
+/// trailer and every other line is one too, continues one by being
+/// indented, or is git's "(cherry picked from commit ...)".
+/// `lines.len()` when there are none.
 fn trailers_start(lines: &[&str]) -> usize {
     let end = lines
         .iter()
@@ -115,7 +132,10 @@ fn trailers_start(lines: &[&str]) -> usize {
     };
     let last = &lines[blank + 1..end];
     let has_body = lines[..blank].iter().any(|l| !l.trim().is_empty());
-    if has_body && !last.is_empty() && last.iter().all(|l| is_trailer(l)) {
+    let belongs = |l: &str| {
+        is_trailer(l) || l.starts_with([' ', '\t']) || l.starts_with("(cherry picked from commit ")
+    };
+    if has_body && last.first().is_some_and(|l| is_trailer(l)) && last.iter().all(|l| belongs(l)) {
         blank + 1
     } else {
         lines.len()
@@ -351,6 +371,30 @@ Assisted-By: Claude
 Co-authored-by: Someone With A Long Name <someone.with.a.long.name@example.com>"
         );
         assert_eq!(reflow(&body, 72), body);
+    }
+
+    #[test]
+    fn keeps_folded_and_cherry_pick_trailers() {
+        let long = "word ".repeat(20);
+        let body = format!(
+            "\
+Text.
+
+Reviewed-by: Someone {long}
+  who goes on {long}
+(cherry picked from commit 0123456789012345678901234567890123456789 {long})
+Assisted-By: Claude"
+        );
+        assert_eq!(reflow(&body, 72), body);
+        assert!(overlong(&body, 72).is_empty());
+    }
+
+    #[test]
+    fn finds_the_lines_it_cannot_break() {
+        let long = "word ".repeat(20);
+        let code = format!("    code {long}");
+        let body = format!("{long}\n\n{code}\n\nAssisted-By: Claude {long}");
+        assert_eq!(overlong(&reflow(&body, 72), 72), [code.as_str()]);
     }
 
     #[test]
