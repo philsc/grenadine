@@ -197,11 +197,53 @@ fn list_marker(trimmed: &str) -> Option<usize> {
 /// Whether a line is one of the blocks that's never rewrapped: a heading,
 /// table row, quote, HTML or thematic break.
 fn is_verbatim(trimmed: &str) -> bool {
-    trimmed.starts_with('#')
+    is_heading(trimmed)
         || trimmed.starts_with('|')
         || trimmed.starts_with('>')
         || trimmed.starts_with('<')
         || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_'))
+}
+
+/// Whether a line is a heading: one to six "#" and then a space or nothing,
+/// unlike "#12".
+fn is_heading(trimmed: &str) -> bool {
+    let rest = trimmed.trim_start_matches('#');
+    (1..=6).contains(&(trimmed.len() - rest.len()))
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// The tags that start an HTML block even in the middle of a paragraph,
+/// from CommonMark's HTML block conditions 1 and 6. Others, such as
+/// "<br>", don't.
+#[rustfmt::skip]
+const BLOCK_TAGS: &[&str] = &[
+    "address", "article", "aside", "base", "basefont", "blockquote", "body",
+    "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+    "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+    "nav", "noframes", "ol", "optgroup", "option", "p", "param", "pre",
+    "script", "search", "section", "style", "summary", "table", "tbody", "td",
+    "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+];
+
+/// Whether `word` at the start of a line would end the paragraph before it
+/// and start an HTML block: a block tag, a comment or a declaration, but
+/// not an autolink or an inline tag.
+fn starts_html_block(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix('<') else {
+        return false;
+    };
+    if rest.starts_with(['!', '?']) {
+        return true;
+    }
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (tag, after) = rest.split_at(end);
+    (after.is_empty() || after.starts_with('>') || after.starts_with("/>"))
+        && BLOCK_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag))
 }
 
 /// The text of a paragraph or list item, with the first line's `prefix`
@@ -303,8 +345,12 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// Whether a line starting with `word` would start a block other than a
-/// paragraph.
+/// paragraph. This has to be exact about words that can come in long runs,
+/// such as "#12,", since the words it holds for can't be split.
 fn starts_block(word: &str) -> bool {
+    if word.starts_with('<') {
+        return starts_html_block(word);
+    }
     list_marker(&format!("{word} ")).is_some() || is_verbatim(word) || fence_marker(word).is_some()
 }
 
@@ -503,7 +549,22 @@ Assisted-By: Claude"
     #[test]
     fn never_starts_a_line_with_a_block_marker() {
         for marker in [
-            "-", "+", "*", ">", "2.", "3)", "#12", "|", "<br>", "---", "```",
+            "-",
+            "+",
+            "*",
+            ">",
+            ">x",
+            "2.",
+            "3)",
+            "#",
+            "######",
+            "|",
+            "---",
+            "```",
+            "<div>",
+            "</details>",
+            "<details",
+            "<!--",
         ] {
             for pad in 0..8 {
                 let body = format!(
@@ -518,6 +579,37 @@ Assisted-By: Claude"
                 assert_eq!(reflow(&out, 72), out);
             }
         }
+    }
+
+    /// Words that only look like a block marker can start a line, so a run
+    /// of them still wraps.
+    #[test]
+    fn wraps_runs_of_words_that_start_no_block() {
+        for word in [
+            "#380,",
+            "#######",
+            "<foo@example.com>",
+            "<https://example.com>",
+            "<br>",
+            "<T>",
+        ] {
+            let run = vec![word; 20].join(" ");
+            for body in [format!("Part of the stack {run}"), format!("- Item {run}")] {
+                let out = reflow(&body, 72);
+                assert!(fits(&out), "{out}");
+                assert_eq!(out.split_whitespace().count(), body.split(' ').count());
+                assert_eq!(reflow(&out, 72), out);
+            }
+        }
+    }
+
+    #[test]
+    fn wraps_a_paragraph_that_starts_with_an_issue() {
+        let long = "word ".repeat(20);
+        assert!(fits(&reflow(&format!("#12 did this. {long}"), 72)));
+        assert!(fits(&reflow(&format!("Text\n#12 did this. {long}"), 72)));
+        let heading = format!("## Heading {long}");
+        assert_eq!(reflow(&heading, 72), heading);
     }
 
     #[test]
