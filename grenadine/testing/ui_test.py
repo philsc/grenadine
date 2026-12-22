@@ -9,6 +9,7 @@ server only for the classes it has tests from.
 """
 
 import base64
+import contextlib
 import datetime
 import http.client
 import json
@@ -364,9 +365,10 @@ def devin_scenario(tmp: Path) -> dict:
 # deleted sessions with a container they left behind, and finds no stale
 # cleanup items. `commit NAME` has it commit NAME.txt as "Add NAME",
 # `drop NAME` rebases that commit away, `swap` trades the top two
-# commits, `rebase N` rebases the top N commits onto the pushed main's
-# tip, and `update prs ENTRY...` calls the update_prs MCP tool, ENTRY
-# naming a commit as NAME, or NAME:N to update PR #N. The Open PR
+# commits, `merge main` merges the pushed main's tip and `merge pr N` the
+# head of PR #N that grenadine fetched, and `update prs ENTRY...` calls
+# the update_prs MCP tool, ENTRY naming a commit as NAME, or NAME:N to
+# update PR #N. The Open PR
 # wrap-up's naming prompt makes it call update_prs too, naming each new
 # pull request's branch dev/test/<subject>. `hang up` has it ask to run
 # a Bash command and hang up before anyone answers. It says how many
@@ -765,7 +767,9 @@ def git(*args):
 
 
 def sha_of(name):
-    # The sha of the commit whose subject is `Add NAME`.
+    # The sha of the commit whose subject is `Add NAME`, or of HEAD.
+    if name == "HEAD":
+        return git("rev-parse", "HEAD")
     log = git("log", "--format=%H %s")
     return next(l.split(" ", 1)[0] for l in log.splitlines() if l.split(" ", 1)[1] == "Add " + name)
 
@@ -779,10 +783,14 @@ if prompt == "swap":
     top = git("log", "-2", "--format=%H").splitlines()
     git("reset", "--hard", "HEAD~2")
     git("cherry-pick", top[0], top[1])
-# `rebase N` rebases the top N commits onto the pushed main's tip.
-if prompt.startswith("rebase "):
+# `merge main` merges the pushed main's tip, and `merge pr N` the head of
+# PR #N that grenadine fetched.
+if prompt == "merge main":
     git("fetch", "--quiet", "origin", "main")
-    git("rebase", "--onto", "FETCH_HEAD", "HEAD~" + prompt.removeprefix("rebase "))
+    git("merge", "--quiet", "--no-edit", "FETCH_HEAD")
+if prompt.startswith("merge pr "):
+    number = prompt.removeprefix("merge pr ")
+    git("merge", "--quiet", "--no-edit", "refs/grenadine/agent/stack/" + number)
 def update_prs(arguments):
     tool_use = use("mcp__grenadine__update_prs", arguments)
     rpc("initialize", {"protocolVersion": "2025-11-25"}, id=0)
@@ -796,7 +804,7 @@ def update_prs(arguments):
 
 
 # `update prs ENTRY...` calls the update_prs MCP tool, ENTRY naming an
-# "Add NAME" commit, or NAME:N to update PR #N.
+# "Add NAME" commit or HEAD, or NAME:N to update PR #N.
 if prompt.startswith("update prs"):
     prs = []
     for entry in prompt.removeprefix("update prs ").split():
@@ -9864,24 +9872,25 @@ class AgentTest(ServerTestCase):
 
         a, b = pr("Add stack-a"), pr("Add stack-b")
 
-        # A merges while something else lands on main; the agent is asked
-        # to rebase the remaining work onto the trunk's tip.
-        repo.merge(a)
+        # A is squash-merged while something else lands on main; the agent
+        # is asked to merge the trunk's tip into what remains.
         repo.checkout("main")
+        repo.commit(f"Add stack-a (#{a.number})", {"stack-a.txt": "stack-a"})
         repo.commit("Other work", {"other.txt": "other"})
         repo.push("main")
+        repo.merge(a)
         follow_up.fill(f"update prs stack-b:{b.number}")
         follow_up.press("Enter")
         expect(done).to_have_count(4)
         expect(transcript).to_contain_text(f"#{a.number} merged into main")
-        expect(transcript).to_contain_text("git rebase --onto")
+        expect(transcript).to_contain_text("with `git merge")
         self.assertEqual(b.state, "OPEN")
         self.assertEqual(b.base, a.head)
 
-        follow_up.fill("rebase 1")
+        follow_up.fill("merge main")
         follow_up.press("Enter")
         expect(done).to_have_count(5)
-        follow_up.fill(f"update prs stack-b:{b.number}")
+        follow_up.fill(f"update prs HEAD:{b.number}")
         follow_up.press("Enter")
         expect(done).to_have_count(6)
         # B is retargeted at the trunk; the merged A isn't touched.
@@ -9889,12 +9898,11 @@ class AgentTest(ServerTestCase):
         out = self.gh.git(
             "-C",
             str(repo.bare),
-            "rev-list",
-            "--format=%s",
-            "--no-commit-header",
-            f"refs/heads/{b.base}..refs/heads/{b.head}",
+            "diff",
+            "--name-only",
+            f"refs/heads/{b.base}...refs/heads/{b.head}",
         )
-        self.assertEqual(out.splitlines(), ["Add stack-b"])
+        self.assertEqual(out.splitlines(), ["stack-b.txt"])
         self.assertEqual(a.state, "MERGED")
         self.assertEqual(a.issue_comments, [])
 
@@ -9921,13 +9929,13 @@ class AgentTest(ServerTestCase):
         repo.checkout("main")
         return pr
 
-    def _session_from_pr(self, number: int):
+    def _session_from_pr(self, number: int, prompt_text: str = "commit stack-a"):
         """Starts a session from PR `number`; returns its page locators."""
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
         self.page.get_by_label("Permissions").select_option(label="Auto")
         self.page.get_by_label("Start from PR").fill(str(number))
         prompt = self.page.get_by_label("Prompt")
-        prompt.fill("commit stack-a")
+        prompt.fill(prompt_text)
         prompt.press("Enter")
         transcript = self.page.locator(".transcript")
         done = transcript.locator(".turn-end.muted")
@@ -9993,6 +10001,93 @@ class AgentTest(ServerTestCase):
         expect(done).to_have_count(2)
         expect(transcript.locator(".approval.pending")).to_have_count(0)
 
+    def test_two_sessions_push_to_one_pr(self) -> None:
+        repo = self.gh.repo(self.OTHER_REPO)
+        # Session A opens the PR.
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        prompt = self.page.get_by_label("Prompt")
+        prompt.fill("commit shared-a")
+        prompt.press("Enter")
+        transcript = self.page.locator(".transcript")
+        done = transcript.locator(".turn-end.muted")
+        expect(done).to_have_count(1)
+        self.page.locator(".agent-actions").get_by_role(
+            "button", name="Open PR"
+        ).click()
+        expect(transcript.locator(".wrapped-up")).to_contain_text("Opened PR")
+        expect(done).to_have_count(2)
+        session_a = self.page.url
+        pr = next(pr for pr in repo.prs.values() if pr.title == "Add shared-a")
+
+        def tip() -> str:
+            ref = f"refs/heads/{pr.head}"
+            return self.gh.git("-C", str(repo.bare), "rev-parse", ref).strip()
+
+        opened = tip()
+
+        def wait_for_versions(n: int) -> None:
+            url = self.url + f"api/pr/{self.OTHER_REPO}/{pr.number}"
+            versions = []
+            for _ in range(60):
+                with contextlib.suppress(urllib.error.HTTPError):
+                    out = json.loads(urllib.request.urlopen(url).read())
+                    versions = out.get("versions") or []
+                if len(versions) == n:
+                    return
+                time.sleep(0.25)
+            self.fail(f"the PR has {len(versions)} versions")
+
+        wait_for_versions(1)
+
+        # Session B starts from it and adds a commit, which the user
+        # allows, since B didn't open the PR.
+        transcript, done, follow_up = self._session_from_pr(pr.number, "commit fix-b")
+        follow_up.fill(f"update prs fix-b:{pr.number}")
+        follow_up.press("Enter")
+        approval = transcript.locator(".approval.pending")
+        expect(approval).to_contain_text(f"#{pr.number} on {pr.head}")
+        self._allow(transcript)
+        expect(done).to_have_count(2)
+        theirs = tip()
+        self.assertNotEqual(theirs, opened)
+        wait_for_versions(2)
+        self.page.goto(self.url + f"#/{self.OTHER_REPO}/{pr.number}")
+        expect(
+            self.page.locator(".file-header .path", has_text=exactly("fix-b.txt"))
+        ).to_be_visible(timeout=15_000)
+
+        # A's next push doesn't contain B's commit, so it's refused. Once
+        # A merged that, it goes through, and nobody is asked.
+        self.page.goto(session_a)
+        transcript = self.page.locator(".transcript")
+        done = transcript.locator(".turn-end.muted")
+        expect(done).to_have_count(2)
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("commit more-a")
+        follow_up.press("Enter")
+        expect(done).to_have_count(3)
+        follow_up.fill(f"update prs more-a:{pr.number}")
+        follow_up.press("Enter")
+        expect(done).to_have_count(4)
+        expect(transcript).to_contain_text(f"#{pr.number} is at {theirs} now")
+        self.assertEqual(tip(), theirs)
+        follow_up.fill(f"merge pr {pr.number}")
+        follow_up.press("Enter")
+        expect(done).to_have_count(5)
+        follow_up.fill(f"update prs HEAD:{pr.number}")
+        follow_up.press("Enter")
+        expect(done).to_have_count(6)
+        out = self.gh.git(
+            "-C",
+            str(repo.bare),
+            "diff",
+            "--name-only",
+            f"refs/heads/main...refs/heads/{pr.head}",
+        )
+        self.assertEqual(out.splitlines(), ["fix-b.txt", "more-a.txt", "shared-a.txt"])
+        self.assertEqual(pr.state, "OPEN")
+
     def test_update_prs_joins_a_foreign_stack(self) -> None:
         repo = self.gh.repo(self.OTHER_REPO)
         x = self._foreign_pr(repo, "x", "main")
@@ -10012,13 +10107,13 @@ class AgentTest(ServerTestCase):
         )
         self.assertEqual(repo.stacks[stack_number], [x.number, s.number, a.number])
 
-        # More work appends the same way.
+        # S stays as it is and isn't the session's anymore, so more work
+        # appends without asking.
         follow_up.fill("commit stack-b")
         follow_up.press("Enter")
         expect(done).to_have_count(3)
         follow_up.fill(f"update prs stack-a:{a.number} stack-b")
         follow_up.press("Enter")
-        self._allow(transcript)
         expect(done).to_have_count(4)
         b = max(
             (pr for pr in repo.prs.values() if pr.title == "Add stack-b"),
@@ -10035,7 +10130,6 @@ class AgentTest(ServerTestCase):
         expect(done).to_have_count(5)
         follow_up.fill(f"update prs stack-b:{b.number}")
         follow_up.press("Enter")
-        self._allow(transcript)
         expect(done).to_have_count(6)
         stack = next(s for s in repo.stacks.values() if b.number in s)
         self.assertEqual(stack, [x.number, s.number, b.number])

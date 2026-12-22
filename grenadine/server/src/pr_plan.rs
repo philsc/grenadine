@@ -1,21 +1,24 @@
 //! Plans which of the session's commits go into which pull requests when
-//! `update_prs` lands them: each PR takes a run of commits, up to its tip,
-//! and is either an open one of the session's or a new one. Without a
-//! mapping the commits keep the open PRs in order, one commit each; the
-//! `prs` argument names each PR's tip commit by SHA, so PRs can be added,
-//! dropped, reordered and given several commits anywhere.
+//! `update_prs` lands them: each PR takes the commits up to its tip that
+//! the PR below it doesn't have, and is either an open one of the
+//! session's or a new one. The `prs` argument names each PR's tip commit
+//! by SHA, so PRs can be added, left out, reordered and given several
+//! commits anywhere; `default_specs` works the tips out without it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
-use grenadine_core::api::{LandedPr, Stack};
+use grenadine_core::api::Stack;
 use serde::Deserialize;
 
 use crate::agent::stack_branch;
+use crate::db::AssociatedPr;
 use crate::github::GhStack;
 
 /// One entry of `update_prs`'s `prs` argument: the tip commit of a PR,
 /// the one `pr` names or a new one when `pr` is omitted. The PR takes the
 /// commits after the previous entry's tip up to `commit`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct PrSpec {
     /// A full or abbreviated SHA of one of the session's commits.
     pub commit: String,
@@ -25,214 +28,325 @@ pub struct PrSpec {
     /// `pr` omitted.
     #[serde(default)]
     pub branch: Option<String>,
+    /// The PR's title; omitted, an open PR keeps its own, and a new one
+    /// gets its first commit's.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The PR's description, like `title`.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A commit of the worktree that the stack's base doesn't have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub message: String,
+}
+
+impl Commit {
+    fn is_merge(&self) -> bool {
+        self.parents.len() > 1
+    }
+}
+
+/// Those of `commits` that `tip` contains, itself included; none when
+/// `tip` isn't one of them.
+pub fn reachable(commits: &[Commit], tip: &str) -> BTreeSet<String> {
+    let by_sha: HashMap<&str, &Commit> = commits.iter().map(|c| (c.sha.as_str(), c)).collect();
+    let mut seen = BTreeSet::new();
+    let mut next = vec![tip];
+    while let Some(sha) = next.pop() {
+        if let Some(c) = by_sha.get(sha)
+            && seen.insert(c.sha.clone())
+        {
+            next.extend(c.parents.iter().map(String::as_str));
+        }
+    }
+    seen
 }
 
 /// One PR of the stack: its tip commit `sha`, how many `commits` it has,
-/// the `message` of its bottom commit, which titles a new PR, and the PR
+/// the `message` of its first commit, which titles a new PR, and the PR
 /// it is, an open one of the session's or a new one (`pr: None`) on
-/// `branch`.
+/// `branch`. `title` and `description` replace the PR's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     pub sha: String,
     pub commits: usize,
     pub message: String,
     pub branch: String,
-    pub pr: Option<LandedPr>,
+    pub pr: Option<AssociatedPr>,
+    pub title: Option<String>,
+    pub description: Option<String>,
 }
 
-/// Matches `commits` (sha, message; oldest first) to the session's `open`
-/// PRs (bottom first). `taken` is the branch of every PR the session ever
-/// landed, open or not: a new PR must not take one, since the branch may
-/// still serve another PR. `closed` is the landed PRs the user closed.
-/// Returns the plan, bottom first, and the open PRs it drops.
+/// `numbers` as "#1, #2".
+pub fn list(numbers: &[u64]) -> String {
+    numbers
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `commits` as a list for the agent, one line each.
+pub fn commit_list(commits: &[Commit]) -> String {
+    commits
+        .iter()
+        .map(|c| {
+            format!(
+                "- {} {}",
+                short(&c.sha),
+                c.message.lines().next().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `prs` argument for a call without one, and whether it can be used
+/// as it is; if not, it's only what the agent is shown as a suggestion.
+///
+/// `open` is the session's open PRs, bottom first, and `heads` where the
+/// session last saw them. While the worktree still contains all of these
+/// heads they are the PRs' tips, and commits on top could go into the top
+/// PR or into new ones, which only the agent knows. Otherwise something
+/// was rewritten, and the commits map by position when there are as many
+/// as PRs, unless `closed`: then a PR that was closed left a gap.
+/// `known` is the commits of PRs the call leaves out.
+pub fn default_specs(
+    commits: &[Commit],
+    open: &[AssociatedPr],
+    heads: &BTreeMap<u64, String>,
+    known: &BTreeSet<String>,
+    closed: bool,
+) -> (Vec<PrSpec>, bool) {
+    let spec = |commit: &str, pr: Option<u64>| PrSpec {
+        commit: commit.to_owned(),
+        pr,
+        ..PrSpec::default()
+    };
+    if let Some(mut specs) = specs_at_heads(commits, open, heads) {
+        let top = specs.last().map(|s| s.commit.clone()).unwrap_or_default();
+        let has = reachable(commits, &top);
+        let rest: Vec<&Commit> = commits
+            .iter()
+            .filter(|c| !has.contains(&c.sha) && !known.contains(&c.sha))
+            .collect();
+        if rest.is_empty() {
+            return (specs, true);
+        }
+        // A merge brings something into the PRs that are there.
+        if rest.iter().any(|c| c.is_merge()) {
+            if let (Some(last), Some(head)) = (specs.last_mut(), rest.last()) {
+                last.commit = head.sha.clone();
+            }
+        } else {
+            specs.extend(rest.iter().map(|c| spec(&c.sha, None)));
+        }
+        return (specs, false);
+    }
+    let own: Vec<&Commit> = commits.iter().filter(|c| !known.contains(&c.sha)).collect();
+    let specs = own
+        .iter()
+        .enumerate()
+        .map(|(i, c)| spec(&c.sha, open.get(i).map(|pr| pr.number)))
+        .collect();
+    let one_each = own.len() == open.len() && !own.iter().any(|c| c.is_merge());
+    (specs, one_each && !closed)
+}
+
+/// `open`'s PRs with their `heads` as tips, when all of these are among
+/// `commits` and each contains the one before it.
+fn specs_at_heads(
+    commits: &[Commit],
+    open: &[AssociatedPr],
+    heads: &BTreeMap<u64, String>,
+) -> Option<Vec<PrSpec>> {
+    let mut below = BTreeSet::new();
+    let mut specs = Vec::new();
+    for pr in open {
+        let head = heads.get(&pr.number)?;
+        let has = reachable(commits, head);
+        if has.is_empty() || below.contains(head) || !below.is_subset(&has) {
+            return None;
+        }
+        below = has;
+        specs.push(PrSpec {
+            commit: head.clone(),
+            pr: Some(pr.number),
+            ..PrSpec::default()
+        });
+    }
+    (!specs.is_empty()).then_some(specs)
+}
+
+/// Matches `commits` (oldest first) to the session's `open` PRs and new
+/// ones as `specs` says, bottom first. `taken` is the branch of every PR
+/// the session ever had: a new PR must not take one, since the branch may
+/// still serve another PR. `known` is the commits of PRs the call leaves
+/// out, which may stay on top of the last tip.
 pub fn plan_prs(
     session_branch: &str,
-    commits: &[(String, String)],
-    open: &[LandedPr],
+    commits: &[Commit],
+    open: &[AssociatedPr],
     taken: &[String],
-    closed: &[u64],
-    specs: Option<&[PrSpec]>,
-) -> Result<(Vec<Planned>, Vec<LandedPr>)> {
-    // Each PR as the index of its tip in `commits`, the open PR it is,
-    // and the branch the agent picked for a new one.
-    let tips: Vec<(usize, Option<LandedPr>, Option<String>)> = match specs {
-        None => {
-            // Without a mapping a closed PR's commit can't be told from
-            // the ones after it.
-            if !closed.is_empty() {
-                let numbers = closed
-                    .iter()
-                    .map(|n| format!("#{n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "the session's pull requests {numbers} were closed, so its commits can't \
-                     be mapped by position; call `update_prs` again with `prs` to choose \
-                     which commits go into which pull request"
-                );
-            }
-            if commits.len() < open.len() {
-                bail!(
-                    "the session has {} commits but opened {} pull requests, so they can't be \
-                     mapped one commit per pull request; pass `prs` naming each pull \
-                     request's tip commit",
-                    commits.len(),
-                    open.len()
-                );
-            }
-            (0..commits.len())
-                .map(|i| (i, open.get(i).cloned(), None))
-                .collect()
+    known: &BTreeSet<String>,
+    specs: &[PrSpec],
+) -> Result<Vec<Planned>> {
+    let expected = commit_list(commits);
+    if specs.is_empty() {
+        bail!(
+            "`prs` must name each pull request's tip commit, bottom first; the commits are:\n\
+             {expected}"
+        );
+    }
+    let mut planned: Vec<Planned> = Vec::with_capacity(specs.len());
+    let mut below: BTreeSet<String> = BTreeSet::new();
+    for spec in specs {
+        let hex = spec.commit.len() >= 7 && spec.commit.chars().all(|c| c.is_ascii_hexdigit());
+        let found = commits
+            .iter()
+            .find(|c| hex && c.sha.starts_with(&spec.commit) && !below.contains(&c.sha));
+        let Some(tip) = found else {
+            bail!(
+                "`{}` doesn't name a commit above the previous entry's; `prs` names each pull \
+                 request's tip commit, bottom first, and the commits are:\n{expected}",
+                spec.commit,
+            );
+        };
+        let has = reachable(commits, &tip.sha);
+        if let Some(previous) = planned.last()
+            && !below.is_subset(&has)
+        {
+            bail!(
+                "`{}` doesn't contain `{}`, the tip of the pull request below it; merge that one \
+                 into it first, e.g. with `git merge`",
+                short(&tip.sha),
+                short(&previous.sha),
+            );
         }
-        Some(specs) => {
-            let expected = commits
-                .iter()
-                .map(|(sha, message)| {
-                    format!(
-                        "- {} {}",
-                        short(sha),
-                        message.lines().next().unwrap_or_default()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if specs.is_empty() {
-                bail!(
-                    "`prs` must name each pull request's tip commit, bottom first; the commits \
-                     are:\n{expected}"
-                );
-            }
-            let mut tips = Vec::with_capacity(specs.len());
-            let mut next = 0;
-            for (i, spec) in specs.iter().enumerate() {
-                let hex =
-                    spec.commit.len() >= 7 && spec.commit.chars().all(|c| c.is_ascii_hexdigit());
-                let found = (next..commits.len()).find(|&k| commits[k].0.starts_with(&spec.commit));
-                let Some(k) = found.filter(|_| hex) else {
-                    bail!(
-                        "`{}` doesn't name a commit above the previous entry's; `prs` names \
-                         each pull request's tip commit, bottom first, and the commits are:\n\
-                         {expected}",
-                        spec.commit,
-                    );
-                };
-                next = k + 1;
-                let pr = match spec.pr {
-                    None => None,
-                    Some(number) => match open.iter().find(|pr| pr.number == number) {
-                        Some(pr) if specs[..i].iter().all(|s| s.pr != Some(number)) => {
-                            Some(pr.clone())
-                        }
-                        Some(_) => bail!("#{number} can only have one tip commit in `prs`"),
-                        None => bail!("#{number} isn't one of this session's open pull requests"),
-                    },
-                };
-                if let (Some(number), Some(_)) = (spec.pr, &spec.branch) {
-                    bail!(
-                        "a pull request's branch can't change; drop `branch` from the entry \
-                         for #{number}"
-                    );
+        let pr = match spec.pr {
+            None => None,
+            Some(number) => match open.iter().find(|pr| pr.number == number) {
+                Some(_)
+                    if planned
+                        .iter()
+                        .any(|p| p.pr.as_ref().is_some_and(|pr| pr.number == number)) =>
+                {
+                    bail!("#{number} can only have one tip commit in `prs`")
                 }
-                tips.push((k, pr, spec.branch.clone()));
-            }
-            if next != commits.len() {
-                bail!(
-                    "the last entry of `prs` must be the top commit, {}, or the commits above \
-                     it would go into no pull request; the commits are:\n{expected}",
-                    short(&commits[commits.len() - 1].0)
-                );
-            }
-            tips
-        }
-    };
-    let mut dropped: Vec<bool> = vec![true; open.len()];
-    let mut planned = Vec::with_capacity(tips.len());
-    let mut branches: Vec<String> = Vec::new();
-    let mut bottom = 0;
-    for (tip, pr, picked) in tips {
-        let branch = match &pr {
-            Some(pr) => {
-                dropped[open.iter().position(|o| o.number == pr.number).unwrap()] = false;
-                pr.branch.clone()
-            }
-            None => match picked {
-                // A branch the agent picked: it must be new, like a
-                // generated one.
-                Some(branch) => {
-                    if branches.contains(&branch) {
-                        bail!("two pull requests can't share the branch `{branch}`");
-                    }
-                    // Any branch a PR of the session ever used may still
-                    // be that PR's head.
-                    if taken.contains(&branch) {
-                        bail!(
-                            "a pull request of this session already uses the branch `{branch}`; \
-                             pick another one"
-                        );
-                    }
-                    branch
-                }
-                // A fresh branch: any branch a PR of the session ever used
-                // may still be that PR's head.
-                None => (0..)
-                    .map(|k| stack_branch(session_branch, k))
-                    .find(|b| !taken.contains(b) && !branches.contains(b))
-                    .unwrap(),
+                Some(pr) => Some(pr.clone()),
+                None => bail!("{}", not_associated(number)),
             },
         };
-        branches.push(branch.clone());
+        let branch = match (&pr, &spec.branch) {
+            (Some(pr), Some(_)) => bail!(
+                "a pull request's branch can't change; drop `branch` from the entry for #{}",
+                pr.number
+            ),
+            (Some(pr), None) => pr.branch.clone(),
+            // A branch the agent picked: it must be new, like a generated
+            // one.
+            (None, Some(branch)) => {
+                if planned.iter().any(|p| p.branch == *branch) {
+                    bail!("two pull requests can't share the branch `{branch}`");
+                }
+                // Any branch a PR of the session ever used may still be
+                // that PR's head.
+                if taken.contains(branch) {
+                    bail!(
+                        "a pull request of this session already uses the branch `{branch}`; pick \
+                         another one"
+                    );
+                }
+                branch.clone()
+            }
+            (None, None) => (0..)
+                .map(|k| stack_branch(session_branch, k))
+                .find(|b| !taken.contains(b) && planned.iter().all(|p| p.branch != *b))
+                .unwrap(),
+        };
+        if spec.title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+            bail!("the `title` for `{}` is empty", spec.commit);
+        }
+        let own: Vec<&Commit> = commits
+            .iter()
+            .filter(|c| has.contains(&c.sha) && !below.contains(&c.sha))
+            .collect();
+        let first = own.iter().find(|c| !c.is_merge()).unwrap_or(&own[0]);
         planned.push(Planned {
-            sha: commits[tip].0.clone(),
-            commits: tip + 1 - bottom,
-            message: commits[bottom].1.clone(),
+            sha: tip.sha.clone(),
+            commits: own.len(),
+            message: first.message.clone(),
             branch,
             pr,
+            title: spec.title.clone(),
+            description: spec.description.clone(),
         });
-        bottom = tip + 1;
+        below = has;
     }
-    let dropped = open
+    let above: Vec<Commit> = commits
         .iter()
-        .zip(dropped)
-        .filter(|(_, dropped)| *dropped)
-        .map(|(pr, _)| pr.clone())
+        .filter(|c| !below.contains(&c.sha) && !known.contains(&c.sha))
+        .cloned()
         .collect();
-    Ok((planned, dropped))
+    if let Some(top) = above.last() {
+        bail!(
+            "the last entry of `prs` must be the top commit, {}, or these commits would go into \
+             no pull request:\n{}\nIf they belong to a pull request this call leaves out, take \
+             them off HEAD first, e.g. with `git reset --keep {}`; the commits are:\n{expected}",
+            short(&top.sha),
+            commit_list(&above),
+            planned.last().map(|p| short(&p.sha)).unwrap_or_default(),
+        );
+    }
+    Ok(planned)
 }
 
-/// Checks a plan against `source`, the PR the session started from when
-/// the session took over its commits: it isn't the session's to close, so
-/// it stays in the plan, and its base is the session's trunk, so it stays
-/// at the bottom. Neither may the plan drop a PR in `leased`, one the
-/// session took over and hasn't pushed to yet.
-pub fn check_source(
-    planned: &[Planned],
-    dropped: &[LandedPr],
-    source: Option<u64>,
-    leased: &[u64],
-) -> Result<()> {
-    if let Some(pr) = dropped.iter().find(|pr| leased.contains(&pr.number)) {
-        bail!(
-            "#{} is a pull request this session took over and hasn't pushed to yet, so it \
-             can't be dropped; keep an entry for it in `prs`",
-            pr.number
-        );
-    }
-    let Some(source) = source else {
-        return Ok(());
+/// Why `update_prs` can't do anything to the PR `number`.
+pub fn not_associated(number: u64) -> String {
+    format!(
+        "#{number} isn't one of this session's open pull requests; join it with manage_prs \
+         first, if it's stacked with them"
+    )
+}
+
+/// An open PR of a session with its head branch and the branch it merges
+/// into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Based {
+    pub number: u64,
+    pub branch: String,
+    pub base: String,
+}
+
+/// Splits `prs` into runs in which each PR is stacked on the one before
+/// it, bottom first. One run means they're a single chain. A fork ends a
+/// run, and each of its branches starts one.
+pub fn runs(prs: &[Based]) -> Vec<Vec<u64>> {
+    let parent = |pr: &Based| prs.iter().find(|p| p.branch == pr.base).map(|p| p.number);
+    let children = |number: u64| -> Vec<u64> {
+        prs.iter()
+            .filter(|p| parent(p) == Some(number) && p.number != number)
+            .map(|p| p.number)
+            .collect()
     };
-    if dropped.iter().any(|pr| pr.number == source) {
-        bail!(
-            "#{source} is the pull request this session started from, so it can't be dropped; \
-             keep an entry for it in `prs`, at the bottom"
-        );
-    }
-    match planned.first().and_then(|p| p.pr.as_ref()) {
-        Some(pr) if pr.number == source => Ok(()),
-        _ => bail!(
-            "#{source} is the pull request this session started from, so its entry must be the \
-             bottom one of `prs`"
-        ),
-    }
+    prs.iter()
+        .filter(|p| match parent(p) {
+            None => true,
+            Some(on) => children(on).len() > 1,
+        })
+        .map(|p| {
+            let mut run = vec![p.number];
+            while let [one] = children(run[run.len() - 1])[..] {
+                run.push(one);
+            }
+            run
+        })
+        .collect()
 }
 
 /// The open PRs stacked on a PR, as far as they go one on another.
@@ -247,7 +361,7 @@ pub enum Above {
 }
 
 /// The open PRs of `stack` whose parent is `number`.
-fn open_children(stack: &Stack, number: u64) -> Vec<u64> {
+pub fn open_children(stack: &Stack, number: u64) -> Vec<u64> {
     stack
         .prs
         .iter()
@@ -281,13 +395,6 @@ pub fn chain_above(stack: &Stack, number: u64) -> Above {
 /// linear run of open PRs, each the parent of the next; otherwise says
 /// why they aren't.
 pub fn chain(stack: &Stack, members: &[u64]) -> Result<Vec<u64>> {
-    let list = |numbers: &[u64]| {
-        numbers
-            .iter()
-            .map(|n| format!("#{n}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     for n in members {
         match stack.prs.iter().find(|p| p.number == *n) {
             Some(p) if p.state == "OPEN" => {}
@@ -325,7 +432,7 @@ pub fn chain(stack: &Stack, members: &[u64]) -> Result<Vec<u64>> {
             [one] => ordered.push(*one),
             many => bail!(
                 "{} are all stacked on #{top}, so they don't make one linear chain; a session \
-                 manages a single chain of pull requests",
+                 works on a single chain of pull requests",
                 list(many)
             ),
         }
@@ -356,56 +463,48 @@ pub enum StackOp {
 }
 
 /// Plans the GitHub stack work after landing. `ours` is the session's
-/// PRs after this landing, bottom first; `session_prs` every PR number
-/// the session has had; `source` the PR the session started from;
-/// `ours_stack`/`source_stack` the stack a session or source PR is in;
-/// `retargeted` the kept PRs whose base moves, which GitHub may refuse
-/// for a stacked PR, so theirs comes apart first.
+/// PRs after this landing, bottom first; `closed` the ones it closes;
+/// `base` the PR `ours` are stacked on, if any; `ours_stack`/`base_stack`
+/// the stack a session PR or the base PR is in; `retargeted` the kept PRs
+/// whose base moves, which GitHub may refuse for a stacked PR, so theirs
+/// comes apart first.
 pub fn plan_stack(
     ours: &[u64],
-    session_prs: &[u64],
-    source: Option<u64>,
+    closed: &[u64],
+    base: Option<u64>,
     ours_stack: Option<&GhStack>,
-    source_stack: Option<&GhStack>,
+    base_stack: Option<&GhStack>,
     retargeted: &[u64],
 ) -> StackOp {
     // The stack the session's PRs join, G, and what it should end up
     // holding, F, bottom first. PRs that aren't the session's are left
     // alone, so foreign members stay in place.
     let (g, f): (Option<&GhStack>, Vec<u64>) = match ours_stack {
-        Some(g) => (
-            Some(g),
-            [
-                g.open
-                    .iter()
-                    .filter(|n| !session_prs.contains(n))
-                    .copied()
-                    .collect(),
-                ours.to_vec(),
-            ]
-            .concat(),
-        ),
-        None => match source {
-            Some(s) => match source_stack {
-                Some(ss) if ss.open.last() == Some(&s) => (
-                    Some(ss),
-                    [
-                        ss.open
-                            .iter()
-                            .filter(|n| !session_prs.contains(n))
-                            .copied()
-                            .collect(),
-                        ours.to_vec(),
-                    ]
-                    .concat(),
-                ),
-                // The source sits in the middle of a stack; only the
+        Some(g) => {
+            let mine = |n: &u64| ours.contains(n) || closed.contains(n);
+            let at = g.open.iter().position(mine).unwrap_or(g.open.len());
+            let foreign =
+                |part: &[u64]| -> Vec<u64> { part.iter().filter(|n| !mine(n)).copied().collect() };
+            let (below, above) = (foreign(&g.open[..at]), foreign(&g.open[at..]));
+            // New PRs on top fork off from someone else's above, and a
+            // GitHub stack is linear, so they stay out of it.
+            let forks = !above.is_empty() && ours.last().is_some_and(|n| !g.open.contains(n));
+            let ours: Vec<u64> = ours
+                .iter()
+                .filter(|n| !forks || g.open.contains(n))
+                .copied()
+                .collect();
+            (Some(g), [below, ours, above].concat())
+        }
+        None => match base {
+            Some(b) => match base_stack {
+                Some(bs) if bs.open.last() == Some(&b) => {
+                    (Some(bs), [bs.open.clone(), ours.to_vec()].concat())
+                }
+                // The base sits in the middle of a stack; only the
                 // session's own PRs can be stacked on its branch.
                 Some(_) => (None, ours.to_vec()),
-                // The session took over the source's commits, so it's
-                // among the session's PRs already.
-                None if ours.contains(&s) => (None, ours.to_vec()),
-                None => (None, [vec![s], ours.to_vec()].concat()),
+                None => (None, [vec![b], ours.to_vec()].concat()),
             },
             None => (None, ours.to_vec()),
         },
@@ -447,18 +546,27 @@ mod tests {
     use super::*;
 
     /// `n` commits named c1..cn with hex SHAs, oldest first.
-    fn commits(n: usize) -> Vec<(String, String)> {
-        (1..=n)
-            .map(|i| (format!("{i:040x}"), format!("Add c{i}\n\nBody of c{i}.")))
-            .collect()
+    fn commits(n: usize) -> Vec<Commit> {
+        (1..=n).map(|i| commit(i, &[i - 1])).collect()
     }
 
-    fn pr(number: u64, branch: &str) -> LandedPr {
-        LandedPr {
+    /// Commit `c{i}` on `parents`; 0 is the stack's base.
+    fn commit(i: usize, parents: &[usize]) -> Commit {
+        Commit {
+            sha: format!("{i:040x}"),
+            parents: parents.iter().map(|p| format!("{p:040x}")).collect(),
+            message: format!("Add c{i}\n\nBody of c{i}."),
+        }
+    }
+
+    fn pr(number: u64, branch: &str) -> AssociatedPr {
+        AssociatedPr {
             number,
             url: format!("https://github.com/o/n/pull/{number}"),
             branch: branch.into(),
-            lease: None,
+            opened: true,
+            pushed: true,
+            seen: None,
         }
     }
 
@@ -466,7 +574,7 @@ mod tests {
         PrSpec {
             commit: sha.into(),
             pr,
-            branch: None,
+            ..PrSpec::default()
         }
     }
 
@@ -477,55 +585,87 @@ mod tests {
         }
     }
 
-    /// The landed branches `open` implies.
-    fn taken(open: &[LandedPr]) -> Vec<String> {
+    /// The branches `open` implies.
+    fn taken(open: &[AssociatedPr]) -> Vec<String> {
         open.iter().map(|pr| pr.branch.clone()).collect()
     }
 
+    /// `plan_prs` on branch `b`, as each PR's branch and number.
     fn plan(
-        result: Result<(Vec<Planned>, Vec<LandedPr>)>,
-    ) -> (Vec<(String, Option<u64>)>, Vec<u64>) {
-        let (planned, dropped) = result.unwrap();
-        (
-            planned
-                .into_iter()
-                .map(|p| (p.branch, p.pr.map(|pr| pr.number)))
-                .collect(),
-            dropped.into_iter().map(|pr| pr.number).collect(),
-        )
+        commits: &[Commit],
+        open: &[AssociatedPr],
+        specs: &[PrSpec],
+    ) -> Result<Vec<(String, Option<u64>)>> {
+        let known = BTreeSet::new();
+        let planned = plan_prs("b", commits, open, &taken(open), &known, specs)?;
+        Ok(planned
+            .into_iter()
+            .map(|p| (p.branch, p.pr.map(|pr| pr.number)))
+            .collect())
     }
 
-    /// Without `prs`, commits keep the open PRs in order and new commits
-    /// get new PRs on the next stack branches.
+    fn plan_error(commits: &[Commit], open: &[AssociatedPr], specs: &[PrSpec]) -> String {
+        format!("{:#}", plan(commits, open, specs).unwrap_err())
+    }
+
+    /// `default_specs` with the PRs last seen at `heads`, as each entry's
+    /// commit number and PR.
+    fn default(
+        commits: &[Commit],
+        open: &[AssociatedPr],
+        heads: &[(u64, usize)],
+        closed: bool,
+    ) -> (Vec<(usize, Option<u64>)>, bool) {
+        let heads = heads
+            .iter()
+            .map(|(pr, c)| (*pr, format!("{c:040x}")))
+            .collect();
+        let (specs, ready) = default_specs(commits, open, &heads, &BTreeSet::new(), closed);
+        let specs = specs
+            .into_iter()
+            .map(|s| (usize::from_str_radix(&s.commit, 16).unwrap(), s.pr))
+            .collect();
+        (specs, ready)
+    }
+
+    /// Without `prs`, PRs whose heads the worktree still has are pushed as
+    /// they are, and new commits on top are only suggested as new PRs.
     #[test]
-    fn positional_append() {
-        let commits = commits(3);
+    fn defaults_to_the_heads_last_seen() {
+        let open = [pr(24, "b"), pr(25, "b-2")];
+        let heads = [(24, 2), (25, 3)];
+        assert_eq!(
+            default(&commits(3), &open, &heads, false),
+            (vec![(2, Some(24)), (3, Some(25))], true)
+        );
+        assert_eq!(
+            default(&commits(4), &open, &heads, false),
+            (vec![(2, Some(24)), (3, Some(25)), (4, None)], false)
+        );
+        // A merge on top goes into the top PR.
+        let mut merged = commits(4);
+        merged.push(commit(5, &[3, 4]));
+        assert_eq!(
+            default(&merged, &open, &heads, false),
+            (vec![(2, Some(24)), (5, Some(25))], false)
+        );
+    }
+
+    /// Rewritten commits map one per PR, unless there aren't as many or a
+    /// closed PR leaves the positions ambiguous.
+    #[test]
+    fn defaults_by_position() {
         let open = [pr(24, "b"), pr(25, "b-2")];
         assert_eq!(
-            plan(plan_prs("b", &commits, &open, &taken(&open), &[], None)),
-            (
-                vec![
-                    ("b".into(), Some(24)),
-                    ("b-2".into(), Some(25)),
-                    ("b-3".into(), None),
-                ],
-                vec![]
-            )
+            default(&commits(2), &open, &[(24, 9), (25, 2)], false),
+            (vec![(1, Some(24)), (2, Some(25))], true)
         );
-    }
-
-    /// Fewer commits than open PRs is an error that points at `prs`.
-    #[test]
-    fn positional_too_few() {
-        let commits = commits(1);
-        let open = [pr(24, "b"), pr(25, "b-2")];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], None).unwrap_err();
-        let text = format!("{e:#}");
-        assert!(
-            text.contains("1 commits but opened 2 pull requests"),
-            "{text}"
+        assert!(!default(&commits(2), &open, &[], true).1);
+        assert!(!default(&commits(1), &open, &[], false).1);
+        assert_eq!(
+            default(&commits(1), &[], &[], false),
+            (vec![(1, None)], false)
         );
-        assert!(text.contains("pass `prs`"), "{text}");
     }
 
     /// A mapping reorders the commits' PRs; each keeps its branch.
@@ -533,80 +673,45 @@ mod tests {
     fn reorder() {
         let commits = commits(2);
         let open = [pr(24, "b"), pr(25, "b-2")];
-        let specs = [spec(&commits[1].0, Some(25)), spec(&commits[0].0, Some(24))];
-        // The SHAs are out of order, so this fails before reordering: swap
-        // the commits instead.
-        assert!(plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).is_err());
-        let reversed: Vec<_> = commits.iter().rev().cloned().collect();
+        let specs = [
+            spec(&commits[0].sha, Some(25)),
+            spec(&commits[1].sha, Some(24)),
+        ];
         assert_eq!(
-            plan(plan_prs(
-                "b",
-                &reversed,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (
-                vec![("b-2".into(), Some(25)), ("b".into(), Some(24))],
-                vec![]
-            )
+            plan(&commits, &open, &specs).unwrap(),
+            [("b-2".into(), Some(25)), ("b".into(), Some(24))]
         );
     }
 
-    /// A PR no commit names is dropped; the ones kept stay on their
-    /// branches.
+    /// Each tip has to contain the one below it: a merge does, a commit
+    /// next to it doesn't. The commits of a PR left out may stay on top.
     #[test]
-    fn drop_middle_and_top() {
-        let commits = commits(3);
-        let open = [pr(24, "b"), pr(25, "b-2"), pr(26, "b-3")];
-        let specs = [
-            spec(&commits[0].0, Some(24)),
-            spec(&commits[1].0, None),
-            spec(&commits[2].0, Some(26)),
+    fn tips_contain_the_ones_below() {
+        let open = [pr(24, "b"), pr(25, "b-2")];
+        // c1 is #24, c2 on it #25, c3 a fix to #24, c4 merges it into #25.
+        let mut commits = vec![
+            commit(1, &[0]),
+            commit(2, &[1]),
+            commit(3, &[1]),
+            commit(4, &[2, 3]),
         ];
-        assert_eq!(
-            plan(plan_prs(
-                "b",
-                &commits,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (
-                vec![
-                    ("b".into(), Some(24)),
-                    ("b-4".into(), None),
-                    ("b-3".into(), Some(26)),
-                ],
-                vec![25]
-            )
-        );
+        let specs = |top: usize| {
+            [
+                spec(&commits[2].sha, Some(24)),
+                spec(&format!("{top:040x}"), Some(25)),
+            ]
+        };
+        assert_eq!(plan(&commits, &open, &specs(4)).unwrap().len(), 2);
+        let text = plan_error(&commits, &open, &specs(2));
+        assert!(text.contains("doesn't contain"), "{text}");
+        assert!(text.contains("git merge"), "{text}");
 
-        let specs = [
-            spec(&commits[0].0, Some(24)),
-            spec(&commits[1].0, Some(25)),
-            spec(&commits[2].0, None),
-        ];
-        assert_eq!(
-            plan(plan_prs(
-                "b",
-                &commits,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (
-                vec![
-                    ("b".into(), Some(24)),
-                    ("b-2".into(), Some(25)),
-                    ("b-4".into(), None),
-                ],
-                vec![26]
-            )
-        );
+        let specs = specs(4);
+        commits.push(commit(5, &[4]));
+        let text = plan_error(&commits, &open, &specs);
+        assert!(text.contains("must be the top commit"), "{text}");
+        let known = BTreeSet::from([commits[4].sha.clone()]);
+        plan_prs("b", &commits, &open, &[], &known, &specs).unwrap();
     }
 
     /// A branch a PR the session landed ever used stays taken, even by a
@@ -618,23 +723,9 @@ mod tests {
         // one, on "b-3".
         let open = [pr(26, "b-3")];
         let taken = vec!["b".to_owned(), "b-2".to_owned(), "b-3".to_owned()];
-        let specs = [spec(&commits[0].0, Some(26)), spec(&commits[1].0, None)];
-        assert_eq!(
-            plan(plan_prs("b", &commits, &open, &taken, &[], Some(&specs))),
-            (vec![("b-3".into(), Some(26)), ("b-4".into(), None)], vec![])
-        );
-    }
-
-    /// Without a mapping, a closed PR leaves the commits' positions
-    /// ambiguous, so the call has to name them.
-    #[test]
-    fn positional_with_a_closed_pr() {
-        let commits = commits(3);
-        let open = [pr(24, "b"), pr(26, "b-3")];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[25], None).unwrap_err();
-        let text = format!("{e:#}");
-        assert!(text.contains("#25"), "{text}");
-        assert!(text.contains("`prs`"), "{text}");
+        let specs = [spec(&commits[0].sha, Some(26)), spec(&commits[1].sha, None)];
+        let planned = plan_prs("b", &commits, &open, &taken, &BTreeSet::new(), &specs).unwrap();
+        assert_eq!(planned[1].branch, "b-4");
     }
 
     /// A new commit between kept PRs gets a branch name none of them has.
@@ -643,27 +734,17 @@ mod tests {
         let commits = commits(3);
         let open = [pr(24, "b"), pr(26, "b-3")];
         let specs = [
-            spec(&commits[0].0, Some(24)),
-            spec(&commits[1].0, None),
-            spec(&commits[2].0, Some(26)),
+            spec(&commits[0].sha, Some(24)),
+            spec(&commits[1].sha, None),
+            spec(&commits[2].sha, Some(26)),
         ];
         assert_eq!(
-            plan(plan_prs(
-                "b",
-                &commits,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (
-                vec![
-                    ("b".into(), Some(24)),
-                    ("b-2".into(), None),
-                    ("b-3".into(), Some(26)),
-                ],
-                vec![]
-            )
+            plan(&commits, &open, &specs).unwrap(),
+            [
+                ("b".into(), Some(24)),
+                ("b-2".into(), None),
+                ("b-3".into(), Some(26)),
+            ]
         );
     }
 
@@ -674,48 +755,49 @@ mod tests {
         let commits = commits(2);
         let open = [pr(24, "b"), pr(25, "b-2")];
 
-        let e = plan_prs(
-            "b",
-            &commits,
-            &open,
-            &taken(&open),
-            &[],
-            Some(&[spec(&commits[0].0, None)]),
-        )
-        .unwrap_err();
-        let text = format!("{e:#}");
+        let text = plan_error(&commits, &open, &[spec(&commits[0].sha, None)]);
         assert!(text.contains("must be the top commit"), "{text}");
         assert!(text.contains("Add c1"), "{text}");
 
         // No entries at all.
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&[])).unwrap_err();
-        assert!(format!("{e:#}").contains("tip commit"), "{e:#}");
+        let text = plan_error(&commits, &open, &[]);
+        assert!(text.contains("tip commit"), "{text}");
 
         // Wrong order: the second commit's SHA in the first entry.
-        let specs = [spec(&commits[1].0, Some(24)), spec(&commits[0].0, Some(25))];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
+        let specs = [
+            spec(&commits[1].sha, Some(24)),
+            spec(&commits[0].sha, Some(25)),
+        ];
+        let text = plan_error(&commits, &open, &specs);
         assert!(
-            format!("{e:#}").contains("doesn't name a commit above the previous entry's"),
-            "{e:#}"
+            text.contains("doesn't name a commit above the previous entry's"),
+            "{text}"
         );
 
         // Not a hex SHA at all.
-        let specs = [spec("xyz", None), spec(&commits[1].0, None)];
-        assert!(plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).is_err());
+        let specs = [spec("xyz", None), spec(&commits[1].sha, None)];
+        plan_error(&commits, &open, &specs);
 
-        let specs = [spec(&commits[0].0, Some(99)), spec(&commits[1].0, None)];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
+        let specs = [spec(&commits[0].sha, Some(99)), spec(&commits[1].sha, None)];
+        let text = plan_error(&commits, &open, &specs);
         assert!(
-            format!("{e:#}").contains("#99 isn't one of this session's open pull requests"),
-            "{e:#}"
+            text.contains("#99 isn't one of this session's open pull requests"),
+            "{text}"
         );
 
-        let specs = [spec(&commits[0].0, Some(24)), spec(&commits[1].0, Some(24))];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
-        assert!(
-            format!("{e:#}").contains("#24 can only have one tip commit"),
-            "{e:#}"
-        );
+        let specs = [
+            spec(&commits[0].sha, Some(24)),
+            spec(&commits[1].sha, Some(24)),
+        ];
+        let text = plan_error(&commits, &open, &specs);
+        assert!(text.contains("#24 can only have one tip commit"), "{text}");
+
+        let specs = [PrSpec {
+            title: Some(" ".into()),
+            ..spec(&commits[1].sha, Some(24))
+        }];
+        let text = plan_error(&commits, &open, &specs);
+        assert!(text.contains("is empty"), "{text}");
     }
 
     /// A PR takes the commits from above the tip below it up to its own
@@ -725,13 +807,19 @@ mod tests {
         let commits = commits(5);
         let open = [pr(24, "b"), pr(25, "b-2")];
         let specs = [
-            spec(&commits[2].0, Some(24)),
-            spec(&commits[3].0, None),
-            spec(&commits[4].0[..9], Some(25)),
+            spec(&commits[2].sha, Some(24)),
+            spec(&commits[3].sha, None),
+            spec(&commits[4].sha, Some(25)),
         ];
-        let (planned, dropped) =
-            plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap();
-        assert!(dropped.is_empty());
+        let planned = plan_prs(
+            "b",
+            &commits,
+            &open,
+            &taken(&open),
+            &BTreeSet::new(),
+            &specs,
+        )
+        .unwrap();
         let got: Vec<_> = planned
             .iter()
             .map(|p| {
@@ -746,75 +834,46 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (commits[2].0.as_str(), 3, commits[0].1.as_str(), "b"),
-                (commits[3].0.as_str(), 1, commits[3].1.as_str(), "b-3"),
-                (commits[4].0.as_str(), 1, commits[4].1.as_str(), "b-2"),
+                (commits[2].sha.as_str(), 3, commits[0].message.as_str(), "b"),
+                (
+                    commits[3].sha.as_str(),
+                    1,
+                    commits[3].message.as_str(),
+                    "b-3"
+                ),
+                (
+                    commits[4].sha.as_str(),
+                    1,
+                    commits[4].message.as_str(),
+                    "b-2"
+                ),
             ]
         );
-
-        // All of them in one new PR.
-        let (planned, dropped) = plan_prs(
-            "b",
-            &commits,
-            &open,
-            &taken(&open),
-            &[],
-            Some(&[spec_branch(&commits[4].0, "dev/me/all")]),
-        )
-        .unwrap();
-        assert_eq!(dropped, open.to_vec());
-        assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].commits, 5);
-        assert_eq!(planned[0].message, commits[0].1);
-        assert_eq!(planned[0].branch, "dev/me/all");
     }
 
-    /// The PR the session started from and took over is neither dropped
-    /// nor moved off the bottom.
+    /// PRs split into runs where one isn't stacked on another, and at a
+    /// fork.
     #[test]
-    fn the_source_pr_stays_at_the_bottom() {
-        let commits = commits(3);
-        let open = [pr(5, "theirs"), pr(24, "b")];
-        let check = |specs: &[PrSpec]| {
-            let (planned, dropped) =
-                plan_prs("b", &commits, &open, &taken(&open), &[], Some(specs)).unwrap();
-            check_source(&planned, &dropped, Some(5), &[])
+    fn runs_of_stacked_prs() {
+        let based = |number: u64, branch: &str, base: &str| Based {
+            number,
+            branch: branch.into(),
+            base: base.into(),
         };
-        check(&[spec(&commits[1].0, Some(5)), spec(&commits[2].0, Some(24))]).unwrap();
-
-        let e = check(&[spec(&commits[2].0, Some(24))]).unwrap_err();
-        assert!(
-            format!("{e:#}").contains(
-                "#5 is the pull request this session started from, so it can't be dropped"
-            ),
-            "{e:#}"
+        let (a, b, c) = (
+            based(12, "a", "main"),
+            based(13, "b", "a"),
+            based(14, "c", "b"),
         );
-
-        let e = check(&[spec(&commits[1].0, Some(24)), spec(&commits[2].0, Some(5))]).unwrap_err();
-        assert!(format!("{e:#}").contains("must be the bottom one"), "{e:#}");
-
-        let e = check(&[spec(&commits[0].0, None), spec(&commits[2].0, Some(5))]).unwrap_err();
-        assert!(format!("{e:#}").contains("must be the bottom one"), "{e:#}");
-    }
-
-    /// A PR the session took over and hasn't pushed to yet can't be
-    /// dropped.
-    #[test]
-    fn a_leased_pr_stays() {
-        let commits = commits(2);
-        let open = [pr(5, "theirs"), pr(6, "theirs-2")];
-        let (planned, dropped) = plan_prs(
-            "b",
-            &commits,
-            &open,
-            &taken(&open),
-            &[],
-            Some(&[spec(&commits[1].0, Some(5))]),
-        )
-        .unwrap();
-        let e = check_source(&planned, &dropped, Some(5), &[6]).unwrap_err();
-        assert!(format!("{e:#}").contains("#6 is a pull request this session took over"));
-        check_source(&planned, &dropped, Some(5), &[]).unwrap();
+        assert_eq!(runs(&[c.clone(), a.clone(), b.clone()]), [vec![12, 13, 14]]);
+        let moved = based(14, "c", "main");
+        assert_eq!(
+            runs(&[a.clone(), b.clone(), moved]),
+            [vec![12, 13], vec![14]]
+        );
+        let forked = based(14, "c", "a");
+        assert_eq!(runs(&[a, b, forked]), [vec![12], vec![13], vec![14]]);
+        assert!(runs(&[]).is_empty());
     }
 
     /// A stack whose PRs have the given `(number, parent, state)`.
@@ -904,27 +963,17 @@ mod tests {
         let commits = commits(3);
         let open = [pr(24, "b")];
         let specs = [
-            spec(&commits[0].0, Some(24)),
-            spec_branch(&commits[1].0, "dev/me/topic"),
-            spec(&commits[2].0, None),
+            spec(&commits[0].sha, Some(24)),
+            spec_branch(&commits[1].sha, "dev/me/topic"),
+            spec(&commits[2].sha, None),
         ];
         assert_eq!(
-            plan(plan_prs(
-                "b",
-                &commits,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (
-                vec![
-                    ("b".into(), Some(24)),
-                    ("dev/me/topic".into(), None),
-                    ("b-2".into(), None),
-                ],
-                vec![]
-            )
+            plan(&commits, &open, &specs).unwrap(),
+            [
+                ("b".into(), Some(24)),
+                ("dev/me/topic".into(), None),
+                ("b-2".into(), None),
+            ]
         );
     }
 
@@ -932,76 +981,51 @@ mod tests {
     /// already set.
     #[test]
     fn branch_with_a_pr_errors() {
-        let commits = commits(2);
-        let open = [pr(24, "b"), pr(25, "b-2")];
-        let specs = [
-            PrSpec {
-                branch: Some("dev/me/topic".into()),
-                ..spec(&commits[0].0, Some(24))
-            },
-            spec(&commits[1].0, Some(25)),
-        ];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
-        let text = format!("{e:#}");
+        let commits = commits(1);
+        let specs = [PrSpec {
+            branch: Some("dev/me/topic".into()),
+            ..spec(&commits[0].sha, Some(24))
+        }];
+        let text = plan_error(&commits, &[pr(24, "b")], &specs);
         assert!(text.contains("branch can't change"), "{text}");
         assert!(text.contains("#24"), "{text}");
     }
 
     /// Two new PRs can't get the same branch, whether two entries name
-    /// it or one names a branch the plan already generated.
+    /// it or one names a branch the plan already generated, nor can a new
+    /// one get the branch of an open one.
     #[test]
     fn duplicate_branches_error() {
         let commits = commits(2);
         let specs = [
-            spec_branch(&commits[0].0, "dev/me/topic"),
-            spec_branch(&commits[1].0, "dev/me/topic"),
+            spec_branch(&commits[0].sha, "dev/me/topic"),
+            spec_branch(&commits[1].sha, "dev/me/topic"),
         ];
-        let e = plan_prs("b", &commits, &[], &[], &[], Some(&specs)).unwrap_err();
-        let text = format!("{e:#}");
+        let text = plan_error(&commits, &[], &specs);
         assert!(
             text.contains("can't share the branch `dev/me/topic`"),
             "{text}"
         );
 
-        let specs = [spec(&commits[0].0, None), spec_branch(&commits[1].0, "b")];
-        let e = plan_prs("b", &commits, &[], &[], &[], Some(&specs)).unwrap_err();
-        assert!(
-            format!("{e:#}").contains("can't share the branch `b`"),
-            "{e:#}"
-        );
-    }
+        let specs = [
+            spec(&commits[0].sha, None),
+            spec_branch(&commits[1].sha, "b"),
+        ];
+        let text = plan_error(&commits, &[], &specs);
+        assert!(text.contains("can't share the branch `b`"), "{text}");
 
-    /// A branch a PR of the session already used can't name a new one.
-    #[test]
-    fn taken_branch_errors() {
-        let commits = commits(1);
-        let open = [pr(24, "b")];
-        let specs = [spec_branch(&commits[0].0, "b")];
-        let e = plan_prs("b", &commits, &open, &taken(&open), &[], Some(&specs)).unwrap_err();
-        let text = format!("{e:#}");
+        let specs = [spec_branch(&commits[1].sha, "b")];
+        let text = plan_error(&commits, &[pr(24, "b")], &specs);
         assert!(text.contains("already uses the branch `b`"), "{text}");
     }
 
     /// An abbreviated SHA names its commit too.
     #[test]
     fn abbreviated_shas() {
-        let commits = commits(2);
-        let specs = [
-            spec(&commits[0].0[..7], None),
-            spec(&commits[1].0[..12], Some(25)),
-        ];
-        let open = [pr(25, "b-2")];
-        assert_eq!(
-            plan(plan_prs(
-                "b",
-                &commits,
-                &open,
-                &taken(&open),
-                &[],
-                Some(&specs)
-            )),
-            (vec![("b".into(), None), ("b-2".into(), Some(25))], vec![])
-        );
+        let mut commits = commits(1);
+        commits[0].sha = "abcdef0123".into();
+        let specs = [spec("abcdef0", None)];
+        assert_eq!(plan(&commits, &[], &specs).unwrap(), [("b".into(), None)]);
     }
 
     fn stack(number: u64, open: &[u64]) -> GhStack {
@@ -1014,28 +1038,25 @@ mod tests {
     /// One PR never makes a stack; two make one.
     #[test]
     fn stack_created_at_two_prs() {
-        assert_eq!(plan_stack(&[7], &[7], None, None, None, &[]), StackOp::Keep);
+        assert_eq!(plan_stack(&[7], &[], None, None, None, &[]), StackOp::Keep);
         assert_eq!(
-            plan_stack(&[7, 8], &[7, 8], None, None, None, &[]),
+            plan_stack(&[7, 8], &[], None, None, None, &[]),
             StackOp::Create(vec![7, 8])
         );
     }
 
-    /// A source PR in no stack that the session took over is one of the
-    /// session's PRs already, so it isn't stacked twice.
+    /// A PR the session started from is one of its PRs, or the base of
+    /// them once the session left it.
     #[test]
-    fn stack_has_a_taken_over_source_once() {
+    fn stack_has_the_starting_pr_once() {
         assert_eq!(
-            plan_stack(&[5, 7], &[5, 7], Some(5), None, None, &[]),
+            plan_stack(&[5, 7], &[], None, None, None, &[]),
             StackOp::Create(vec![5, 7])
         );
-        assert_eq!(
-            plan_stack(&[5], &[5], Some(5), None, None, &[]),
-            StackOp::Keep
-        );
+        assert_eq!(plan_stack(&[5], &[], None, None, None, &[]), StackOp::Keep);
         // Stacking on it still puts it at the bottom.
         assert_eq!(
-            plan_stack(&[7], &[7], Some(5), None, None, &[]),
+            plan_stack(&[7], &[], Some(5), None, None, &[]),
             StackOp::Create(vec![5, 7])
         );
     }
@@ -1045,11 +1066,11 @@ mod tests {
     fn stack_appends() {
         let g = stack(3, &[7, 8]);
         assert_eq!(
-            plan_stack(&[7, 8], &[7, 8], None, Some(&g), None, &[]),
+            plan_stack(&[7, 8], &[], None, Some(&g), None, &[]),
             StackOp::Keep
         );
         assert_eq!(
-            plan_stack(&[7, 8, 9], &[7, 8, 9], None, Some(&g), None, &[]),
+            plan_stack(&[7, 8, 9], &[], None, Some(&g), None, &[]),
             StackOp::Add {
                 stack: 3,
                 prs: vec![9]
@@ -1062,7 +1083,7 @@ mod tests {
     fn stack_rebuilds() {
         let g = stack(3, &[7, 8, 9]);
         assert_eq!(
-            plan_stack(&[7, 9], &[7, 8, 9], None, Some(&g), None, &[]),
+            plan_stack(&[7, 9], &[8], None, Some(&g), None, &[]),
             StackOp::Rebuild {
                 stack: 3,
                 old: vec![7, 8, 9],
@@ -1070,7 +1091,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_stack(&[8, 7, 9], &[7, 8, 9], None, Some(&g), None, &[]),
+            plan_stack(&[8, 7, 9], &[], None, Some(&g), None, &[]),
             StackOp::Rebuild {
                 stack: 3,
                 old: vec![7, 8, 9],
@@ -1078,7 +1099,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_stack(&[9], &[7, 8, 9], None, Some(&g), None, &[]),
+            plan_stack(&[9], &[7, 8], None, Some(&g), None, &[]),
             StackOp::Rebuild {
                 stack: 3,
                 old: vec![7, 8, 9],
@@ -1094,7 +1115,7 @@ mod tests {
         let ss = stack(3, &[4, 5]);
         // The source #5 tops [4, 5]: our PRs join it.
         assert_eq!(
-            plan_stack(&[7], &[7], Some(5), None, Some(&ss), &[]),
+            plan_stack(&[7], &[], Some(5), None, Some(&ss), &[]),
             StackOp::Add {
                 stack: 3,
                 prs: vec![7]
@@ -1103,17 +1124,40 @@ mod tests {
         // #5 in the middle of [4, 5, 6]: ours get their own stack.
         let mid = stack(3, &[4, 5, 6]);
         assert_eq!(
-            plan_stack(&[7, 8], &[7, 8], Some(5), None, Some(&mid), &[]),
+            plan_stack(&[7, 8], &[], Some(5), None, Some(&mid), &[]),
             StackOp::Create(vec![7, 8])
         );
         assert_eq!(
-            plan_stack(&[7], &[7], Some(5), None, Some(&mid), &[]),
+            plan_stack(&[7], &[], Some(5), None, Some(&mid), &[]),
             StackOp::Keep
         );
         // #5 in no stack: [5, ours].
         assert_eq!(
-            plan_stack(&[7], &[7], Some(5), None, None, &[]),
+            plan_stack(&[7], &[], Some(5), None, None, &[]),
             StackOp::Create(vec![5, 7])
+        );
+    }
+
+    /// PRs the session left alone above its own stay in the stack, and
+    /// new PRs that fork off below them stay out of it.
+    #[test]
+    fn stack_keeps_prs_left_above() {
+        let g = stack(3, &[4, 7, 8, 9]);
+        assert_eq!(
+            plan_stack(&[7], &[], Some(4), Some(&g), None, &[]),
+            StackOp::Keep
+        );
+        assert_eq!(
+            plan_stack(&[7, 20], &[], Some(4), Some(&g), None, &[]),
+            StackOp::Keep
+        );
+        assert_eq!(
+            plan_stack(&[8], &[7], Some(4), Some(&g), None, &[]),
+            StackOp::Rebuild {
+                stack: 3,
+                old: vec![4, 7, 8, 9],
+                new: vec![4, 8, 9]
+            }
         );
     }
 
@@ -1124,7 +1168,7 @@ mod tests {
         let g = stack(3, &[4, 5, 7, 8]);
         // #8 was the session's and is dropped; #4 and #5 are foreign.
         assert_eq!(
-            plan_stack(&[7], &[7, 8], None, Some(&g), None, &[]),
+            plan_stack(&[7], &[8], None, Some(&g), None, &[]),
             StackOp::Rebuild {
                 stack: 3,
                 old: vec![4, 5, 7, 8],
@@ -1133,7 +1177,7 @@ mod tests {
         );
         let ss = stack(9, &[5]);
         assert_eq!(
-            plan_stack(&[7], &[7, 8], Some(5), Some(&g), Some(&ss), &[]),
+            plan_stack(&[7], &[8], Some(5), Some(&g), Some(&ss), &[]),
             StackOp::Rebuild {
                 stack: 3,
                 old: vec![4, 5, 7, 8],

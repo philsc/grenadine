@@ -14,6 +14,8 @@ use grenadine_core::api::{Blob, ChangeStatus, FileChange, WorktreeFile};
 use grenadine_core::file_order;
 use grenadine_core::versions::CommitGraph;
 
+use crate::pr_plan::Commit;
+
 /// Refs that grenadine writes into the clone live under this prefix.
 pub const REF_PREFIX: &str = "refs/grenadine/pr";
 
@@ -59,6 +61,16 @@ pub struct Repo {
     /// fails again on every retry. Keepalive packets don't help: they're
     /// a few bytes every few seconds, far below `LOW_SPEED_LIMIT`.
     low_speed_time: u32,
+}
+
+/// What a branch on GitHub is moved to, see `Repo::push_commits`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushRef {
+    pub sha: String,
+    pub branch: String,
+    /// Where the branch has to be for the push to go through; `None` when
+    /// it must not exist.
+    pub expect: Option<String>,
 }
 
 /// Whether a failed fetch's error came from a stalled or unreachable
@@ -277,32 +289,22 @@ impl Repo {
         self.fetch_branch(&self.default_branch()?, local_ref)
     }
 
-    /// Pushes each of `refs`, a commit and a branch, over HTTPS to the
-    /// GitHub repository's branch, replacing what's there. All or none of
-    /// them are pushed. A branch in `leases`, with the commit it's
-    /// expected at, is only replaced while it's still there.
-    pub fn push_commits(
-        &self,
-        refs: &[(String, String)],
-        leases: &[(String, String)],
-    ) -> Result<()> {
+    /// Pushes `refs` over HTTPS to the GitHub repository, all or none of
+    /// them.
+    pub fn push_commits(&self, refs: &[PushRef]) -> Result<()> {
         let url = self.fetch_url();
         let mut args = vec!["push".to_owned(), "--quiet".into(), "--atomic".into()];
-        args.extend(
-            leases
-                .iter()
-                .map(|(branch, sha)| format!("--force-with-lease=refs/heads/{branch}:{sha}")),
-        );
-        args.push(url);
-        // A leased branch's refspec has no `+`, which would override the
-        // lease.
-        args.extend(refs.iter().map(|(sha, branch)| {
-            let force = match leases.iter().any(|(b, _)| b == branch) {
-                true => "",
-                false => "+",
-            };
-            format!("{force}{sha}:refs/heads/{branch}")
+        // An empty commit expects the branch not to be there.
+        args.extend(refs.iter().map(|r| {
+            let expect = r.expect.as_deref().unwrap_or_default();
+            format!("--force-with-lease=refs/heads/{}:{expect}", r.branch)
         }));
+        args.push(url);
+        // A `+` would override the lease.
+        args.extend(
+            refs.iter()
+                .map(|r| format!("{}:refs/heads/{}", r.sha, r.branch)),
+        );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.git(&args)?;
         Ok(())
@@ -387,20 +389,40 @@ impl Repo {
         self.git_ok(&["merge-base", "--is-ancestor", ancestor, of])
     }
 
-    /// The SHAs and messages of the commits in `from..to`, oldest first.
-    pub fn commits(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+    /// The commits `to` contains that `without` doesn't, parents before
+    /// children.
+    pub fn commits(&self, without: &str, to: &str) -> Result<Vec<Commit>> {
         let out = self.git(&[
             "log",
             "--reverse",
-            "--format=%H%x00%B%x00",
-            &format!("{from}..{to}"),
+            "--topo-order",
+            "--format=%H%x00%P%x00%B%x00",
+            &format!("{without}..{to}"),
         ])?;
         let mut fields = out.split('\0').map(str::trim);
         let mut commits = Vec::new();
-        while let (Some(sha), Some(message)) = (fields.next(), fields.next()) {
-            commits.push((sha.to_owned(), message.to_owned()));
+        while let (Some(sha), Some(parents), Some(message)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            commits.push(Commit {
+                sha: sha.to_owned(),
+                parents: parents.split(' ').map(str::to_owned).collect(),
+                message: message.to_owned(),
+            });
         }
         Ok(commits)
+    }
+
+    /// Whether the worktree at `path` ever had `sha` in its history, as
+    /// far back as its reflog goes.
+    pub fn worktree_had(&self, path: &Path, sha: &str) -> bool {
+        // The reflog has the worktree's first commit too.
+        let Ok(log) = self.git_in(path, &["log", "-g", "--format=%H", "HEAD"]) else {
+            return false;
+        };
+        let mut args = vec!["rev-list", "--max-count=1", sha, "--not"];
+        args.extend(log.lines());
+        self.git(&args).is_ok_and(|out| out.trim().is_empty())
     }
 
     /// The commits in `limit..head` whose patch `upstream` already has an

@@ -295,6 +295,9 @@ class FakeRepo:
         self.bare = gh.root / "remotes" / f"{slug}.git"
         self.work = gh.root / "work" / slug
         self.pushes: dict[str, list[Push]] = {}
+        # The branches of PRs opened through the API, which are pushed
+        # straight to the bare repo.
+        self.outside_branches: set[str] = set()
         self.prs: dict[int, PullRequest] = {}
         # The PullRequestMergeMethods the repository allows, the first one
         # being the viewer's default.
@@ -337,6 +340,48 @@ class FakeRepo:
     def tip(self, branch: str) -> str:
         pushes = self.pushes.get(branch)
         return pushes[-1].after if pushes else ""
+
+    def log_outside_pushes(self) -> None:
+        """Logs what was pushed to `outside_branches` since the last call."""
+        if not self.outside_branches:
+            return
+        refs = self.gh.git(
+            "-C",
+            str(self.bare),
+            "for-each-ref",
+            "--format=%(refname:lstrip=2) %(objectname)",
+            "refs/heads",
+        )
+        for line in refs.splitlines():
+            branch, after = line.split(" ")
+            before = self.tip(branch)
+            if branch not in self.outside_branches or after == before:
+                continue
+            force = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.bare),
+                    "merge-base",
+                    "--is-ancestor",
+                    before,
+                    after,
+                ],
+                env=self.gh.git_env(),
+                check=False,
+            ).returncode
+            self.pushes[branch].append(
+                Push(
+                    before=before,
+                    after=after,
+                    at=self.gh.tick(),
+                    actor=VIEWER,
+                    force=force != 0,
+                )
+            )
+            for pr in self.prs.values():
+                if pr.head == branch:
+                    pr.touch()
 
     def checkout(self, branch: str, start: str | None = None) -> None:
         """Switches the work tree to `branch`. With `start`, (re)creates the
@@ -706,6 +751,8 @@ class FakeGitHub:
             release.wait(timeout=60)
         with self.lock:
             try:
+                for repo in self.repos.values():
+                    repo.log_outside_pushes()
                 status, payload = self._route(
                     method,
                     url.path,
@@ -871,6 +918,7 @@ class FakeGitHub:
         pr = repo.open_pr(
             req["title"], head=head, base=req["base"], body=req.get("body", "")
         )
+        repo.outside_branches.add(head)
         return 201, {"number": pr.number, "html_url": pr.url}
 
     def _activity(self, slug: str, query: dict[str, list[str]]) -> tuple[int, Any]:

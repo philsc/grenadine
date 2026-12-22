@@ -210,8 +210,8 @@ fn PrPushesField() -> impl IntoView {
             </select>
         </label>
         <p class="hint muted">
-            "When a session started from a PR opens or updates PRs on it, e.g. stacks onto it \
-             or replaces its commits."
+            "When a session changes or closes a PR it didn't open, i.e. one it started from or \
+             joined, or opens a PR on top of one."
         </p>
         {move || match (error.get(), loaded.get()) {
             (Some(e), _) | (None, Some(Err(e))) => Some(view! { <p class="error">{e}</p> }),

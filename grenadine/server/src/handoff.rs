@@ -152,7 +152,9 @@ async fn remote_heads(state: &State, session: &AgentSession) -> Result<BTreeMap<
     let Some(repo) = state.repo(&session.repo) else {
         return Ok(BTreeMap::new());
     };
-    let branches: Vec<String> = agent::landed_prs(session)
+    let branches: Vec<String> = state
+        .db
+        .known_prs(&session.id)?
         .into_iter()
         .map(|pr| pr.branch)
         .collect();
@@ -221,7 +223,7 @@ fn worktree_note(
     // branch is gone has its commits on the trunk only as a new one.
     let unpushed = heads.and_then(|heads| {
         let mut known: Vec<String> = heads.into_values().collect();
-        for pr in agent::landed_prs(session) {
+        for pr in state.db.known_prs(&session.id)? {
             let key = PrKey {
                 repo: session.repo.clone(),
                 number: pr.number,
@@ -846,16 +848,24 @@ esac
                 .unwrap()
                 .to_owned()
         };
-        let landed = AgentSession {
-            landed: Some(grenadine_core::api::Landed::PullRequest {
-                number: 7,
-                url: "https://github.com/owner/name/pull/7".into(),
-                branch: "gone".into(),
-            }),
-            ..session.clone()
+        let landed = crate::db::AssociatedPr {
+            number: 7,
+            url: "https://github.com/owner/name/pull/7".into(),
+            branch: "gone".into(),
+            opened: true,
+            pushed: true,
+            seen: None,
         };
+        state
+            .db
+            .associate_prs(&session.id, &session.repo, 0, &[landed])
+            .unwrap();
+        state
+            .db
+            .retire_prs(&session.id, &session.repo, &[7])
+            .unwrap();
         assert_eq!(
-            unpushed(&landed, Ok(BTreeMap::new())),
+            unpushed(&session, Ok(BTreeMap::new())),
             "- Commits that aren't on GitHub: 1"
         );
         state
@@ -899,7 +909,7 @@ esac
             )
             .unwrap();
         assert_eq!(
-            unpushed(&landed, Ok(BTreeMap::new())),
+            unpushed(&session, Ok(BTreeMap::new())),
             "- Commits that aren't on GitHub: none"
         );
         assert_eq!(

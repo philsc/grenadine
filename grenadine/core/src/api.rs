@@ -83,19 +83,19 @@ pub fn with_skill(prompt: &str, skill: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalSettings {
-    /// When `update_prs` asks before it pushes onto the PR a session
-    /// started from.
+    /// When `update_prs` asks before it pushes to a PR the session didn't
+    /// open.
     pub approve_pr_pushes: ApprovePrPushes,
 }
 
-/// Whether a session that started from a PR asks the user before
-/// `update_prs` stacks pull requests on that PR or replaces its commits.
+/// Whether a session asks the user before `update_prs` changes a PR it
+/// didn't open, i.e. one it started from or joined, or opens one on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovePrPushes {
     #[default]
     AlwaysAsk,
-    /// Asks only when the PR's author isn't the viewer.
+    /// Asks only when the viewer didn't write such a PR.
     UnlessMine,
     NeverAsk,
 }
@@ -1704,7 +1704,8 @@ impl AgentSession {
     }
 }
 
-/// A PR an agent session opened, as of the last poll.
+/// A PR an agent session opened, joined or started from, as of the last
+/// poll.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPr {
     pub key: PrKey,
@@ -2271,11 +2272,6 @@ pub struct LandedPr {
     /// before the branch was recorded.
     #[serde(default)]
     pub branch: String,
-    /// For a PR the session took over and hasn't pushed to yet, the
-    /// commit its branch must still be at when the session first
-    /// replaces it: the head as the last sync saw it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease: Option<String>,
 }
 
 impl Landed {
@@ -2291,21 +2287,18 @@ impl Landed {
                 number: *number,
                 url: url.clone(),
                 branch: branch.clone(),
-                lease: None,
             }],
             Landed::Stack { prs } => prs.clone(),
         }
     }
 
-    /// `prs` as a `Landed`: a single PR stays a `PullRequest`, unless it
-    /// has a lease, which only a `Stack` keeps.
+    /// `prs` as a `Landed`: a single PR is a `PullRequest`.
     pub fn from_prs(mut prs: Vec<LandedPr>) -> Landed {
-        if prs.len() == 1 && prs[0].lease.is_none() {
+        if prs.len() == 1 {
             let LandedPr {
                 number,
                 url,
                 branch,
-                ..
             } = prs.remove(0);
             Landed::PullRequest {
                 number,

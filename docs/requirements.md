@@ -739,61 +739,128 @@ of lagging until the next search.
 
 # Agent stacks
 
-These requirements cover which pull requests an agent session manages,
-that is, which ones its `update_prs` pushes to, retargets and closes. A
-session manages the PRs it opened, the PR it started from once it replaces
-that PR's commits, and the PRs it took over.
+These requirements cover which pull requests an agent session works on and
+how it changes them. A session is **associated** with a PR when it opened
+it with `update_prs`, joined it with `manage_prs`, or was started on it or
+on a PR below it in the same chain. Any number of sessions can be
+associated with a PR.
 
-**AGENT-STACK-CHAIN-1.** A session must manage at most one linear stack:
-its managed PRs must be one contiguous chain of open PRs, each stacked on
-the one before it. `manage_prs` must refuse PRs that would leave a gap in
-the chain or put two of its PRs on the same parent.
+A session's **head last seen** of a PR is the one it started from, joined
+at, or last pushed. A **rewrite** is a push whose new tip doesn't contain
+the PR's head on GitHub, e.g. an amend, a rebase or a re-order.
+
+**AGENT-STACK-CHAIN-1.** A session must work on at most one linear stack:
+its open PRs must be one contiguous chain, each stacked on the one before
+it. `manage_prs` must refuse PRs that would leave a gap in the chain or
+put two of its PRs on the same parent, and PRs of another stack. The
+refusal must say that such work belongs to another session, and point to
+`handoff`.
 _Why:_ `update_prs` maps the session's commits onto its PRs bottom first,
 which only works for a single chain.
 
 **AGENT-STACK-CHAIN-2.** A session started from a PR with a linear chain
-of open PRs stacked on it must manage that PR and every PR of the chain,
-without asking. Its worktree must start at the top PR's head. The PRs
-below the one it started from must stay its base.
-_Why:_ changing a PR's commits leaves the PRs stacked on it with the old
-ones unless they're updated too.
+of open PRs stacked on it must be associated with that PR and every PR of
+the chain. Its worktree must start at the top PR's head. The PRs below the
+one it started from must stay its base.
+_Why:_ a change to a PR has to be brought into the PRs stacked on it too.
 
-**AGENT-STACK-CHAIN-3.** Naming PRs below the session's in `manage_prs`
-must move the PR the session counts as started from down to the chain's
-bottom.
+**AGENT-STACK-CHAIN-3.** Merged and closed PRs must not count for the
+chain. A session whose PRs all merged must be able to open a new PR on the
+trunk.
 
 **AGENT-STACK-FORK-1.** When the PRs stacked on the session's starting PR
-fork, i.e. some PR of the chain has two open children, the session must
-not manage any of them. Its start note must say why and tell the agent to
-call `manage_prs` with the chain it wants.
+fork, i.e. some PR of the chain has two open children, the session must be
+associated with the starting PR only. Its start note must say why and tell
+the agent to call `manage_prs` with the chain it wants.
 _Why:_ there's no telling which branch of the fork the user means.
 
-**AGENT-STACK-XFER-1.** Taking over a PR another session manages must move
-it: it leaves the other session's managed PRs and joins the new
-session's, in one transaction. The other session must keep showing it
-among its PRs.
-_Why:_ two sessions pushing to the same branch would undo each other's
-work.
+**AGENT-STACK-BROKEN-1.** When someone else's change breaks a session's
+chain, e.g. a PR was retargeted or a middle one was closed, the session's
+associations must stay as they are. Its next `update_prs` that keeps PRs
+on both sides of the break must be refused, say what changed, and tell the
+agent to leave out the PRs on one side or to hand them off. It must say
+which of them would be closed when left out.
+_Why:_ only the user knows whether the change was meant.
 
-**AGENT-STACK-XFER-2.** A session's `update_prs` must neither push to nor
-close a PR another session took over from it. When asked to, it must say
-which session manages the PR now.
+**AGENT-STACK-JOIN-1.** `manage_prs` must fetch the heads GitHub has of
+the PRs it names, record them as the heads the session last saw, and
+associate the session with the PRs. It must take nothing from other
+sessions and must not ask the user.
+_Why:_ joining changes nothing on GitHub, and a push follows the "Approve
+PR pushes" setting.
 
-**AGENT-STACK-XFER-3.** `manage_prs` must ask the user before it takes PRs
-from another session, naming the PRs and the session. Taking PRs that no
-session manages, and taking a stack when a session starts, must not ask.
-_Why:_ taking PRs from a session stops that session's work on them.
+**AGENT-STACK-JOIN-2.** For a PR the session is associated with already,
+`manage_prs` must fetch the head but leave the head last seen as it was.
+_Why:_ joining again must not stand in for holding what others pushed.
 
-**AGENT-STACK-APPROVE-1.** A session started from a PR must ask the user
-before its `update_prs` stacks PRs on that PR or replaces its commits,
-unless the global "Approve PR pushes" setting says otherwise: "Always
-ask" (the default) always asks, "Ask unless my PR" doesn't ask when the
-viewer wrote the PR, and "Never ask" doesn't ask. A push that doesn't ask
+**AGENT-STACK-PUSH-1.** Every session associated with a PR must be able to
+push to it. A push must go through when each PR's new tip contains that
+PR's head on GitHub, also when it holds merge commits. Each tip must
+contain the tip of the PR below it.
+_Why:_ such a push only adds commits, so it can't drop anyone's work.
+
+**AGENT-STACK-PUSH-2.** A rewrite must only go through while GitHub is
+still at the head the session last saw, also when the PR moves during the
+push.
+_Why:_ someone may have pushed to the branch since, and force-pushing
+over it would lose their commits.
+
+**AGENT-STACK-PUSH-3.** A push to several PRs must go through for all of
+them or for none. A refused push must change nothing on GitHub and must
+not move the head last seen. The new heads must be fetched, and the
+refusal must name the PRs that moved, their new heads, and what to do:
+
+- Put the work on top of the new head, for a push that adds commits.
+- Do that and push first, and then rewrite and push again, for a rewrite.
+- Rebase the unpushed commits onto the new head, when that doesn't contain
+  the head last seen.
+
+_Why:_ merging into a PR that someone rewrote would bring the replaced
+commits back.
+
+**AGENT-STACK-ADD-1.** Agents must be told to change a PR by adding
+commits, not by amending or rebasing what was pushed, to bring a change
+into the PRs stacked on it by merging each PR into the one above, and to
+rewrite a pushed PR only when the user asks for it.
+_Why:_ several sessions and people can then work on one PR.
+
+**AGENT-STACK-TEXT-1.** `update_prs` must take a new PR's title and
+description from its first commit, and leave an open PR's as they are,
+unless the PR's entry gives a `title` or a `description`. A description
+must be rewrapped as `edit_pr` does.
+
+**AGENT-STACK-LEAVE-1.** Leaving an open PR out of `prs` must close it and
+delete its branch when the session opened it. One the session didn't open
+must stay open and untouched, and the session must no longer be associated
+with it. The remaining PRs must stay stacked on the PRs left out below
+them. A branch that someone else's open PR is stacked on must be kept.
+_Why:_ closing a PR isn't the session's to do by accident, and GitHub
+closes a PR whose base branch is deleted.
+
+**AGENT-STACK-LEAVE-2.** Leaving out a PR must be refused when the
+remaining ones would no longer be one chain, e.g. the middle one of three
+that the session didn't open.
+
+**AGENT-STACK-CLOSE-1.** `update_prs` must close the associated PRs named
+in `close`, whoever opened them. The branch of one the session didn't open
+must be kept.
+
+**AGENT-STACK-APPROVE-1.** `update_prs` must ask the user before it
+changes or closes a PR the session didn't open, i.e. one it was started on
+or joined, or opens a PR on top of one it is associated with, unless the
+global "Approve PR pushes" setting says otherwise: "Always ask" (the
+default) always asks, "Ask unless my PR" doesn't ask when the viewer wrote
+all of these PRs, and "Never ask" doesn't ask. A push that doesn't ask
 must still show the request, marked allowed by the setting, in the
-transcript. When the PR's author or the viewer isn't known, it must ask.
+transcript. When a PR's author or the viewer isn't known, it must ask.
 Unattended reviews must be refused whatever the setting.
 _Why:_ the setting lives on the server because the server is what asks,
 so it holds with no page open.
+
+**AGENT-STACK-APPROVE-2.** The request must name the PRs the push changes
+and the ones it closes, and say when it replaces commits. A push that is
+refused anyway must not ask. When a PR moved, merged, closed or was
+retargeted while the user was asked, nothing must be pushed.
 
 **AGENT-PR-EDIT-1.** Agents must be able to change a PR's title and
 description with `edit_pr`. It must rewrap the description's paragraphs
@@ -807,23 +874,12 @@ the rest, which leaves one-word lines in the commit message.
 
 **AGENT-PR-EDIT-2.** `edit_pr` must ask the user before it changes a PR,
 showing the new text, unless the session opened the PR or pushed to it, or
-took it over and the viewer wrote it. When the author or the viewer of a
-PR it took over isn't known, it must ask. If the title or description it
+is associated with it and the viewer wrote it. When the author or the
+viewer of such a PR isn't known, it must ask. If the title or description it
 replaces changed on GitHub while the user was asked, the edit must be
 refused. Unattended reviews must be refused.
-_Why:_ a session can take over someone else's PR without asking, e.g. when
-it starts from a stacked one.
-
-**AGENT-STACK-LEASE-1.** The first push of each PR a session took over
-must only go through while the PR's branch is still at the head
-Grenadine last synced. Each taken PR keeps its own head branch.
-_Why:_ someone may have pushed to the branch since, and force-pushing
-over it would lose their commits.
-
-**AGENT-STACK-LEASE-2.** A session must not drop a PR it took over and
-hasn't pushed to yet, and must keep the PR it started from at the bottom.
-_Why:_ dropping a PR closes it and deletes its branch, which isn't the
-session's to do with someone else's PR.
+_Why:_ a session can be associated with someone else's PR without asking,
+e.g. when it starts from a stacked one.
 
 # Agent handoffs
 
