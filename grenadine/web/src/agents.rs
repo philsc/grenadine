@@ -169,7 +169,7 @@ fn session_refs(own: String) -> Memo<Vec<SessionRef>> {
             .map(|s| SessionRef {
                 hash: session_hash(&s.id, s.kind),
                 own: s.id == own,
-                title: s.summary.unwrap_or(s.title),
+                title: session_name(&s),
                 id: s.id,
             })
             .collect(),
@@ -1024,11 +1024,6 @@ fn SessionEntry(
             move |e| error.set(Some(e)),
         );
     };
-    // A terminal-only session that no prompt has named yet is named after
-    // the one being written in it, as a draft is.
-    let unsent = Memo::new(move |_| {
-        session.with(|s| s.unnamed_terminal().then(|| unsent_line(s)).flatten())
-    });
     // Whether a prompt sent to it was dropped depends on the statuses it
     // has been seen with since. The sidebar is shown wherever it can be
     // stopped.
@@ -1039,16 +1034,8 @@ fn SessionEntry(
             }
         })
     });
-    let title = Memo::new(move |_| {
-        unsent
-            .get()
-            .unwrap_or_else(|| session.with(|s| s.title.clone()))
-    });
-    let label = Memo::new(move |_| {
-        unsent.get().unwrap_or_else(|| {
-            session.with(|s| s.summary.clone().unwrap_or_else(|| s.title.clone()))
-        })
-    });
+    let title = Memo::new(move |_| session.with(prompt_title));
+    let label = Memo::new(move |_| session.with(session_name));
     let status =
         Memo::new(move |_| session.with(|s| (session_status_class(s), session_status_label(s))));
     let unstaged = Memo::new(move |_| session.with(|s| s.unstaged));
@@ -1858,6 +1845,53 @@ fn unsent_line(session: &AgentSession) -> Option<String> {
                         .and_then(|t| first(&t))
                 })
         })
+}
+
+/// What `session` is called wherever it's shown, except on the debug page,
+/// which has its own copy of the rule for its usage rows: its summary, else
+/// its title. A terminal-only session that no prompt has named yet is named
+/// after the one being written in it, as a draft is.
+pub(crate) fn session_name(session: &AgentSession) -> String {
+    unnamed_line(session)
+        .or_else(|| session.summary.clone())
+        .unwrap_or_else(|| session.title.clone())
+}
+
+/// The title `session` got from its first prompt, which its name's
+/// tooltip shows, or the prompt that will name it.
+fn prompt_title(session: &AgentSession) -> String {
+    unnamed_line(session).unwrap_or_else(|| session.title.clone())
+}
+
+/// `unsent_line`, for a session that no prompt has named yet.
+fn unnamed_line(session: &AgentSession) -> Option<String> {
+    session
+        .unnamed_terminal()
+        .then(|| unsent_line(session))
+        .flatten()
+}
+
+/// The listed session `id`'s name; `None` if there's no such session.
+fn listed_name(id: String) -> Memo<Option<String>> {
+    let sessions = sessions();
+    Memo::new(move |_| {
+        sessions.with(|l| {
+            let list = l.as_ref()?.as_ref().ok()?;
+            list.iter().find(|s| s.id == id).map(session_name)
+        })
+    })
+}
+
+/// The heading of a session's page, named as the sidebar names it.
+#[component]
+fn SessionHeading(session: Signal<AgentSession>) -> impl IntoView {
+    let title = Memo::new(move |_| session.with(prompt_title));
+    let name = Memo::new(move |_| {
+        Some(session.with(session_name))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "New session".into())
+    });
+    view! { <h1 title=move || title.get()>{move || name.get()}</h1> }
 }
 
 /// The model a request asks for; `None` leaves it to the backend: its
@@ -3176,13 +3210,10 @@ pub fn AgentView(
                                     {if compact {
                                         view! {
                                             <header class="agent-header compact">
+                                                <SessionHeading session=session />
                                                 {move || {
                                                     let s = session.get();
-                                                    let title = s.summary.clone().or(Some(s.title.clone()))
-                                                        .filter(|t| !t.is_empty())
-                                                        .unwrap_or_else(|| "New session".into());
                                                     view! {
-                                                        <h1>{title}</h1>
                                                         <p class="muted">
                                                             <StatusBadge session=&s />
                                                             " "
@@ -3408,20 +3439,11 @@ fn AssociatedPrs(id: String, repo: String) -> impl IntoView {
 #[component]
 fn HandedOffFrom(session: Option<String>) -> impl IntoView {
     session.map(|parent| {
-        let title = {
-            let parent = parent.clone();
-            move || {
-                sessions()
-                    .get()
-                    .and_then(Result::ok)
-                    .and_then(|list| list.into_iter().find(|s| s.id == parent))
-                    .map(|s| s.title)
-            }
-        };
+        let name = listed_name(parent.clone());
         view! {
             <p class="muted handed-off-from">
                 "Handed off from "
-                {move || match title() {
+                {move || match name.get() {
                     Some(t) => view! { <a href=agent_hash(&parent)>{t}</a> }.into_any(),
                     None => "a session that's gone".into_any(),
                 }}
@@ -3434,11 +3456,11 @@ fn HandedOffFrom(session: Option<String>) -> impl IntoView {
 fn AgentHeader(session: Signal<AgentSession>) -> impl IntoView {
     view! {
         <header class="agent-header">
+            <SessionHeading session=session />
             {move || {
                 let s = session.get();
                 if s.repo == GENERAL {
                     return view! {
-                        <h1>{s.title.clone()}</h1>
                         <HandedOffFrom session=s.handed_off_from.clone() />
                         <p class="muted">
                             <StatusBadge session=&s />
@@ -3464,7 +3486,6 @@ fn AgentHeader(session: Signal<AgentSession>) -> impl IntoView {
                     None => view! { <span>{format!("{} trunk", s.repo)}</span> }.into_any(),
                 };
                 view! {
-                    <h1>{s.title.clone()}</h1>
                     <HandedOffFrom session=s.handed_off_from.clone() />
                     <p class="muted">
                         <StatusBadge session=&s />
@@ -4914,11 +4935,19 @@ fn Transcript(
                                 )}
                             </p>
                         }.into_any(),
-                        AgentEventKind::HandedOff { id: child, title } => view! {
-                            <p class="turn-end handed-off">
-                                "Handed off to " <a href=agent_hash(child)>{title.clone()}</a>
-                            </p>
-                        }.into_any(),
+                        AgentEventKind::HandedOff { id: child, title } => {
+                            let name = listed_name(child.clone());
+                            // A session that's gone keeps the title it had.
+                            let title = title.clone();
+                            view! {
+                                <p class="turn-end handed-off">
+                                    "Handed off to "
+                                    <a href=agent_hash(child)>
+                                        {move || name.get().unwrap_or_else(|| title.clone())}
+                                    </a>
+                                </p>
+                            }.into_any()
+                        }
                         AgentEventKind::ApprovalRequested { id: tool, tool_name, input, options } => {
                             let value = serde_json::from_str(input).unwrap_or_default();
                             let summary = tool_summary(tool_name, &value, Some(&worktree));
