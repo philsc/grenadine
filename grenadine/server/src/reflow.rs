@@ -102,6 +102,7 @@ pub fn reflow(text: &str, width: usize) -> String {
             continue;
         }
         if code.is_some()
+            || (in_paragraph && is_heading_underline(trimmed))
             || is_link_definition(text)
             || (marker.is_none() && (html || is_verbatim(trimmed)))
         {
@@ -127,7 +128,11 @@ pub fn reflow(text: &str, width: usize) -> String {
             if t.is_empty() || list_marker(t).is_some() || fence_marker(t).is_some() {
                 break;
             }
-            if is_verbatim(t) || starts_html_block(t) || (in_html && t.starts_with('<')) {
+            if is_verbatim(t)
+                || is_heading_underline(t)
+                || starts_html_block(t)
+                || (in_html && t.starts_with('<'))
+            {
                 break;
             }
             // A link definition can't really interrupt a paragraph, but the
@@ -292,8 +297,12 @@ fn columns(blanks: &str) -> usize {
 }
 
 /// The length of the list marker `trimmed` starts with, the space after it
-/// included: 2 for "- ", 4 for "10. ".
+/// included: 2 for "- ", 4 for "10. ". A thematic break such as "* * *" has
+/// none.
 fn list_marker(trimmed: &str) -> Option<usize> {
+    if is_thematic_break(trimmed) {
+        return None;
+    }
     if ["- ", "* ", "+ "].iter().any(|m| trimmed.starts_with(m)) {
         return Some(2);
     }
@@ -309,7 +318,28 @@ fn is_verbatim(trimmed: &str) -> bool {
     is_heading(trimmed)
         || trimmed.starts_with('|')
         || trimmed.starts_with('>')
-        || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_'))
+        || is_thematic_break(trimmed)
+}
+
+/// Whether a line is a thematic break: three or more of the same "-", "*" or
+/// "_", with or without spaces between them.
+fn is_thematic_break(trimmed: &str) -> bool {
+    let mut marks = trimmed.chars().filter(|c| !matches!(c, ' ' | '\t'));
+    let Some(first @ ('-' | '*' | '_')) = marks.next() else {
+        return false;
+    };
+    let mut others = 0;
+    marks.all(|c| {
+        others += 1;
+        c == first
+    }) && others >= 2
+}
+
+/// Whether a line of only "=" would make the paragraph above it a heading.
+/// Underlines of "-" count as thematic breaks.
+fn is_heading_underline(trimmed: &str) -> bool {
+    let line = trimmed.trim_end();
+    !line.is_empty() && line.chars().all(|c| c == '=')
 }
 
 /// Whether a line is the one below a table's header, such as "--- | :-:".
@@ -577,11 +607,12 @@ fn words(text: &str) -> Vec<String> {
         joining = open != 0;
     }
     // A line that started with one of these would become a list item,
-    // quote, heading and so on, so each stays with the word before it.
+    // quote, heading and so on, or underline the text above it as one, so
+    // each stays with the word before it.
     let mut joined: Vec<String> = Vec::with_capacity(out.len());
     for word in out {
         match joined.last_mut() {
-            Some(last) if starts_block(&word) => {
+            Some(last) if starts_block(&word) || is_heading_underline(&word) => {
                 last.push(' ');
                 last.push_str(&word);
             }
@@ -705,6 +736,37 @@ Assisted-By: Claude
 Co-authored-by: Someone With A Long Name <someone.with.a.long.name@example.com>"
         );
         assert_eq!(reflow(&body, 72), body);
+    }
+
+    #[test]
+    fn keeps_underlined_headings_and_thematic_breaks() {
+        let long = "word ".repeat(20);
+        let wrapped = reflow(&long, 72);
+        for line in [
+            "=====", "=", "===  ", "-----", "* * *", "- - -", "_ _ _", "***",
+        ] {
+            let body = format!("Title\n{line}\n{long}\nmore");
+            let expected = format!("Title\n{line}\n{wrapped} more");
+            assert_eq!(reflow(&body, 72), expected);
+        }
+        // The text above a line is still wrapped, without the line.
+        assert_eq!(
+            reflow(&format!("{long}\n===\nText"), 72),
+            format!("{wrapped}\n===\nText")
+        );
+        assert_eq!(
+            reflow(&format!("- {long}\n* * *\nText"), 72),
+            format!("{}\n* * *\nText", reflow(&format!("- {long}"), 72))
+        );
+        // Prose that has such a word doesn't become a heading.
+        let prose = reflow(
+            &format!("{}abcdefgh = {}", "word ".repeat(12), "x".repeat(70)),
+            72,
+        );
+        assert!(prose.lines().all(|l| l != "="), "{prose}");
+        // Other list items that start with a mark are still items.
+        let item = reflow(&format!("* * * {long}"), 72);
+        assert!(fits(&item) && item.contains("\n  word"), "{item}");
     }
 
     /// Joining the lines of code would be silent, since the result fits.

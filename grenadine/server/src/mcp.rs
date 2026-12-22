@@ -363,8 +363,9 @@ pub async fn handle(
                     description's paragraphs and lists at 72 columns, since GitHub's squash \
                     merge breaks longer lines badly in the commit message. Code blocks, \
                     tables, headings, quotes, link definitions and git trailers are kept as \
-                    they are. The result names the lines that are still too long. Editing a \
-                    pull request this session doesn't manage asks the user first.",
+                    they are. The result names the lines that are still too long. Asks the \
+                    user first, unless this session opened the pull request or pushed to \
+                    it, or manages it and the user wrote it.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -717,8 +718,9 @@ async fn manage_prs(
 
 /// Changes the title or description of the pull request `args.pr`, the
 /// description rewrapped for GitHub's squash merge. The user is asked
-/// first unless the session manages the pull request, and the edit is
-/// refused if the text it replaces changed while they were asked.
+/// first unless the session opened the pull request or pushed to it, or
+/// took over one the user wrote. The edit is refused if the text it
+/// replaces changed while they were asked.
 async fn edit_pr(
     state: &Arc<State>,
     session: &AgentSession,
@@ -763,9 +765,16 @@ async fn edit_pr(
         number,
     };
     let managed = agent::landed_prs(session)
-        .iter()
-        .any(|pr| pr.number == number);
-    if !managed {
+        .into_iter()
+        .find(|pr| pr.number == number);
+    let ask = match managed {
+        // Taken over and never pushed to, maybe without the user being
+        // asked, so it may be someone else's.
+        Some(pr) if pr.lease.is_some() => !viewer_wrote(state, &key).await,
+        Some(_) => false,
+        None => true,
+    };
+    if ask {
         let before = state.github.pr_node(&key, "title body").await?;
         let mut input = json!({"pr": number});
         if let Some(title) = title {
@@ -817,6 +826,22 @@ async fn edit_pr(
         );
     }
     Ok(out)
+}
+
+/// Whether the viewer wrote the pull request `key`; false when GitHub
+/// doesn't say, so that the user is asked.
+async fn viewer_wrote(state: &State, key: &PrKey) -> bool {
+    let logins = async {
+        let pr = state.github.pr_node(key, "author { login }").await?;
+        anyhow::Ok((pr, state.viewer_login().await?))
+    };
+    match logins.await {
+        Ok((pr, me)) => pr["author"]["login"].as_str() == Some(me.as_str()),
+        Err(e) => {
+            tracing::warn!("can't tell whether the viewer wrote #{}: {e:#}", key.number);
+            false
+        }
+    }
 }
 
 /// The mode a Devin turn bypasses permissions in, where a handoff starts
@@ -2031,6 +2056,44 @@ mod tests {
             }
         }
         assert_eq!(edits(&seen).len(), 1);
+    }
+
+    /// A PR the session took over and hasn't pushed to is edited without
+    /// asking only if the viewer wrote it.
+    #[tokio::test]
+    async fn edit_pr_asks_about_taken_over_prs_of_others() {
+        for (author, asks) in [
+            (json!({"login": "me"}), false),
+            (json!({"login": "someone"}), true),
+            (Value::Null, true),
+        ] {
+            let node = Arc::new(std::sync::Mutex::new(json!({"id": "PR", "author": author})));
+            let (state, seen) = edit_pr_state_with(node, |_| {}).await;
+            state.set_viewer("me");
+            let taken = grenadine_core::api::LandedPr {
+                number: 7,
+                url: "u".into(),
+                branch: "b".into(),
+                lease: Some("a".repeat(40)),
+            };
+            state
+                .db
+                .set_agent_landed(ID, &Landed::from_prs(vec![taken]))
+                .unwrap();
+            let call_task = tokio::spawn({
+                let state = state.clone();
+                async move { tool(&state, "edit_pr", json!({"pr": 7, "title": "T"})).await }
+            });
+            if asks {
+                let ids = requested_ids(&state, 1).await;
+                assert!(edits(&seen).is_empty());
+                assert!(agent::approve(&state, ID, &ids[0], Decision::default()).unwrap());
+            }
+            let (text, failed) = call_task.await.unwrap();
+            assert_eq!(failed, asks, "{text}");
+            assert_eq!(edits(&seen).len(), usize::from(!asks));
+            assert_eq!(requested_ids_now(&state).len(), usize::from(asks));
+        }
     }
 
     /// Allowing an edit doesn't overwrite a title or description that

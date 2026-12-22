@@ -800,10 +800,14 @@ then its long lines must be named.
 _Why:_ GitHub's squash merge breaks lines over 72 columns without joining
 the rest, which leaves one-word lines in the commit message.
 
-**AGENT-PR-EDIT-2.** `edit_pr` must ask the user before it changes a PR
-the session doesn't manage, showing the new text. If the title or
-description it replaces changed on GitHub while the user was asked, the
-edit must be refused. Unattended reviews must be refused.
+**AGENT-PR-EDIT-2.** `edit_pr` must ask the user before it changes a PR,
+showing the new text, unless the session opened the PR or pushed to it, or
+took it over and the viewer wrote it. When the author or the viewer of a
+PR it took over isn't known, it must ask. If the title or description it
+replaces changed on GitHub while the user was asked, the edit must be
+refused. Unattended reviews must be refused.
+_Why:_ a session can take over someone else's PR without asking, e.g. when
+it starts from a stacked one.
 
 **AGENT-STACK-LEASE-1.** The first push of each PR a session took over
 must only go through while the PR's branch is still at the head
