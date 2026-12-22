@@ -3109,10 +3109,26 @@ struct Sorted {
     /// The ones the session leaves as they are.
     left: Vec<AssociatedPr>,
     merged: Vec<AssociatedPr>,
+    /// The branch that each merged one went into on GitHub, by its own.
+    went: BTreeMap<String, String>,
     /// The ones someone closed.
     closed: Vec<AssociatedPr>,
     /// The branch the stack goes into; `None` for the default branch.
     base: Option<String>,
+}
+
+/// Where `base` is once each branch in `through` is taken for the one it
+/// went into.
+fn follow(through: &BTreeMap<String, String>, base: &str) -> String {
+    let mut base = base;
+    // Bounded, should the bases go round in a circle.
+    for _ in 0..through.len() {
+        match through.get(base) {
+            Some(next) => base = next,
+            None => break,
+        }
+    }
+    base.to_owned()
 }
 
 /// Sorts the session's `prs` for a call that names `specs` and `close`,
@@ -3161,17 +3177,7 @@ fn sort_prs(
             through.insert(pr.branch.clone(), status.base_ref.clone());
         }
     }
-    let follow = |through: &BTreeMap<String, String>, base: &str| {
-        let mut base = base.to_owned();
-        // Bounded, should the bases go round in a circle.
-        for _ in 0..through.len() {
-            match through.get(&base) {
-                Some(next) => base = next.clone(),
-                None => break,
-            }
-        }
-        base
-    };
+    out.went = through.clone();
     let mut raw_bases: BTreeMap<u64, String> = BTreeMap::new();
     for (i, pr) in open.iter().enumerate() {
         let base = match (statuses.get(&pr.number), i) {
@@ -4462,28 +4468,27 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     // went, unless that branch is gone or HEAD started over from the trunk:
     // then it has neither these PRs nor anything else of the branch.
     let mut trunk = sorted.base.clone();
-    let mut default = None;
-    if new_only && let Some(branch) = &trunk {
-        let tip = repo.fetch_default_branch(TRUNK_REF)?;
-        if sorted.left.is_empty() {
-            let there = !repo
-                .remote_branches(std::slice::from_ref(branch))?
-                .is_empty();
-            let mut gone = [&sorted.closing[..], &sorted.closed, &sorted.merged]
-                .concat()
-                .into_iter()
-                .filter_map(|pr| pr.seen);
-            let stays = there
-                && (gone.any(|sha| has(&sha)) || {
-                    let on = repo.fetch_branch(branch, TARGET_REF)?;
-                    let own = repo.commits(&tip, &head)?;
-                    own.iter().any(|c| repo.is_ancestor(&c.sha, &on))
-                });
-            if !stays {
-                trunk = None;
-            }
+    if new_only
+        && sorted.left.is_empty()
+        && let Some(branch) = &trunk
+    {
+        let there = !repo
+            .remote_branches(std::slice::from_ref(branch))?
+            .is_empty();
+        let mut gone = [&sorted.closing[..], &sorted.closed, &sorted.merged]
+            .concat()
+            .into_iter()
+            .filter_map(|pr| pr.seen);
+        let stays = there
+            && (gone.any(|sha| has(&sha)) || {
+                let on = repo.fetch_branch(branch, TARGET_REF)?;
+                let default = repo.fetch_default_branch(TRUNK_REF)?;
+                let own = repo.commits(&default, &head)?;
+                own.iter().any(|c| repo.is_ancestor(&c.sha, &on))
+            });
+        if !stays {
+            trunk = None;
         }
-        default = Some(tip);
     }
     let trunk = match trunk {
         Some(trunk) => trunk,
@@ -4495,29 +4500,18 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     let remote = fetch_heads(repo, &sorted.kept, heads)?;
     let left = sorted.left.last();
     // Merged PRs are frozen: the work lands after them, on the target's
-    // tip, which has to be in the worktree first. On top of a PR left alone
-    // that's for whoever has it.
-    let merged = match left {
-        None => &sorted.merged[..],
-        Some(_) => &[],
-    };
+    // tip, which has to be in the worktree first. Those that went elsewhere
+    // don't concern it.
+    let merged: Vec<&AssociatedPr> = sorted
+        .merged
+        .iter()
+        .filter(|pr| follow(&sorted.went, &pr.branch) == trunk)
+        .collect();
     if !merged.is_empty() && !has(&target) {
-        return Ok(ask_to_follow_merge(sorted, &trunk, &target));
+        return Ok(ask_to_follow_merge(sorted, &merged, &trunk, &target));
     }
-    // A new PR shows all commits that its base doesn't have. Those that the
-    // trunk has are nobody's.
     if new_only {
-        let shown: BTreeSet<u64> = repo
-            .commits(&target, &head)?
-            .iter()
-            .filter_map(|c| Some((&c.sha, *others.get(&c.sha)?)))
-            .filter(|(sha, _)| {
-                default
-                    .as_ref()
-                    .is_none_or(|tip| !repo.is_ancestor(sha, tip))
-            })
-            .map(|(_, number)| number)
-            .collect();
+        let shown = others_shown(repo, others, &target, &target, &head)?;
         if !shown.is_empty() {
             return Ok(ask_about_others(sorted, &shown, &trunk, &target));
         }
@@ -4585,7 +4579,10 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     // the branch moved under the session, e.g. it was force-pushed:
     // pushing would show the stale history's commits in the PR.
     let on_target = repo.is_ancestor(&base, &target);
-    let stale = has(&base) && !on_target && !repo.is_ancestor(&target, &base);
+    let stale = has(&base)
+        && !on_target
+        && !repo.is_ancestor(&target, &base)
+        && !repo.is_ancestor(&base, &repo.fetch_default_branch(TRUNK_REF)?);
     if stale || fork.is_none() {
         return Ok(Step::Ask {
             reason: format!(
@@ -4706,6 +4703,17 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     {
         return Ok(step);
     }
+    for pair in planned.windows(2).filter(|pair| pair[1].pr.is_none()) {
+        let shown = others_shown(repo, others, &target, &pair[0].sha, &pair[1].sha)?;
+        if !shown.is_empty() {
+            return Ok(ask_about_others(
+                sorted,
+                &shown,
+                &pair[0].branch,
+                &pair[0].sha,
+            ));
+        }
+    }
     let branches: Vec<String> = planned
         .iter()
         .filter(|p| p.pr.is_none())
@@ -4804,11 +4812,36 @@ fn applied_already(commits: &[Commit], kept: &[AssociatedPr], trunk: &str, targe
     }
 }
 
-/// What the agent does when a new PR into `trunk`, whose tip is `target`,
-/// would show commits of the PRs `others`, which aren't the session's.
-fn ask_about_others(sorted: &Sorted, others: &BTreeSet<u64>, trunk: &str, target: &str) -> Step {
+/// The PRs of `others`, see `others_heads`, that a new PR from `base` to
+/// `tip` would show commits of. Those that `target`, the bottom PR's base,
+/// or the default branch has are nobody's anymore.
+fn others_shown(
+    repo: &Repo,
+    others: &BTreeMap<String, u64>,
+    target: &str,
+    base: &str,
+    tip: &str,
+) -> Result<BTreeSet<u64>> {
+    let mut shown: Vec<(String, u64)> = repo
+        .commits(base, tip)?
+        .into_iter()
+        .filter_map(|c| Some((others.get(&c.sha).copied()?, c.sha)))
+        .map(|(number, sha)| (sha, number))
+        .collect();
+    if !shown.is_empty() {
+        let default = repo.fetch_default_branch(TRUNK_REF)?;
+        shown.retain(|(sha, _)| !repo.is_ancestor(sha, target) && !repo.is_ancestor(sha, &default));
+    }
+    Ok(shown.into_iter().map(|(_, number)| number).collect())
+}
+
+/// What the agent does when a new PR into `branch`, on top of the commit
+/// `below`, would show commits of the PRs `others`, which aren't the
+/// session's.
+fn ask_about_others(sorted: &Sorted, others: &BTreeSet<u64>, branch: &str, below: &str) -> Step {
     let others = list(&others.iter().copied().collect::<Vec<_>>());
-    let join = match sorted.left.is_empty() {
+    // With PRs of its own, another one's chain isn't the session's to join.
+    let join = match sorted.kept.is_empty() && sorted.left.is_empty() {
         true => {
             "If this work builds on one of these that's open, join that with the grenadine MCP \
              server's manage_prs tool and merge its head in; left out of `prs`, it becomes the \
@@ -4817,21 +4850,27 @@ fn ask_about_others(sorted: &Sorted, others: &BTreeSet<u64>, trunk: &str, target
         false => "Put",
     };
     Step::Ask {
-        reason: format!("a new pull request into {trunk} would show commits of {others}"),
+        reason: format!("a new pull request into {branch} would show commits of {others}"),
         prompt: format!(
-            "Wrap up: HEAD has commits of {others} that {trunk} doesn't have, and these pull \
-             requests aren't this session's to open again. {join} this session's own \
-             commits, and no others, onto {target}, the tip of {trunk}, and check that the \
-             result still builds and passes the relevant tests. Leave nothing uncommitted."
+            "Wrap up: these pull requests aren't this session's to open again. {join} this \
+             session's own commits, and no others, onto {below}, which the new pull request goes \
+             on top of, and check that the result still builds and passes the relevant tests. \
+             Leave nothing uncommitted."
         ),
     }
 }
 
-/// What the agent does when PRs of the session merged and the worktree
-/// doesn't have `target`, the tip of `trunk`, yet. PRs that are open get
-/// it merged in; without any, the work that didn't merge moves onto it.
-fn ask_to_follow_merge(sorted: &Sorted, trunk: &str, target: &str) -> Step {
-    let merged = list(&numbers(&sorted.merged));
+/// What the agent does when the PRs `merged` of the session went into
+/// `trunk` and the worktree doesn't have `target`, its tip, yet. PRs that
+/// are open get it merged in; without any, the work that didn't merge moves
+/// onto it.
+fn ask_to_follow_merge(
+    sorted: &Sorted,
+    merged: &[&AssociatedPr],
+    trunk: &str,
+    target: &str,
+) -> Step {
+    let numbers_merged = list(&merged.iter().map(|pr| pr.number).collect::<Vec<_>>());
     let prompt = if !sorted.kept.is_empty() {
         format!(
             "Wrap up: bring the merge into this session's open pull requests, {}: merge {target} \
@@ -4842,13 +4881,17 @@ fn ask_to_follow_merge(sorted: &Sorted, trunk: &str, target: &str) -> Step {
         )
     } else {
         format!(
-            "Wrap up: put this session's own commits that aren't in {merged}, and no others, \
-             onto {target}, the tip of {trunk}, and check that the result still builds and \
-             passes the relevant tests. Leave nothing uncommitted."
+            "Wrap up: put this session's own commits that aren't in {numbers_merged}, and no \
+             others, onto {target}, the tip of {trunk}, and check that the result still builds \
+             and passes the relevant tests. Leave nothing uncommitted."
         )
     };
+    let went: Vec<String> = merged
+        .iter()
+        .map(|pr| format!("#{} merged into {}", pr.number, sorted.went[&pr.branch]))
+        .collect();
     Step::Ask {
-        reason: format!("{merged} merged into {trunk}"),
+        reason: went.join(", "),
         prompt,
     }
 }
@@ -10453,7 +10496,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         // The refusal fetched the head.
         let fetched = run(a_tree, &["rev-parse", &format!("{STACK_REF}/1")]);
         assert_eq!(fetched, theirs);
-        let merged = follow(a_tree, &text);
+        let merged = follow_advice(a_tree, &text);
         update(&state, &a.id, &[(&merged, 1)], &[]).await.unwrap();
         assert_eq!(hub.tip("topic"), merged);
         assert_eq!(seen(&state, &a.id, 1), Some(merged));
@@ -10509,10 +10552,11 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!(hub.tip("topic"), squashed);
     }
 
-    /// After someone else rewrote the PR, the agent is told to rebase its
-    /// unpushed commits rather than to merge the replaced ones back.
+    /// After someone else rewrote the PR, the agent is told to put its
+    /// unpushed commits onto the new head rather than to merge the replaced
+    /// ones back.
     #[tokio::test]
-    async fn a_pr_rewritten_by_someone_else_asks_for_a_rebase() {
+    async fn a_pr_rewritten_by_someone_else_isnt_merged() {
         use crate::git::tests::{commit, run};
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
@@ -11104,7 +11148,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
     }
 
     /// Runs the git commands that `advice` has, as they are.
-    fn follow(tree: &Path, advice: &str) -> String {
+    fn follow_advice(tree: &Path, advice: &str) -> String {
         use crate::git::tests::run;
         let commands: Vec<&str> = advice
             .split('`')
@@ -11186,8 +11230,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
 
     /// Once the PRs that the session's work sits on aren't its own, a new
     /// PR into the trunk would show their commits, so it's refused. It goes
-    /// on top of one that's joined again, or into the trunk after the
-    /// rebase (AGENT-STACK-CHAIN-4).
+    /// on top of one that's joined again, or into the trunk once only the
+    /// session's own commits are on that (AGENT-STACK-CHAIN-4).
     #[tokio::test]
     async fn a_new_pr_doesnt_show_the_commits_of_prs_the_session_left() {
         use crate::git::tests::{commit, run};
@@ -11457,10 +11501,11 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         open_moved(&state, &hub, &session, "pr-c", &[], "a1").await;
     }
 
-    /// A PR below the starting one that never synced is synced then, so that
-    /// its commits are known, also once they're replaced.
+    /// A PR below the starting one or a joined one that never synced is
+    /// synced then, so that its commits are known, also once they're
+    /// replaced.
     #[tokio::test]
-    async fn starting_from_a_pr_syncs_the_ones_below() {
+    async fn getting_a_pr_syncs_the_ones_below() {
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let (state, _) = wrap_up_state(&fx, dir.path());
@@ -11468,18 +11513,29 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let stack = open_stack(&[(40, None, &heads[&40]), (41, Some(40), &heads[&41])]);
         store_pr_on(&state, &fx, 41, "pr-b", "pr-a", &heads[&41], Some(&stack));
         start_from_pr(&state, "look around", 41).await;
-        let key = PrKey {
-            repo: "owner/name".into(),
-            number: 40,
-        };
         // The test state's GitHub is unreachable, so the sync fails.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while state.db.pr_sync_error(&key).unwrap().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let synced = async |state: &Arc<State>| {
+            let key = PrKey {
+                repo: "owner/name".into(),
+                number: 40,
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while state.db.pr_sync_error(&key).unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        synced(&state).await;
+
+        // So does joining it.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = wrap_up_state(&fx, dir.path());
+        store_pr_on(&state, &fx, 41, "pr-b", "pr-a", &heads[&41], Some(&stack));
+        let session = start(&state, "look around").await;
+        plan_join(&state, &session, &[41]).unwrap();
+        synced(&state).await;
     }
 
     /// The commits of PRs that the session closed in an earlier call are
@@ -11519,6 +11575,153 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let n = open_one(&state, &session.id, &new).await.unwrap();
         assert_eq!(hub.pr(n).base, "pr-c");
         assert_eq!(files(&hub, n), ["a1"]);
+    }
+
+    /// Squash-merges PR `number` on GitHub into its base; returns the
+    /// base's new tip.
+    fn squash_merge(hub: &Hub, number: u64) -> String {
+        use crate::git::tests::run;
+        let pr = hub.pr(number);
+        run(&hub.upstream, &["checkout", "-q", &pr.base]);
+        run(&hub.upstream, &["merge", "-q", "--squash", &pr.branch]);
+        run(&hub.upstream, &["commit", "-qm", "squashed"]);
+        let tip = run(&hub.upstream, &["rev-parse", "HEAD"]);
+        run(&hub.upstream, &["checkout", "-q", "main"]);
+        hub.edit(number, |pr| pr.state = "MERGED");
+        tip
+    }
+
+    /// A merge counts for the PRs that go into the same branch, whatever
+    /// else the call leaves, and the refusal names the branch that GitHub
+    /// says each PR went into.
+    #[tokio::test]
+    async fn a_merge_counts_where_it_went() {
+        use crate::git::tests::{commit, run};
+        // #43 went into the branch of #42, which the call leaves.
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+        let session = start_from_pr(&state, "look around", 42).await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        let n0 = commit(tree, "n0", "1\n");
+        let request = PrsRequest {
+            prs: Some(vec![entry(&heads[&42], 42), entry(&n0, None)]),
+            ..PrsRequest::default()
+        };
+        let landing = begin_landing(&state, id).unwrap();
+        let target = WrapUpTarget::PullRequest;
+        land_now(&state, id, target, request, &landing)
+            .await
+            .unwrap();
+        drop(landing);
+        let tip = squash_merge(&hub, 43);
+        let new = commit(tree, "a1", "1\n");
+        let err = format!("{:#}", open_one(&state, id, &new).await.unwrap_err());
+        assert_eq!(hub.pr(43).base, "pr-c");
+        assert!(err.contains("#43 merged into pr-c\n"), "{err}");
+        assert!(
+            err.contains(&format!("onto {tip}, the tip of pr-c")),
+            "{err}"
+        );
+        assert_eq!(associated(&state, id), [42, 43]);
+        let new = move_onto(tree, &tip, &["a1"]);
+        let n = open_one(&state, id, &new).await.unwrap();
+        assert_eq!(
+            (hub.pr(n).base, files(&hub, n)),
+            ("pr-c".into(), vec!["a1".into()])
+        );
+
+        // #40 went into main, where the kept #41 goes; #42 above is left.
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+        let session = start_from_pr(&state, "look around", 40).await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        run(tree, &["reset", "-q", "--hard", &heads[&41]]);
+        let tip = squash_merge(&hub, 40);
+        hub.edit(41, |pr| pr.base = "main".into());
+        let text = refused(&state, id, &[(&heads[&41], 41)]).await;
+        assert!(text.contains("#40 merged into main\n"), "{text}");
+        assert!(text.contains("open pull requests, #41:"), "{text}");
+        assert!(text.contains(&tip), "{text}");
+        assert_eq!(associated(&state, id), [40, 41, 42]);
+        let merged = follow_advice(tree, &text);
+        update(&state, id, &[(&merged, 41)], &[]).await.unwrap();
+        assert_eq!(hub.tip("pr-b"), merged);
+    }
+
+    /// Merges into another PR's branch don't stop a push elsewhere: to the
+    /// PR they went into, when its base moved, or a new one on the trunk.
+    #[tokio::test]
+    async fn a_merge_elsewhere_doesnt_stop_a_push() {
+        use crate::git::tests::{commit, run};
+        for starts_over in [false, true] {
+            let fx = crate::git::tests::fixture();
+            let dir = tempfile::tempdir().unwrap();
+            let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+            let session = start_from_pr(&state, "look around", 41).await;
+            let (id, tree) = (&session.id, Path::new(&session.worktree));
+            if starts_over {
+                update(&state, id, &[(&heads[&42], 42)], &[]).await.unwrap();
+            }
+            let tip = squash_merge(&hub, 42);
+            hub.push("pr-a", "theirs");
+            commit(&fx.upstream, "trunk", "1\n");
+            let from = if starts_over { "main" } else { "pr-b" };
+            run(
+                tree,
+                &["fetch", "-q", "https://github.com/owner/name.git", from],
+            );
+            if starts_over {
+                run(tree, &["reset", "-q", "--hard", &heads[&40]]);
+                run(tree, &["reset", "-q", "--hard", "HEAD~1"]);
+                let new = commit(tree, "a1", "1\n");
+                let n = open_one(&state, id, &new).await.unwrap();
+                assert_eq!(hub.pr(n).base, "main");
+                assert_eq!(files(&hub, n), ["a1"]);
+            } else {
+                merge(tree, &tip);
+                let new = commit(tree, "a1", "1\n");
+                update(&state, id, &[(&new, 41)], &[]).await.unwrap();
+                assert_eq!(hub.tip("pr-b"), new);
+            }
+        }
+    }
+
+    /// A new PR on top of one that the session keeps doesn't show other
+    /// PRs' commits either. The refusal names the commit it goes on.
+    #[tokio::test]
+    async fn a_new_pr_on_a_kept_one_doesnt_show_others_commits() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+        let session = start(&state, "commit w agent").await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        let w = run(tree, &["rev-parse", "HEAD"]);
+        let own = open_one(&state, id, &w).await.unwrap();
+        merge(tree, &heads[&42]);
+        let push = async |tip: &str| {
+            let request = PrsRequest {
+                prs: Some(vec![entry(&w, own), entry(tip, None)]),
+                ..PrsRequest::default()
+            };
+            let landing = begin_landing(&state, id).unwrap();
+            land_now(&state, id, WrapUpTarget::PullRequest, request, &landing).await
+        };
+        let err = push(&commit(tree, "a1", "1\n")).await.unwrap_err();
+        let err = format!("{err:#}");
+        let branch = hub.pr(own).branch;
+        let reason = format!("into {branch} would show commits of #40, #41, #42\n");
+        assert!(err.contains(&reason), "{err}");
+        assert!(err.contains(&format!("onto {w}, which")), "{err}");
+        assert!(!err.contains("manage_prs"), "{err}");
+        let (landed, _) = push(&move_onto(tree, &w, &["a1"])).await.unwrap();
+        let n = landed.prs()[1].number;
+        assert_eq!(
+            (hub.pr(n).base, files(&hub, n)),
+            (branch, vec!["a1".into()])
+        );
     }
 
     /// Commits of a PR that the session left count as that PR's when it
@@ -11678,6 +11881,25 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
                 .unwrap();
             assert_eq!(hub.pr(n).base, "pr-c");
             assert_eq!(files(&hub, n), ["a2"]);
+
+            // Another session replaces the PR it joined.
+            let session = start(&state, "look around").await;
+            let (id, tree) = (&session.id, Path::new(&session.worktree));
+            rejoin(&state, &session, 42).await;
+            let new = commit(tree, "a3", "1\n");
+            update(&state, id, &[(&new, 42)], &[]).await.unwrap();
+            let request = PrsRequest {
+                prs: Some(vec![entry(&new, None)]),
+                close: vec![42],
+                tool_use: None,
+            };
+            let landing = begin_landing(&state, id).unwrap();
+            let (landed, _) = land_now(&state, id, WrapUpTarget::PullRequest, request, &landing)
+                .await
+                .unwrap();
+            let n = landed.prs()[0].number;
+            assert_eq!(hub.pr(n).base, "pr-b");
+            assert!(files(&hub, n).contains(&"a3".to_owned()));
         }
     }
 
@@ -11715,7 +11937,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         commit(tree, "surplus", "1\n");
         let text = refused(&state, id, &[(&more, 1)]).await;
         assert!(text.contains("would go into no pull request"), "{text}");
-        assert_eq!(follow(tree, &text), more);
+        assert_eq!(follow_advice(tree, &text), more);
         update(&state, id, &[(&more, 1)], &[]).await.unwrap();
         assert_eq!(files(&hub, 1), ["more", "w"]);
     }
@@ -11737,7 +11959,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             assert!(err.contains("doesn't have the commits of #42"), "{err}");
             assert!(err.contains("handoff"), "{err}");
             assert_eq!(associated(&state, &session.id), [42]);
-            let new = follow(tree, &err);
+            let new = follow_advice(tree, &err);
             let n = open_one(&state, &session.id, &new).await.unwrap();
             assert_eq!(hub.pr(n).base, "pr-c");
             assert_eq!(files(&hub, n), ["a1"]);
@@ -11787,7 +12009,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
 
     /// A commit that the base branch has too may go into an open PR
     /// (AGENT-STACK-PUSH-1). Only a new PR of nothing else is refused, and
-    /// not with advice to rebase the open ones.
+    /// the open ones aren't to be rewritten for it.
     #[tokio::test]
     async fn a_commit_picked_from_the_base_goes_into_an_open_pr() {
         use crate::git::tests::{commit, run};
@@ -11817,7 +12039,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert!(text.contains("already on pr-b"), "{text}");
         assert!(!text.contains("git rebase"), "{text}");
         // The other thing it says to do.
-        let merged = follow(tree, &text);
+        let merged = follow_advice(tree, &text);
         update(&state, id, &[(&merged, 42)], &[]).await.unwrap();
         run(tree, &["reset", "-q", "--hard", &picked]);
 
