@@ -33,7 +33,7 @@ use crate::github::StackLookup;
 use crate::pr_plan::{
     Above, Planned, PrSpec, StackOp, chain, chain_above, check_source, plan_prs, plan_stack,
 };
-use crate::reflow::reflow;
+use crate::reflow::{COMMIT_WIDTH, reflow};
 use crate::sync::State;
 
 /// The ref the trunk's tip is fetched into before a session branches off it.
@@ -4094,7 +4094,8 @@ fn prs_note(session: &AgentSession) -> Option<String> {
          tool; to land this session's commits on the user's checkout of the repository, call \
          its land_on_checkout tool. When opening new pull requests, pass `prs` and give each \
          new one a `branch` that follows this repository's branch naming conventions. Don't \
-         `git push` or open pull requests any other way."
+         `git push` or open pull requests any other way. To change an open pull request's \
+         title or description, call its edit_pr tool, not `gh pr edit`."
             .into(),
     )
 }
@@ -4626,7 +4627,7 @@ fn terminals_note(state: &State, id: &str) -> Option<String> {
 /// rewrapped at 72 columns so GitHub's squash merge doesn't wrap it again.
 fn pr_text(message: &str) -> (String, String) {
     let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
-    (subject.trim().to_owned(), reflow(body.trim(), 72))
+    (subject.trim().to_owned(), reflow(body.trim(), COMMIT_WIDTH))
 }
 
 /// What the agent is told on the first turn of a session that started
@@ -6115,7 +6116,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Hi there"
                 " --allowedTools mcp__grenadine__list_terminals mcp__grenadine__read_terminal \
                  mcp__grenadine__wait_for_terminal mcp__grenadine__show_image \
                  mcp__grenadine__update_prs mcp__grenadine__land_on_checkout \
-                 mcp__grenadine__session_pr mcp__grenadine__manage_prs mcp__grenadine__handoff \
+                 mcp__grenadine__session_pr mcp__grenadine__manage_prs mcp__grenadine__edit_pr mcp__grenadine__handoff \
                  --mcp-config "
             ),
             "{log}"

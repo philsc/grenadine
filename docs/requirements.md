@@ -790,6 +790,25 @@ Unattended reviews must be refused whatever the setting.
 _Why:_ the setting lives on the server because the server is what asks,
 so it holds with no page open.
 
+**AGENT-PR-EDIT-1.** Agents must be able to change a PR's title and
+description with `edit_pr`. It must rewrap the description's paragraphs
+and list items that have a line over 72 columns, keep the trailers as
+they are, also next to other lines such as "Fixes #12", and name the
+other lines that stay longer. A last paragraph that may be prose rather
+than trailers, such as one starting with "Note: ", may be kept too, but
+then its long lines must be named.
+_Why:_ GitHub's squash merge breaks lines over 72 columns without joining
+the rest, which leaves one-word lines in the commit message.
+
+**AGENT-PR-EDIT-2.** `edit_pr` must ask the user before it changes a PR,
+showing the new text, unless the session opened the PR or pushed to it, or
+took it over and the viewer wrote it. When the author or the viewer of a
+PR it took over isn't known, it must ask. If the title or description it
+replaces changed on GitHub while the user was asked, the edit must be
+refused. Unattended reviews must be refused.
+_Why:_ a session can take over someone else's PR without asking, e.g. when
+it starts from a stacked one.
+
 **AGENT-STACK-LEASE-1.** The first push of each PR a session took over
 must only go through while the PR's branch is still at the head
 Grenadine last synced. Each taken PR keeps its own head branch.

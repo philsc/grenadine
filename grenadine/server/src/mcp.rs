@@ -9,7 +9,8 @@
 //! see what a command it asked the user to run printed. `show_image` puts
 //! an image, such as a screenshot, into the transcript. `update_prs` and
 //! `land_on_checkout` land the session's work the way the page's wrap-up
-//! does, from inside the agent's own turn. `handoff` starts a new
+//! does, from inside the agent's own turn. `edit_pr` changes a PR's title
+//! and description. `handoff` starts a new
 //! session, with a fresh context, once the user agrees.
 
 use std::collections::BTreeMap;
@@ -28,6 +29,7 @@ use grenadine_core::api::{
 use serde_json::{Value, json};
 
 use crate::agent::{self, Decision};
+use crate::reflow::{COMMIT_WIDTH, overlong, reflow};
 use crate::sync::State;
 
 /// How many lines of a terminal Claude gets unless it asks for more.
@@ -56,7 +58,7 @@ const IDLE: Duration = Duration::from_secs(3);
 
 /// The tools agents may use without asking: all of this server's but
 /// `approve`, which answers for a permission request.
-pub const ALLOWED_TOOLS: [&str; 9] = [
+pub const ALLOWED_TOOLS: [&str; 10] = [
     "mcp__grenadine__list_terminals",
     "mcp__grenadine__read_terminal",
     "mcp__grenadine__wait_for_terminal",
@@ -65,6 +67,7 @@ pub const ALLOWED_TOOLS: [&str; 9] = [
     "mcp__grenadine__land_on_checkout",
     "mcp__grenadine__session_pr",
     "mcp__grenadine__manage_prs",
+    "mcp__grenadine__edit_pr",
     "mcp__grenadine__handoff",
 ];
 
@@ -281,7 +284,9 @@ pub async fn handle(
                     this session manages include any it took over, with manage_prs or by \
                     starting from a pull request with others stacked on it: each keeps its \
                     own branch and needs its own entry in `prs`. Pull requests another \
-                    session took over from this one can't be updated or closed anymore.",
+                    session took over from this one can't be updated or closed anymore. \
+                    The titles and descriptions of pull requests that are already open are \
+                    left alone; change those with edit_pr.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -350,6 +355,37 @@ pub async fn handle(
                         },
                     },
                     "required": ["prs"],
+                },
+            }, {
+                "name": "edit_pr",
+                "description": "Changes the title or description of an open pull request. \
+                    Use this instead of `gh pr edit` or `gh api`: it wraps the \
+                    description's paragraphs and lists at 72 columns, since GitHub's squash \
+                    merge breaks longer lines badly in the commit message. Code blocks, \
+                    tables, headings, quotes, link definitions and git trailers are kept as \
+                    they are. The result names the lines that are still too long. Asks the \
+                    user first, unless this session opened the pull request or pushed to \
+                    it, or manages it and the user wrote it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pr": {
+                            "type": "integer",
+                            "description": "The pull request's number, in this session's \
+                                repository.",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "The new title. Omit it to keep the current one.",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "The whole new description, in markdown; it \
+                                replaces the current one, so start from that. Omit it to \
+                                keep the current one.",
+                        },
+                    },
+                    "required": ["pr"],
                 },
             }, {
                 "name": "handoff",
@@ -455,6 +491,7 @@ pub async fn handle(
                 "manage_prs" => {
                     manage_prs(&state, &id, &agent::approval_id("manage_prs"), args).await
                 }
+                "edit_pr" => edit_pr(&state, &session, &agent::approval_id("edit_pr"), args).await,
                 "handoff" => handoff(&state, &session, &agent::approval_id("handoff"), args).await,
                 _ => terminal_tool(&state, &id, name, args, backend).await,
             };
@@ -677,6 +714,134 @@ async fn manage_prs(
         return agent::take_over(state, &session, again).await;
     }
     agent::take_over(state, &session, plan).await
+}
+
+/// Changes the title or description of the pull request `args.pr`, the
+/// description rewrapped for GitHub's squash merge. The user is asked
+/// first unless the session opened the pull request or pushed to it, or
+/// took over one the user wrote. The edit is refused if the text it
+/// replaces changed while they were asked.
+async fn edit_pr(
+    state: &Arc<State>,
+    session: &AgentSession,
+    tool_use: &str,
+    args: &Value,
+) -> anyhow::Result<String> {
+    if session.kind == SessionKind::AutoReview {
+        bail!("{}", agent::UNATTENDED_DENIAL);
+    }
+    if !state.repos.contains_key(&session.repo) {
+        bail!("This session isn't in a configured repository.");
+    }
+    let number = args["pr"]
+        .as_u64()
+        .context("`pr` must be a pull request number")?;
+    let text = |field: &str| match &args[field] {
+        Value::Null => Ok(None),
+        v => match v.as_str() {
+            Some(s) => Ok(Some(s.trim())),
+            None => bail!("`{field}` must be a string"),
+        },
+    };
+    let title = text("title")?;
+    // Only blank lines go: the first line's indent makes it code.
+    let body = text("body")?.map(|_| {
+        let body = args["body"].as_str().unwrap_or_default().trim_end();
+        let start = body
+            .split_inclusive('\n')
+            .take_while(|l| l.trim().is_empty())
+            .map(str::len)
+            .sum();
+        reflow(&body[start..], COMMIT_WIDTH)
+    });
+    if title.is_none() && body.is_none() {
+        bail!("Pass a `title` or a `body` to change.");
+    }
+    if title == Some("") {
+        bail!("`title` is empty");
+    }
+    let key = PrKey {
+        repo: session.repo.clone(),
+        number,
+    };
+    let managed = agent::landed_prs(session)
+        .into_iter()
+        .find(|pr| pr.number == number);
+    let ask = match managed {
+        // Taken over and never pushed to, maybe without the user being
+        // asked, so it may be someone else's.
+        Some(pr) if pr.lease.is_some() => !viewer_wrote(state, &key).await,
+        Some(_) => false,
+        None => true,
+    };
+    if ask {
+        let before = state.github.pr_node(&key, "title body").await?;
+        let mut input = json!({"pr": number});
+        if let Some(title) = title {
+            input["title"] = title.into();
+        }
+        if let Some(body) = &body {
+            // One entry per line, which the card shows on lines of their
+            // own rather than as one string full of `\n`.
+            input["description"] = body.lines().collect::<Vec<_>>().into();
+        }
+        match agent::await_approval(state, &session.id, tool_use, "edit_pr", &input, Vec::new())
+            .await
+        {
+            Some(Decision { allow: true, .. }) => {}
+            Some(Decision {
+                message: Some(why), ..
+            }) => bail!("The user didn't allow editing #{number}: {why}"),
+            _ => bail!("The user didn't allow editing #{number}."),
+        }
+        // The card may have been open for long.
+        let now = state.github.pr_node(&key, "title body").await?;
+        for (edited, field, what) in [
+            (title.is_some(), "title", "title"),
+            (body.is_some(), "body", "description"),
+        ] {
+            if edited && before[field] != now[field] {
+                bail!(
+                    "The {what} of #{number} changed while the user was asked, so nothing \
+                     was edited. Read it again and call edit_pr with the change made to it."
+                );
+            }
+        }
+    }
+    state
+        .github
+        .update_pr_text(&key, title, body.as_deref())
+        .await?;
+    state.resync(key);
+    let mut out = format!("Updated #{number}.");
+    let long = body
+        .as_deref()
+        .map(|b| overlong(b, COMMIT_WIDTH))
+        .unwrap_or_default();
+    if !long.is_empty() {
+        out += &format!(
+            " These lines are over {COMMIT_WIDTH} columns and can't be wrapped automatically, \
+             so GitHub's squash merge may break them. Shorten them if you can:\n{}",
+            long.join("\n")
+        );
+    }
+    Ok(out)
+}
+
+/// Whether the viewer wrote the pull request `key`; false when GitHub
+/// doesn't say, so that the user is asked.
+async fn viewer_wrote(state: &State, key: &PrKey) -> bool {
+    let logins = async {
+        let pr = state.github.pr_node(key, "author { login }").await?;
+        anyhow::Ok((pr, state.viewer_login().await?))
+    };
+    match logins.await {
+        Ok((pr, me)) => pr["author"]["login"].as_str() == Some(me.as_str()),
+        Err(e) => {
+            tracing::warn!("can't tell whether the viewer wrote #{}: {e:#}", key.number);
+            false
+        }
+    }
 }
 
 /// The mode a Devin turn bypasses permissions in, where a handoff starts
@@ -1026,6 +1191,7 @@ mod tests {
                 "land_on_checkout",
                 "session_pr",
                 "manage_prs",
+                "edit_pr",
                 "handoff"
             ]
         );
@@ -1769,6 +1935,228 @@ mod tests {
         assert_eq!(text, "The user didn't allow taking over the pull requests.");
         assert_eq!(state.db.agent(other).unwrap().unwrap().landed, Some(landed));
         assert_eq!(state.db.agent(ID).unwrap().unwrap().landed, None);
+    }
+
+    /// A session in `owner/name` that manages PR 7, against a GitHub that
+    /// records its requests.
+    async fn edit_pr_state(
+        f: impl FnOnce(&mut AgentSession),
+    ) -> (Arc<State>, crate::api::tests::Requests) {
+        edit_pr_state_with(Arc::new(std::sync::Mutex::new(json!({"id": "PR"}))), f).await
+    }
+
+    /// Like `edit_pr_state`, with GitHub describing the PRs as `node`.
+    async fn edit_pr_state_with(
+        node: Arc<std::sync::Mutex<Value>>,
+        f: impl FnOnce(&mut AgentSession),
+    ) -> (Arc<State>, crate::api::tests::Requests) {
+        let (api, seen) = crate::api::tests::stub_changing_github(node).await;
+        let state = crate::api::tests::edit_state(&api);
+        let mut session = AgentSession {
+            status: AgentStatus::Running,
+            ..AgentSession::fixture(ID, "owner/name")
+        };
+        f(&mut session);
+        state.db.create_agent(&session).unwrap();
+        let managed = grenadine_core::api::LandedPr {
+            number: 7,
+            url: "u".into(),
+            branch: "b".into(),
+            lease: None,
+        };
+        state
+            .db
+            .set_agent_landed(ID, &Landed::from_prs(vec![managed]))
+            .unwrap();
+        (state, seen)
+    }
+
+    /// The inputs of the mutations among `seen`.
+    fn edits(seen: &crate::api::tests::Requests) -> Vec<Value> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(query, _)| query.trim_start().starts_with("mutation"))
+            .map(|(_, variables)| variables["input"].clone())
+            .collect()
+    }
+
+    /// A managed PR's description is rewrapped and sent without asking,
+    /// its trailers untouched, and the lines that stay too long are named.
+    #[tokio::test]
+    async fn edit_pr_rewraps_the_description() {
+        let (state, seen) = edit_pr_state(|_| {}).await;
+        let prose = "word ".repeat(20);
+        let code = format!("    run {}", "x".repeat(80));
+        let trailer = format!("Reviewed-by: {}", "Name ".repeat(20).trim_end());
+        let body = format!("\n{prose}\n\n{code}\n\n{trailer}\nAssisted-By: Claude\n\n\n");
+        let (text, failed) = tool(&state, "edit_pr", json!({"pr": 7, "body": body})).await;
+        assert!(!failed, "{text}");
+        assert!(text.starts_with("Updated #7. These lines are over 72 columns"));
+        assert!(text.ends_with(&format!("if you can:\n{code}")), "{text}");
+        let line = "word ".repeat(14);
+        let rest = "word ".repeat(6);
+        assert_eq!(
+            edits(&seen),
+            [json!({
+                "pullRequestId": "PR",
+                "body": format!(
+                    "{}\n{}\n\n{code}\n\n{trailer}\nAssisted-By: Claude",
+                    line.trim_end(),
+                    rest.trim_end()
+                ),
+            })]
+        );
+        assert!(requested_ids_now(&state).is_empty());
+
+        let (text, failed) = tool(&state, "edit_pr", json!({"pr": 7, "title": " New "})).await;
+        assert_eq!((text.as_str(), failed), ("Updated #7.", false));
+        assert_eq!(
+            edits(&seen)[1],
+            json!({"pullRequestId": "PR", "title": "New"})
+        );
+    }
+
+    /// Editing a PR the session doesn't manage shows a card with the new
+    /// text; only allowing it sends the edit.
+    #[tokio::test]
+    async fn edit_pr_asks_about_other_prs() {
+        let (state, seen) = edit_pr_state(|_| {}).await;
+        for (n, allow) in [false, true].into_iter().enumerate() {
+            let call_task = tokio::spawn({
+                let state = state.clone();
+                let args = json!({"pr": 9, "title": "T", "body": "One.\n\nTwo."});
+                async move { tool(&state, "edit_pr", args).await }
+            });
+            let ids = requested_ids(&state, n + 1).await;
+            assert!(edits(&seen).is_empty());
+            let input = state
+                .db
+                .agent_events(ID)
+                .unwrap()
+                .into_iter()
+                .find_map(|e| match e.kind {
+                    AgentEventKind::ApprovalRequested { input, .. } => Some(input),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&input).unwrap(),
+                json!({"pr": 9, "title": "T", "description": ["One.", "", "Two."]})
+            );
+            let decision = Decision {
+                allow,
+                ..Decision::default()
+            };
+            assert!(agent::approve(&state, ID, &ids[n], decision).unwrap());
+            let (text, failed) = call_task.await.unwrap();
+            assert_eq!(failed, !allow, "{text}");
+            if !allow {
+                assert_eq!(text, "The user didn't allow editing #9.");
+            }
+        }
+        assert_eq!(edits(&seen).len(), 1);
+    }
+
+    /// A PR the session took over and hasn't pushed to is edited without
+    /// asking only if the viewer wrote it.
+    #[tokio::test]
+    async fn edit_pr_asks_about_taken_over_prs_of_others() {
+        for (author, asks) in [
+            (json!({"login": "me"}), false),
+            (json!({"login": "someone"}), true),
+            (Value::Null, true),
+        ] {
+            let node = Arc::new(std::sync::Mutex::new(json!({"id": "PR", "author": author})));
+            let (state, seen) = edit_pr_state_with(node, |_| {}).await;
+            state.set_viewer("me");
+            let taken = grenadine_core::api::LandedPr {
+                number: 7,
+                url: "u".into(),
+                branch: "b".into(),
+                lease: Some("a".repeat(40)),
+            };
+            state
+                .db
+                .set_agent_landed(ID, &Landed::from_prs(vec![taken]))
+                .unwrap();
+            let call_task = tokio::spawn({
+                let state = state.clone();
+                async move { tool(&state, "edit_pr", json!({"pr": 7, "title": "T"})).await }
+            });
+            if asks {
+                let ids = requested_ids(&state, 1).await;
+                assert!(edits(&seen).is_empty());
+                assert!(agent::approve(&state, ID, &ids[0], Decision::default()).unwrap());
+            }
+            let (text, failed) = call_task.await.unwrap();
+            assert_eq!(failed, asks, "{text}");
+            assert_eq!(edits(&seen).len(), usize::from(!asks));
+            assert_eq!(requested_ids_now(&state).len(), usize::from(asks));
+        }
+    }
+
+    /// Allowing an edit doesn't overwrite a title or description that
+    /// changed while the card was open; a change to the other one is fine.
+    #[tokio::test]
+    async fn edit_pr_keeps_changes_made_while_asking() {
+        let node = Arc::new(std::sync::Mutex::new(
+            json!({"id": "PR", "title": "Old", "body": "Old."}),
+        ));
+        let (state, seen) = edit_pr_state_with(node.clone(), |_| {}).await;
+        for (n, (args, refused)) in [
+            (json!({"pr": 9, "body": "Mine."}), true),
+            (json!({"pr": 9, "title": "Mine"}), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_task = tokio::spawn({
+                let state = state.clone();
+                async move { tool(&state, "edit_pr", args).await }
+            });
+            let ids = requested_ids(&state, n + 1).await;
+            node.lock().unwrap()["body"] = format!("Theirs {n}.").into();
+            let decision = Decision {
+                allow: true,
+                ..Decision::default()
+            };
+            assert!(agent::approve(&state, ID, &ids[n], decision).unwrap());
+            let (text, failed) = call_task.await.unwrap();
+            assert_eq!(failed, refused, "{text}");
+            if refused {
+                assert!(text.starts_with("The description of #9 changed"), "{text}");
+                assert!(edits(&seen).is_empty());
+            }
+        }
+        assert_eq!(
+            edits(&seen),
+            [json!({"pullRequestId": "PR", "title": "Mine"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_pr_refuses_bad_edits_and_unattended_reviews() {
+        let (state, seen) = edit_pr_state(|_| {}).await;
+        for (args, error) in [
+            (json!({"title": "x"}), "`pr` must be a pull request number"),
+            (json!({"pr": 7}), "Pass a `title` or a `body` to change."),
+            (json!({"pr": 7, "title": " "}), "`title` is empty"),
+            (json!({"pr": 7, "body": 1}), "`body` must be a string"),
+        ] {
+            assert_eq!(
+                tool(&state, "edit_pr", args).await,
+                (error.to_owned(), true)
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (state, seen) = edit_pr_state(|s| s.kind = SessionKind::AutoReview).await;
+        assert_eq!(
+            tool(&state, "edit_pr", json!({"pr": 7, "title": "x"})).await,
+            (agent::UNATTENDED_DENIAL.to_owned(), true)
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// The ids of the requests in the transcript so far, waiting until
