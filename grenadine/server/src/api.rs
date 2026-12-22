@@ -17,7 +17,7 @@ use grenadine_core::api::{
     AgentBackendInfo, AgentEvent, AgentMessage, AgentSession, AgentStatus, AnswerHandoff, Approval,
     AutoMerge, AutoReviewDetail, AutoReviewEntry, BlobsRequest, BlobsResponse, Changes,
     CleanupState, DictationInfo, EditPr, Enqueue, GENERAL, GlobalSettings, InboxEdit, InboxWithPrs,
-    MERGE_POLL_LIMIT, MergeProgress, MergeRequest, MergeStatus, Merged, NewAgent,
+    MERGE_POLL_LIMIT, MergeMethod, MergeProgress, MergeRequest, MergeStatus, Merged, NewAgent,
     NewCleanupSession, NewComment, NewReply, NewThread, PING, PermissionMode, PrAgentDots,
     PrDetail, PrKey, PrMissing, RepoSettings, ReviewerCandidates, ReviewerChange, ServerEvent,
     Side, SubmitReview, WorktreeChanges, WrapUp, WriteHandoff, submit_blocker,
@@ -29,6 +29,7 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
 use crate::agent::{self, Decision};
 use crate::attachments;
 use crate::github::{MergeAsync, ReviewItem};
+use crate::reflow::{COMMIT_WIDTH, reflow};
 use crate::sync::State;
 use crate::{assets, auto_review, cleanup, handoff, mcp, terminal};
 
@@ -765,7 +766,34 @@ async fn merge(
         true => state.github.merge_refs(&key).await?,
         false => Vec::new(),
     };
-    let commit = m.title.as_deref().zip(m.body.as_deref());
+    // GitHub breaks the long lines of a squash commit's message without
+    // joining the rest, so they're rewrapped first.
+    let commit = match m.title.zip(m.body) {
+        Some((title, body)) if m.method == MergeMethod::Squash => {
+            Some((title, reflow(&body, COMMIT_WIDTH)))
+        }
+        Some(commit) => Some(commit),
+        None if m.method == MergeMethod::Squash => {
+            // Not worth failing the merge for.
+            let default = state.github.squash_message(&key).await;
+            let default = default.unwrap_or_else(|e| {
+                tracing::warn!("merging with GitHub's default message: {e:#}");
+                None
+            });
+            default.and_then(|(title, body)| {
+                let body = body.trim_end();
+                let wrapped = reflow(body, COMMIT_WIDTH);
+                // `reflow` also empties blank lines that have spaces, which
+                // isn't worth replacing GitHub's message for.
+                let changed = !wrapped
+                    .lines()
+                    .map(str::trim_end)
+                    .eq(body.lines().map(str::trim_end));
+                changed.then_some((title, wrapped))
+            })
+        }
+        None => None,
+    };
     let merged = state
         .github
         .merge_async(
@@ -773,7 +801,7 @@ async fn merge(
             "direct_merge",
             Some(m.method),
             &m.head_oid,
-            commit,
+            commit.as_ref().map(|(t, b)| (t.as_str(), b.as_str())),
             m.bypass_rules,
         )
         .await;
@@ -3745,10 +3773,125 @@ pub(crate) mod tests {
                 }
             }),
         );
+        let requests = seen.clone();
+        let app = app.route(
+            "/repos/{owner}/{name}/pulls/{number}/merge-async",
+            axum::routing::put(move |Json(request): Json<serde_json::Value>| {
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(("merge-async".into(), request));
+                let accepted = serde_json::json!({ "details": { "uuid": "merge-1" } });
+                async move { (StatusCode::ACCEPTED, Json(accepted)) }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, app).into_future());
         (api, seen)
+    }
+
+    /// The commit title and message a merge of PR 7 by `method` sends,
+    /// when GitHub describes the PR as `node` and the viewer edited the
+    /// message to `edited`.
+    async fn merge_message(
+        node: serde_json::Value,
+        method: MergeMethod,
+        edited: Option<(&str, &str)>,
+    ) -> Option<(String, String)> {
+        let (api, seen) = stub_github(node).await;
+        let (title, body) = edited.map(|(t, b)| (t.to_owned(), b.to_owned())).unzip();
+        let _ = merge(
+            AxState(edit_state(&api)),
+            Path(("owner".into(), "name".into(), 7)),
+            Json(MergeRequest {
+                method,
+                head_oid: "a".repeat(40),
+                title,
+                body,
+                delete_branch: false,
+                bypass_rules: false,
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        let (_, sent) = seen.iter().find(|(q, _)| q == "merge-async").unwrap();
+        let text = |field: &str| sent[field].as_str().map(str::to_owned);
+        text("commit_title").zip(text("commit_message"))
+    }
+
+    /// A squash merge sends a rewrapped message only when GitHub's
+    /// default would break a line of it (REVIEW-MERGE-10).
+    #[tokio::test]
+    async fn squash_merges_rewrap_the_message() {
+        use MergeMethod::{Merge, Squash};
+        let long = "word ".repeat(20);
+        let body = format!("{long}\r\n\r\nAssisted-By: Claude\r\n");
+        let wrapped = format!(
+            "{}\n{}\n\nAssisted-By: Claude",
+            "word ".repeat(14).trim_end(),
+            "word ".repeat(6).trim_end()
+        );
+        let node = |body: &str, message: &str, below: Option<&str>| {
+            let title = if message == "PR_BODY" {
+                "PR_TITLE"
+            } else {
+                "COMMIT_OR_PR_TITLE"
+            };
+            let mut node = serde_json::json!({
+                "id": "PR", "title": "T", "body": body,
+                "repository": {
+                    "squashMergeCommitTitle": title,
+                    "squashMergeCommitMessage": message,
+                },
+                "stackEntry": null,
+                "stack": null,
+            });
+            if let Some(below) = below {
+                node["stackEntry"] = serde_json::json!({ "position": 2 });
+                node["stack"] = serde_json::json!({ "entries": { "nodes": [
+                    { "position": 1, "pullRequest": { "state": below } },
+                    { "position": 2, "pullRequest": { "state": "OPEN" } },
+                    { "position": 3, "pullRequest": { "state": "OPEN" } },
+                ] } });
+            }
+            node
+        };
+        let rewrapped = Some(("T (#7)".to_owned(), wrapped.clone()));
+        let trailer = format!("Co-authored-by: {long}<someone@example.com>");
+        for (node, method, expected) in [
+            (node(&body, "PR_BODY", None), Squash, &rewrapped),
+            (node(&body, "PR_BODY", Some("MERGED")), Squash, &rewrapped),
+            (node(&body, "PR_BODY", Some("OPEN")), Squash, &None),
+            (node("Fits.\r\n", "PR_BODY", None), Squash, &None),
+            (
+                node("Fits.\r\n  \r\nAlso fits.", "PR_BODY", None),
+                Squash,
+                &None,
+            ),
+            (node(&trailer, "PR_BODY", None), Squash, &None),
+            (node(&body, "COMMIT_MESSAGES", None), Squash, &None),
+            (node(&body, "PR_BODY", None), Merge, &None),
+            // The lookup fails, which doesn't stop the merge.
+            (serde_json::json!({}), Squash, &None),
+        ] {
+            assert_eq!(
+                &merge_message(node.clone(), method, None).await,
+                expected,
+                "{node}"
+            );
+        }
+        let edited = format!("{long}\n\nAssisted-By: Claude");
+        assert_eq!(
+            merge_message(node("", "PR_BODY", None), Squash, Some(("Mine", &edited))).await,
+            Some(("Mine".to_owned(), wrapped))
+        );
+        assert_eq!(
+            merge_message(node("", "PR_BODY", None), Squash, Some(("Mine", &trailer))).await,
+            Some(("Mine".to_owned(), trailer))
+        );
     }
 
     /// A test state with `owner/name` configured and a GitHub client

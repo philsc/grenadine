@@ -195,23 +195,28 @@ pub fn overlong(text: &str, width: usize) -> Vec<&str> {
 }
 
 /// Where the trailers at the end of `lines` start: the last paragraph, when
-/// another paragraph comes before it, it starts with a `Token: value`
-/// trailer and every other line is one too, continues one by being
-/// indented without being a list item, or is git's "(cherry picked from
-/// commit ...)". `lines.len()` when there are none.
+/// it starts with a `Token: value` trailer and every other line is one too,
+/// continues one by being indented without being a list item, or is git's
+/// "(cherry picked from commit ...)". The only paragraph needs a clear
+/// trailer too, since it's more likely prose such as "Note: ...".
+/// `lines.len()` when there are none.
 fn trailers_start(lines: &[&str]) -> usize {
     let end = lines
         .iter()
         .rposition(|l| !l.trim().is_empty())
         .map_or(0, |e| e + 1);
-    let Some(blank) = lines[..end].iter().rposition(|l| l.trim().is_empty()) else {
-        return lines.len();
-    };
-    let last = &lines[blank + 1..end];
-    let has_body = lines[..blank].iter().any(|l| !l.trim().is_empty());
+    let start = lines[..end]
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    let last = &lines[start..end];
+    let has_body = lines[..start].iter().any(|l| !l.trim().is_empty());
     let belongs = |l: &str| is_trailer(l) || continues_trailer(l) || l.starts_with(CHERRY_PICK);
-    if has_body && last.first().is_some_and(|l| is_trailer(l)) && last.iter().all(|l| belongs(l)) {
-        blank + 1
+    if last.first().is_some_and(|l| is_trailer(l))
+        && last.iter().all(|l| belongs(l))
+        && (has_body || last.iter().any(|l| is_clear_trailer(l)))
+    {
+        start
     } else {
         lines.len()
     }
@@ -875,6 +880,18 @@ Assisted-By: Claude"
         // So is prose that only starts like a trailer.
         let out = reflow(&format!("Follow-ups: {long}\n\nMore text."), 72);
         assert!(fits(&out), "{out}");
+    }
+
+    /// A commit message can be trailers alone, after its title. A lone
+    /// paragraph without a clear one is prose.
+    #[test]
+    fn keeps_trailers_without_a_body() {
+        let long = "word ".repeat(20);
+        let trailers = format!("Fixes: #12\nCo-authored-by: Someone {long}<someone@example.com>");
+        assert_eq!(reflow(&trailers, 72), trailers);
+        let trailers = format!("\n{trailers}\n");
+        assert_eq!(reflow(&trailers, 72), trailers);
+        assert!(fits(&reflow(&format!("Note: {long}"), 72)));
     }
 
     /// A last paragraph that may be trailers isn't wrapped, but its long

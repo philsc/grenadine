@@ -300,6 +300,9 @@ class FakeRepo:
         # being the viewer's default.
         self.merge_methods = ["MERGE", "SQUASH", "REBASE"]
         self.delete_branch_on_merge = False
+        # The default squash commit's title and message, as the
+        # SquashMergeCommitTitle and SquashMergeCommitMessage.
+        self.squash_commit = ("COMMIT_OR_PR_TITLE", "COMMIT_MESSAGES")
         # The base branch's merge queue, as the PullRequestMergeMethod it
         # merges with; None when the branch has no queue.
         self.merge_queue: str | None = None
@@ -1738,6 +1741,8 @@ class FakeGitHub:
             "mergeCommitAllowed": "MERGE" in repo.merge_methods,
             "squashMergeAllowed": "SQUASH" in repo.merge_methods,
             "rebaseMergeAllowed": "REBASE" in repo.merge_methods,
+            "squashMergeCommitTitle": repo.squash_commit[0],
+            "squashMergeCommitMessage": repo.squash_commit[1],
             "viewerDefaultMergeMethod": repo.merge_methods[0],
             "deleteBranchOnMerge": repo.delete_branch_on_merge,
             "assignableUsers": assignable_users,

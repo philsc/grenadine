@@ -757,6 +757,7 @@ KEEP = "Keep boxes through refetches"
 REPLY_NOW = "Reply now during a review"
 COMMENT_REVIEW = "Submit comments without a summary"
 SQUASH = "Squash and merge me"
+SQUASH_REWRAP = "Rewrap my long lines"
 STALE_HEAD = "Move on before merging"
 BLOCKED = "Wait for the rules"
 BYPASS = "Merge past the rules"
@@ -799,6 +800,7 @@ REVIEW_CASES = [
     RANGE_SHIFT,
     RANGE_SIDES,
     RANGE_SPLIT,
+    SQUASH_REWRAP,
 ]
 # A file on main, which LEFT_LINE removes the third line of.
 OLD_PATH = "review/old.md"
@@ -858,6 +860,8 @@ def review_cases(gh: FakeGitHub) -> dict[str, PullRequest]:
         if title == BYPASS:
             pr.review_required = True
             pr.can_merge_as_admin = True
+        if title == SQUASH_REWRAP:
+            pr.body = f"{'word ' * 20}\n\nAssisted-By: Claude"
         if title == KEEP_BRANCH:
             repo.undeletable_branches.add(branch)
         prs[title] = pr

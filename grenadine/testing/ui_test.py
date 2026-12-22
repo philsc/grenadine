@@ -3547,6 +3547,20 @@ class ReviewTest(ServerTestCase):
         self.assertEqual(pr.merged_with, ("SQUASH", "Squash it all", pr.body))
         self.assertIn(pr.head, pr.repo.deleted_branches)
 
+    def test_squashing_rewraps_a_long_description(self) -> None:
+        pr = self.prs[scenarios.SQUASH_REWRAP]
+        self.addCleanup(setattr, pr.repo, "squash_commit", pr.repo.squash_commit)
+        pr.repo.squash_commit = ("PR_TITLE", "PR_BODY")
+        self.open(scenarios.SQUASH_REWRAP)
+        method = self.merge_box().get_by_label("Merge method")
+        method.select_option(label="Squash and merge")
+        self.merge()
+        expect(self.page.locator(".pr-header .state")).to_have_text("merged")
+        body = "\n".join(
+            [" ".join(["word"] * 14), " ".join(["word"] * 6), "", "Assisted-By: Claude"]
+        )
+        self.assertEqual(pr.merged_with, ("SQUASH", f"{pr.title} (#{pr.number})", body))
+
     def test_merge_refuses_a_head_it_did_not_show(self) -> None:
         pr = self.prs[scenarios.STALE_HEAD]
         self.open(scenarios.STALE_HEAD)

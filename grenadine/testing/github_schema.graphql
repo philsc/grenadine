@@ -322,6 +322,8 @@ type Repository {
   mergeCommitAllowed: Boolean!
   squashMergeAllowed: Boolean!
   rebaseMergeAllowed: Boolean!
+  squashMergeCommitTitle: SquashMergeCommitTitle!
+  squashMergeCommitMessage: SquashMergeCommitMessage!
   viewerDefaultMergeMethod: PullRequestMergeMethod!
   deleteBranchOnMerge: Boolean!
   assignableUsers(query: String, first: Int, after: String): UserConnection!
@@ -329,6 +331,17 @@ type Repository {
 
 type UserConnection {
   nodes: [User]
+}
+
+enum SquashMergeCommitTitle {
+  PR_TITLE
+  COMMIT_OR_PR_TITLE
+}
+
+enum SquashMergeCommitMessage {
+  PR_BODY
+  COMMIT_MESSAGES
+  BLANK
 }
 
 enum PullRequestMergeMethod {
