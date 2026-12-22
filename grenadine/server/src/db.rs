@@ -633,8 +633,9 @@ const MIGRATIONS: &[Migration] = &[
     Migration::AssociatePrs,
     Migration::Sql(
         r#"
-    -- The last commit below the session's PRs, see Db::agent_pr_base.
-    ALTER TABLE agents ADD COLUMN pr_base_sha TEXT;
+    -- The commits up to which the session's work may be other PRs', see
+    -- Db::agent_others_work.
+    ALTER TABLE agents ADD COLUMN others_work TEXT NOT NULL DEFAULT '';
 "#,
     ),
 ];
@@ -2419,24 +2420,28 @@ impl Db {
         )? > 0)
     }
 
-    /// The last commit below the PRs that session `id` was associated with,
-    /// when it started, joined them or last called `update_prs`: up to
-    /// there the work is other PRs' or the trunk's. `None` when it isn't
-    /// known.
-    pub fn agent_pr_base(&self, id: &str) -> Result<Option<String>> {
-        Ok(self
+    /// The heads of what session `id` had in its worktree and isn't its own:
+    /// what was below its PRs when it started, joined them or called
+    /// `update_prs`, and the PRs it left. None contains another. There are
+    /// several once a branch was rewritten.
+    pub fn agent_others_work(&self, id: &str) -> Result<Vec<String>> {
+        let shas: Option<String> = self
             .conn()
-            .query_row("SELECT pr_base_sha FROM agents WHERE id = ?", [id], |r| {
+            .query_row("SELECT others_work FROM agents WHERE id = ?", [id], |r| {
                 r.get(0)
             })
-            .optional()?
-            .flatten())
+            .optional()?;
+        Ok(shas
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect())
     }
 
-    pub fn set_agent_pr_base(&self, id: &str, sha: Option<&str>) -> Result<()> {
+    pub fn set_agent_others_work(&self, id: &str, shas: &[String]) -> Result<()> {
         self.conn().execute(
-            "UPDATE agents SET pr_base_sha = ? WHERE id = ?",
-            params![sha, id],
+            "UPDATE agents SET others_work = ? WHERE id = ?",
+            params![shas.join(" "), id],
         )?;
         Ok(())
     }

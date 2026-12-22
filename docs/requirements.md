@@ -776,7 +776,10 @@ session isn't associated with. `update_prs` must refuse one that would,
 e.g. after the session left the PRs its work sits on, or when their branch
 was rewritten or is gone. It must tell the agent to join the PR that the
 work builds on, which then becomes the new one's base when it's left out,
-or to rebase the session's own commits onto the new PR's base.
+or to put the session's own commits onto the new PR's base. These must not
+include what was merged in from the trunk or from another PR. A new PR on
+top of one that the call leaves must be refused when HEAD doesn't build on
+that one.
 _Why:_ only the agent knows whether the work still builds on these PRs.
 
 **AGENT-STACK-FORK-1.** When the PRs stacked on the session's starting PR
