@@ -4942,8 +4942,9 @@ pub(crate) async fn session_pr(state: &Arc<State>, session: &AgentSession) -> Op
 }
 
 /// What `manage_prs` with the PRs `named` would do: the session's open
-/// PRs afterwards, bottom first. The named PRs and the session's open ones have to make one contiguous
-/// linear chain in their stack as Grenadine last synced it.
+/// PRs afterwards, bottom first. The named PRs and the session's open ones
+/// have to make one contiguous linear chain in their stack as Grenadine
+/// last synced it.
 pub(crate) fn plan_join(
     state: &Arc<State>,
     session: &AgentSession,
@@ -5366,8 +5367,8 @@ fn stack_note(pr: &SessionPr, stack: &[AssociatedPr]) -> String {
          each to its own branch. Other sessions may push to them too: a push that doesn't contain \
          the heads on GitHub is refused as a whole and says what to do. New commits can also go \
          into new pull requests stacked on the top one. Pull requests left out of `prs` stay open \
-         as they are, and this session is no longer associated with them.{closes} The grenadine MCP \
-         server's session_pr tool gives these details and the PRs' stack.",
+         as they are, and this session is no longer associated with them.{closes} The grenadine \
+         MCP server's session_pr tool gives these details and the PRs' stack.",
         pr.number,
         list(&numbers(stack))
     )
