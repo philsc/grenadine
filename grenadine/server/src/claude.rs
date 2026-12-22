@@ -477,6 +477,7 @@ async fn turn(
                     // after the answer is Claude woken up by a task's end,
                     // and has to end in turn.
                     if answered == Some(true) {
+                        sink.resumed();
                         answered = None;
                         deadline = None;
                     }

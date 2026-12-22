@@ -4967,8 +4967,9 @@ impl<'a> TurnSink<'a> {
         }
     }
 
-    /// The agent got a hint and works on: whether the turn ended is up
-    /// to its next result, even when it answered already.
+    /// The agent works on, e.g. on a hint or because a background task
+    /// woke it up: whether the turn ended is up to its next result, even
+    /// when it answered already.
     pub fn resumed(&mut self) {
         self.ended = None;
     }
@@ -7583,6 +7584,34 @@ read -r more
                 .count();
             assert_eq!(prompts, 1, "{events:?}");
         }
+    }
+
+    /// Claude dying in a turn that a background task woke it up for fails
+    /// the session, even though it answered before.
+    #[tokio::test]
+    async fn a_turn_woken_by_a_task_must_end() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"started"}'
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}'
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Woken"}]},"parent_tool_use_id":null}'
+exit 1
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        // The answer and the error.
+        let transcript = wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            matches!(transcript.last(), Some(AgentEventKind::Error(_))),
+            "{transcript:?}"
+        );
+        let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Failed);
     }
 
     /// Open pages hear what becomes of the user's prompts whenever it
