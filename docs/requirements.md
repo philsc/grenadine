@@ -776,10 +776,9 @@ session isn't associated with. `update_prs` must refuse one that would,
 e.g. after the session left the PRs its work sits on, or when their branch
 was rewritten or is gone. It must tell the agent to join the PR that the
 work builds on, which then becomes the new one's base when it's left out,
-or to put the session's own commits onto the new PR's base. These must not
-include what was merged in from the trunk or from another PR. A new PR on
-top of one that the call leaves must be refused when HEAD doesn't build on
-that one.
+or to put the session's own commits onto the new PR's base. A new PR on top
+of one that the call leaves must be refused when HEAD doesn't build on that
+one.
 _Why:_ only the agent knows whether the work still builds on these PRs.
 
 **AGENT-STACK-FORK-1.** When the PRs stacked on the session's starting PR
@@ -832,6 +831,12 @@ refusal must name the PRs that moved, their new heads, and what to do:
 
 _Why:_ merging into a PR that someone rewrote would bring the replaced
 commits back.
+
+**AGENT-STACK-ADVICE-1.** A refused push must say what moved, from which
+commit to which, and what the result has to be. It must not say which of
+HEAD's commits are the session's own, and may only give a git command that
+is right in every case, such as merging a PR's new head.
+_Why:_ after merges and rewrites only the agent knows what it wrote.
 
 **AGENT-STACK-ADD-1.** Agents must be told to change a PR by adding
 commits, not by amending or rebasing what was pushed, to bring a change

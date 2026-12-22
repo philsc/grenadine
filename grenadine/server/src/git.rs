@@ -415,21 +415,6 @@ impl Repo {
         Ok(commits)
     }
 
-    /// The commits, merges aside, that `head` has and none of `others`,
-    /// oldest first.
-    pub fn own_commits(&self, head: &str, others: &[String]) -> Result<Vec<String>> {
-        let mut args = vec![
-            "rev-list",
-            "--reverse",
-            "--topo-order",
-            "--no-merges",
-            head,
-            "--not",
-        ];
-        args.extend(others.iter().map(String::as_str));
-        Ok(self.git(&args)?.lines().map(str::to_owned).collect())
-    }
-
     /// Whether the worktree at `path` ever had `sha` in its history, as
     /// far back as its reflog goes.
     pub fn worktree_had(&self, path: &Path, sha: &str) -> bool {

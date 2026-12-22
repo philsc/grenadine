@@ -631,13 +631,6 @@ const MIGRATIONS: &[Migration] = &[
 "#,
     ),
     Migration::AssociatePrs,
-    Migration::Sql(
-        r#"
-    -- The commits up to which the session's work may be other PRs', see
-    -- Db::agent_others_work.
-    ALTER TABLE agents ADD COLUMN others_work TEXT NOT NULL DEFAULT '';
-"#,
-    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -2420,30 +2413,12 @@ impl Db {
         )? > 0)
     }
 
-    /// The heads of what session `id` had in its worktree and isn't its own:
-    /// what was below its PRs when it started, joined them or called
-    /// `update_prs`, and the PRs it left. None contains another. There are
-    /// several once a branch was rewritten.
-    pub fn agent_others_work(&self, id: &str) -> Result<Vec<String>> {
-        let shas: Option<String> = self
-            .conn()
-            .query_row("SELECT others_work FROM agents WHERE id = ?", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(shas
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect())
-    }
-
-    pub fn set_agent_others_work(&self, id: &str, shas: &[String]) -> Result<()> {
-        self.conn().execute(
-            "UPDATE agents SET others_work = ? WHERE id = ?",
-            params![shas.join(" "), id],
-        )?;
-        Ok(())
+    /// The heads that each PR of `repo` has and had, as far as they synced.
+    pub fn pr_heads(&self, repo: &str) -> Result<Vec<(u64, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT number, sha FROM versions WHERE repo = ?")?;
+        let rows = stmt.query_map([repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Moves the commit that the session's own work starts after.
