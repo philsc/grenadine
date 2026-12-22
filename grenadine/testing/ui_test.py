@@ -930,7 +930,7 @@ if long:
         result(tool_use, f"result {i}: {padding}")
 # `steer` runs a Bash command that waits for a hint, and says what the
 # hint said once it has it.
-if prompt == "steer":
+def steer():
     tool_use = use("Bash", {"command": "make"})
     ready, _, _ = select.select([sys.stdin], [], [], 30)
     hint = json.loads(sys.stdin.readline()) if ready else None
@@ -939,12 +939,15 @@ if prompt == "steer":
         replay(hint)
         said = "".join(b["text"] for b in hint["message"]["content"] if b["type"] == "text")
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"Steered: {said}"}]}})
+if prompt == "steer":
+    steer()
 # `background N` runs a command of N seconds in the background: the call
 # returns at once, and the process goes on after its answer until the
-# command's task is over, as Claude Code's does.
+# command's task is over, as Claude Code's does. `wake N` does too, and
+# the task's end then wakes it up for a turn that does what `steer` does.
 background = None
-if prompt.startswith("background "):
-    seconds = prompt.removeprefix("background ")
+if prompt.startswith(("background ", "wake ")):
+    seconds = prompt.split()[1]
     background = use("Bash", {"command": f"sleep {seconds}", "run_in_background": True})
     emit({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": background, "is_backgrounded": True, "task_type": "local_bash"})
     result(background, "Command running in background with ID: b1.")
@@ -952,6 +955,10 @@ emit({"type": "result", "subtype": "success", "is_error": False, "result": "", "
 if background:
     time.sleep(float(seconds))
     emit({"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": background, "status": "completed", "output_file": "", "summary": ""})
+if prompt.startswith("wake "):
+    emit({"type": "system", "subtype": "init", "session_id": "woken", "model": "claude-test"})
+    steer()
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "", "total_cost_usd": 0.02})
 # Like Claude Code, it takes a hint that came too late for the answer as
 # a turn of its own, until its stdin closes.
 for line in sys.stdin:
@@ -10823,19 +10830,60 @@ class AgentTest(ServerTestCase):
         )
         self.delete_session()
 
+    def test_steering_a_turn_woken_by_a_background_task(self) -> None:
+        self.start_auto_session("wake 1")
+        transcript = self.page.locator(".transcript")
+        # The task is over, and the agent goes on in the same process.
+        expect(transcript.locator(".tool").filter(has_text="make")).to_be_visible()
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
+        follow_up.fill("use the other file")
+        follow_up.press("Enter")
+        expect(transcript.locator(".turn-text").last).to_have_text(
+            "Steered: use the other file"
+        )
+        expect(transcript.locator(".turn-hint .turn-hint-label")).to_have_text(["Hint"])
+        expect(self.page.locator(".agent-status-line .agent-status")).to_have_text(
+            "idle"
+        )
+        self.delete_session()
+
+    def test_stopping_discards_queued_messages(self) -> None:
+        self.start_auto_session("sleep 30")
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
+        # A command can't be a hint, so it's queued.
+        follow_up.fill("/compact now")
+        follow_up.press("Enter")
+        queued = self.page.get_by_role("group", name="Queued messages")
+        expect(queued.locator(".turn-prompt")).to_have_text(["/compact now"])
+        self.page.get_by_role("button", name="Stop").click()
+        expect(queued).to_have_count(0)
+        expect(self.page.locator(".agent-status-line .agent-status")).to_have_text(
+            "interrupted"
+        )
+        self.delete_session()
+
     def test_alt_enter_queues_a_follow_up(self) -> None:
-        self.start_auto_session("sleep 3")
+        self.start_auto_session("sleep 6")
         transcript = self.page.locator(".transcript")
         follow_up = self.page.get_by_label("Follow-up")
         expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Claude"))
         follow_up.fill("after it")
         follow_up.press("Alt+Enter")
+        # It shows as waiting, also to a page that opens later.
+        queued = self.page.get_by_role("group", name="Queued messages")
+        expect(queued.locator(".turn-hint-label")).to_have_text(["Queued"])
+        expect(queued.locator(".turn-prompt")).to_have_text(["after it"])
+        self.page.reload()
+        expect(queued.locator(".turn-prompt")).to_have_text(["after it"])
         # It's a turn of its own, after the running one.
         expect(transcript.locator(".turn-end")).to_have_text(
             ["Done · $0.01", "Done · $0.01"], timeout=20_000
         )
         expect(transcript.locator(".turn-prompt").last).to_have_text("after it")
         expect(transcript.locator(".turn-hint")).to_have_count(0)
+        expect(queued).to_have_count(0)
         self.delete_session()
 
     def test_stopping_drops_a_pending_hint(self) -> None:

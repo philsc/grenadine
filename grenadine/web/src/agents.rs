@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentPr, AgentPrs,
-    AgentSession, AgentStatus, AnswerHandoff, Approval, ApprovalKind, ApprovalOption, CiStatus,
-    CleanupState, CostUnit, GENERAL, Landed, NewAgent, NewCleanupSession, PatchHunk,
-    PermissionMode, PrKey, RepoSettings, SessionKind, TaskStatus, WorktreeFile, WrapUp,
+    AgentSession, AgentStatus, AnswerHandoff, Approval, ApprovalKind, ApprovalOption, Attachment,
+    CiStatus, CleanupState, CostUnit, FollowUps, GENERAL, Landed, NewAgent, NewCleanupSession,
+    PatchHunk, PermissionMode, PrKey, RepoSettings, SessionKind, TaskStatus, WorktreeFile, WrapUp,
     WrapUpTarget, WriteHandoff, leading_command, with_skill,
 };
 use grenadine_core::edit::{self, Fragment};
@@ -2584,6 +2584,7 @@ struct Batch {
     thinking: Streaming,
     usage: Option<(Option<u64>, Option<u64>)>,
     model: Option<String>,
+    follow_ups: Option<FollowUps>,
     /// The newest `at` the messages carried, stored or ephemeral.
     last_event: Option<i64>,
 }
@@ -2600,6 +2601,7 @@ fn drain(queue: Vec<Incoming>, last_seq: Option<u64>) -> Batch {
         thinking: Streaming::Keep,
         usage: None,
         model: None,
+        follow_ups: None,
         last_event: None,
     };
     let mut last = last_seq;
@@ -2628,6 +2630,7 @@ fn drain(queue: Vec<Incoming>, last_seq: Option<u64>) -> Batch {
                             *w = window.or(*w);
                         }
                         AgentEventKind::Model(m) => batch.model = Some(m),
+                        AgentEventKind::FollowUps(f) => batch.follow_ups = Some(f),
                         _ => {}
                     },
                     Some(seq) => {
@@ -2662,12 +2665,14 @@ fn drain(queue: Vec<Incoming>, last_seq: Option<u64>) -> Batch {
 /// Follows a session's event stream while the page is open. Events arrive
 /// in `seq` order; a reconnect replays the transcript, which is skipped up
 /// to the last event seen. `usage` gets the context window's tokens and
-/// size as Claude Code reports them, `model` the model it runs, and
-/// `last_event` the time of the newest event seen.
+/// size as Claude Code reports them, `model` the model it runs,
+/// `follow_ups` what becomes of the user's prompts, and `last_event` the
+/// time of the newest event seen.
 ///
 /// Messages queue up and flush once per frame, so replaying a long
 /// transcript is one update per signal per frame rather than one per
 /// stored event.
+#[allow(clippy::too_many_arguments)]
 fn follow(
     id: &str,
     events: RwSignal<Vec<Arc<AgentEvent>>>,
@@ -2675,6 +2680,7 @@ fn follow(
     thinking_streaming: RwSignal<String>,
     usage: RwSignal<(Option<u64>, Option<u64>)>,
     model: RwSignal<Option<String>>,
+    follow_ups: RwSignal<FollowUps>,
     last_event: RwSignal<Option<i64>>,
 ) {
     let queue = StoredValue::new(Vec::<Incoming>::new());
@@ -2709,6 +2715,9 @@ fn follow(
         }
         if let Some(m) = batch.model {
             model.set(Some(m));
+        }
+        if let Some(f) = batch.follow_ups {
+            follow_ups.set(f);
         }
         if batch.last_event.is_some() && last_event.get_untracked() != batch.last_event {
             last_event.set(batch.last_event);
@@ -3056,6 +3065,7 @@ pub fn AgentView(
     let thinking_streaming = RwSignal::new(String::new());
     let live_usage = RwSignal::new((None, None));
     let live_model = RwSignal::new(None);
+    let follow_ups = RwSignal::new(FollowUps::default());
     let last_event = RwSignal::new(None::<i64>);
     follow(
         &id,
@@ -3064,6 +3074,7 @@ pub fn AgentView(
         thinking_streaming,
         live_usage,
         live_model,
+        follow_ups,
         last_event,
     );
     // Whether the transcript shows the agent's thinking; off until the
@@ -3205,7 +3216,6 @@ pub fn AgentView(
                                 });
                                 let active_model = reported;
                                 let writing_handoff = Memo::new(move |_| events.with(|e| writes_handoff(e)));
-                                let answered = Memo::new(move |_| events.with(|e| answered(e)));
                                 view! {
                                     {if compact {
                                         view! {
@@ -3233,7 +3243,8 @@ pub fn AgentView(
                                             view! { <ReviewActions session=session /> }.into_any()
                                         } else {
                                             view! {
-                                                <Composer session=session usage=usage active_model=active_model mode=mode model=model writing_handoff=writing_handoff.into() answered=answered.into() />
+                                                <QueuedPrompts id=session.with_untracked(|s| s.id.clone()) follow_ups=follow_ups.into() />
+                                                <Composer session=session usage=usage active_model=active_model mode=mode model=model writing_handoff=writing_handoff.into() follow_ups=follow_ups.into() />
                                                 <AgentActions session=session mode=mode model=model show_thinking=show_thinking compact=compact writing_handoff=writing_handoff.into() />
                                             }.into_any()
                                         }}
@@ -3794,17 +3805,29 @@ fn hint_view(session: &str, hint: &AgentEvent, label: &'static str, at: Option<i
     else {
         return ().into_any();
     };
+    sent_view(session, label, prompt, images, attachments, at)
+}
+
+/// A prompt of the user's with its images and files, under `label`.
+fn sent_view(
+    session: &str,
+    label: &'static str,
+    prompt: &str,
+    images: &[String],
+    attachments: &[Attachment],
+    at: Option<i64>,
+) -> AnyView {
     view! {
         <div class="turn-msg turn-msg-user turn-hint">
             <span class="turn-hint-label">{label}</span>
-            {(!prompt.trim().is_empty()).then(|| view! { <div class="turn-prompt">{prompt.clone()}</div> })}
+            {(!prompt.trim().is_empty()).then(|| view! { <div class="turn-prompt">{prompt.to_owned()}</div> })}
             {(!images.is_empty()).then(|| view! {
                 <div class="turn-images">
                     {images.iter().map(|name| {
                         let url = format!("/api/agents/{session}/images/{name}");
                         view! {
                             <a href=url.clone() target="_blank" rel="noopener">
-                                <img src=url.clone() alt="Image sent with the hint" />
+                                <img src=url.clone() alt="Image sent with the message" />
                             </a>
                         }
                     }).collect_view()}
@@ -5061,7 +5084,8 @@ fn Transcript(
                         | AgentEventKind::TextDelta(_)
                         | AgentEventKind::ThinkingDelta(_)
                         | AgentEventKind::Usage { .. }
-                        | AgentEventKind::Model(_) => ().into_any(),
+                        | AgentEventKind::Model(_)
+                        | AgentEventKind::FollowUps(_) => ().into_any(),
                     }
                 }
             />
@@ -5739,55 +5763,32 @@ fn writes_handoff(events: &[Arc<AgentEvent>]) -> bool {
     !writing.is_empty()
 }
 
-/// Whether the running turn has answered and takes no more hints, as
-/// the server decides it: its last answer came after its prompt, and
-/// either the answer failed, or every hint sent into it has been settled
-/// and no task it started still runs. A hint Claude gets after the
-/// answer makes the turn go on.
-fn answered(events: &[Arc<AgentEvent>]) -> bool {
-    let mut answered = false;
-    let mut failed = false;
-    let mut outstanding = HashSet::new();
-    let mut tasks = HashSet::new();
-    for e in events {
-        match &e.kind {
-            AgentEventKind::Prompt(_) => {
-                answered = false;
-                outstanding.clear();
-                tasks.clear();
-            }
-            AgentEventKind::TaskStarted { id, .. } => {
-                tasks.insert(id.as_str());
-            }
-            AgentEventKind::TaskEnded { id, .. } => {
-                tasks.remove(id.as_str());
-            }
-            AgentEventKind::Hint { id, .. } => {
-                outstanding.insert(id.as_str());
-            }
-            AgentEventKind::HintDelivered { id } => {
-                outstanding.remove(id.as_str());
-                answered = false;
-            }
-            AgentEventKind::HintDropped { id } => {
-                outstanding.remove(id.as_str());
-            }
-            AgentEventKind::TurnEnded { error, .. } => {
-                answered = true;
-                failed = error.is_some();
-            }
-            _ => {}
-        }
-    }
-    answered && (failed || (outstanding.is_empty() && tasks.is_empty()))
-}
-
 thread_local! {
     /// The follow-up box on the page for each session that has one, so
     /// that a send that outlives its box can empty the one that took its
     /// place; see `Composer`'s `send`.
     static COMPOSERS: RefCell<HashMap<String, (RwSignal<String>, Attached)>> =
         RefCell::default();
+}
+
+/// The user's prompts that wait for the running turn to end.
+#[component]
+fn QueuedPrompts(id: String, follow_ups: Signal<FollowUps>) -> impl IntoView {
+    // The list only changes with the queue, not whenever hints open.
+    let queued = Memo::new(move |_| follow_ups.with(|f| f.queued.clone()));
+    move || {
+        let queued = queued.get();
+        (!queued.is_empty()).then(|| {
+            view! {
+                <div class="queued-prompts" role="group" aria-label="Queued messages">
+                    {queued
+                        .iter()
+                        .map(|q| sent_view(&id, "Queued", &q.prompt, &q.images, &q.attachments, None))
+                        .collect_view()}
+                </div>
+            }
+        })
+    }
 }
 
 #[component]
@@ -5800,8 +5801,8 @@ fn Composer(
     /// Whether a handoff the user asked for is being written; follow-ups
     /// wait until it is.
     writing_handoff: Signal<bool>,
-    /// Whether the running turn has answered; see `answered`.
-    answered: Signal<bool>,
+    /// What becomes of a prompt sent now.
+    follow_ups: Signal<FollowUps>,
 ) -> impl IntoView {
     let id = StoredValue::new(session.with_untracked(|s| s.id.clone()));
     let backend = Signal::derive(move || session.with(|s| s.backend));
@@ -5854,19 +5855,9 @@ fn Composer(
 
     // Whether a prompt sent now goes into the running turn as a hint;
     // the server queues it if the turn has ended by then. One starting
-    // with a command is queued, to run as a command. So is one sent after
-    // the answer, unless a background task the agent started still runs:
-    // Claude takes the hint as a turn of its own then.
-    let steers = move || {
-        session.with(|s| {
-            s.backend.takes_hints()
-                && matches!(
-                    s.status,
-                    AgentStatus::Running | AgentStatus::AwaitingApproval | AgentStatus::Background
-                )
-        }) && !answered.get()
-            && prompt.with(|p| leading_command(p).is_none())
-    };
+    // with a command is queued, to run as a command.
+    let steers =
+        move || follow_ups.with(|f| f.takes_hints) && prompt.with(|p| leading_command(p).is_none());
 
     // `queue` sends the prompt as a turn of its own, even while a turn
     // runs.
@@ -6187,73 +6178,6 @@ mod tests {
         assert_eq!(hints(&events).len(), 3);
     }
 
-    /// A turn takes hints until its answer, unless a hint it hasn't got
-    /// yet keeps it going, and again once a late hint resumes it.
-    #[test]
-    fn answered_follows_the_turn_and_its_hints() {
-        let event = |kind| {
-            Arc::new(AgentEvent {
-                seq: None,
-                at: None,
-                kind,
-            })
-        };
-        let ended = |error: Option<&str>| {
-            event(AgentEventKind::TurnEnded {
-                error: error.map(Into::into),
-                cost: None,
-            })
-        };
-        let hint = |id: &str| {
-            event(AgentEventKind::Hint {
-                id: id.into(),
-                prompt: "p".into(),
-                images: Vec::new(),
-                attachments: Vec::new(),
-            })
-        };
-        let mut events = vec![event(AgentEventKind::Prompt("go".into()))];
-        assert!(!answered(&events));
-        events.push(hint("h"));
-        events.push(ended(None));
-        // Claude hasn't got the hint yet, so the turn goes on.
-        assert!(!answered(&events));
-        events.push(event(AgentEventKind::HintDelivered { id: "h".into() }));
-        assert!(!answered(&events));
-        events.push(ended(None));
-        assert!(answered(&events));
-        events.push(event(AgentEventKind::Prompt("next".into())));
-        assert!(!answered(&events));
-        events.push(hint("i"));
-        events.push(ended(Some("boom")));
-        // A failed answer closes the turn even with a hint outstanding.
-        assert!(answered(&events));
-
-        // A task still running in the background keeps taking hints
-        // after the answer, until it ends.
-        let task =
-            |kind: fn(String, String) -> AgentEventKind| event(kind("t1".into(), "b1".into()));
-        events.push(event(AgentEventKind::Prompt("again".into())));
-        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
-        events.push(ended(None));
-        assert!(!answered(&events));
-        events.push(task(|id, task| AgentEventKind::TaskEnded {
-            id,
-            task,
-            status: TaskStatus::Completed,
-        }));
-        assert!(answered(&events));
-        // A failed answer closes it even with a task running.
-        events.push(event(AgentEventKind::Prompt("more".into())));
-        events.push(task(|id, task| AgentEventKind::TaskStarted { id, task }));
-        events.push(ended(Some("boom")));
-        assert!(answered(&events));
-        // A prompt starts a new process, without the tasks of the last.
-        events.push(event(AgentEventKind::Prompt("last".into())));
-        events.push(ended(None));
-        assert!(answered(&events));
-    }
-
     #[test]
     fn pieces_followed_by_more_marks_all_but_the_last() {
         let event = |seq, kind| {
@@ -6537,6 +6461,22 @@ mod tests {
             None,
         );
         assert_eq!(batch.model.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn drain_keeps_the_latest_follow_ups() {
+        let follow_ups = |takes_hints| {
+            event(
+                None,
+                AgentEventKind::FollowUps(FollowUps {
+                    takes_hints,
+                    queued: Vec::new(),
+                }),
+            )
+        };
+        let batch = drain(vec![follow_ups(false), follow_ups(true)], None);
+        assert!(batch.follow_ups.is_some_and(|f| f.takes_hints));
+        assert!(batch.events.is_empty());
     }
 
     #[test]

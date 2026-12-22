@@ -45,6 +45,11 @@ const PRINT_BG_WAIT_CEILING_MS: &str = "0";
 /// exits right after the answer.
 const BACKGROUND_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a turn that ran background tasks still takes hints once it
+/// looks over. The end of a task wakes Claude up for a turn of its own,
+/// which starts within milliseconds.
+const WAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What every turn is told beyond the session's own notes. The Bash tool's
 /// `description` is optional, and Claude tends to leave it out of a whole
 /// session once it left it out of the first call.
@@ -335,6 +340,10 @@ async fn turn(
     // their task id, which their end carries even without the tool call.
     // Hints go in while one runs: Claude takes one as a turn of its own.
     let mut tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Whether any task started, whose end may wake Claude up again.
+    let mut ran_tasks = false;
+    // When the turn takes no more hints, unless Claude goes on until then.
+    let mut closing: Option<tokio::time::Instant> = None;
 
     let stderr = crate::agent::stderr_tail(child.stderr.take().unwrap());
     let mut lines = OutputLines::new(child.stdout.take().unwrap(), stopper);
@@ -348,6 +357,34 @@ async fn turn(
     // below: the page shows a hint as on its way until they are.
     let looped = async {
         loop {
+            // Once the agent has answered, has every hint and has no
+            // background task left, the turn takes no more: closing stdin
+            // lets Claude Code exit, or go on with only the tasks it didn't
+            // say it started. Hints sent meanwhile wait for the next turn.
+            // A task's end can wake Claude up after that, and stdin can't
+            // be opened again, so a turn that ran tasks waits for it first.
+            // After a failed answer Claude may not go on to the hints it
+            // hasn't got, so stdin closes then at once: Claude Code takes
+            // them or exits, and those it doesn't take are dropped.
+            let grace = match answered {
+                Some(true) if sent.is_empty() && tasks.is_empty() => Some(if ran_tasks {
+                    WAKE_GRACE
+                } else {
+                    std::time::Duration::ZERO
+                }),
+                Some(false) => Some(std::time::Duration::ZERO),
+                _ => None,
+            };
+            let now = tokio::time::Instant::now();
+            closing = grace
+                .filter(|_| taking_hints)
+                .map(|grace| closing.unwrap_or(now + grace));
+            if closing.is_some_and(|at| at <= now) {
+                closing = None;
+                taking_hints = false;
+                crate::agent::close_hints(state, id, &mut hints);
+                writer = None;
+            }
             let next = async {
                 match deadline {
                     Some(at) => tokio::time::timeout_at(at, lines.next(state)).await.ok(),
@@ -356,6 +393,10 @@ async fn turn(
             };
             let line = tokio::select! {
                 line = next => line,
+                // The top of the loop closes stdin.
+                () = tokio::time::sleep_until(closing.unwrap_or(now)), if closing.is_some() => {
+                    continue;
+                }
                 hint = hints.recv(), if taking_hints => {
                     let Some(hint) = hint else {
                         // The user stopped the turn.
@@ -432,6 +473,14 @@ async fn turn(
                     }
                 }
                 Parsed::Started { model, commands } => {
+                    // Claude Code says this at the start of every turn: one
+                    // after the answer is Claude woken up by a task's end,
+                    // and has to end in turn.
+                    if answered == Some(true) {
+                        sink.resumed();
+                        answered = None;
+                        deadline = None;
+                    }
                     sink.started(id, model)?;
                     if let Some(commands) = commands {
                         sink.commands(AgentBackend::Claude, &commands)?;
@@ -457,6 +506,7 @@ async fn turn(
                             }
                             AgentEventKind::TaskStarted { task, .. } => {
                                 tasks.insert(task.clone());
+                                ran_tasks = true;
                             }
                             AgentEventKind::TaskEnded { task, .. } => {
                                 tasks.remove(task);
@@ -468,23 +518,6 @@ async fn turn(
                         sink.event(kind)?;
                     }
                 }
-            }
-            // Once the agent has answered, has every hint and has no
-            // background task left, the turn takes no more: closing stdin
-            // lets Claude Code exit, or go on with only the tasks it didn't
-            // say it started. Hints sent meanwhile wait for the next turn.
-            // After a failed answer Claude may not go on to the hints it
-            // hasn't got, so stdin closes then too: Claude Code takes them
-            // or exits, and those it doesn't take are dropped.
-            let done = match answered {
-                Some(true) => sent.is_empty() && tasks.is_empty(),
-                Some(false) => true,
-                None => false,
-            };
-            if done && taking_hints {
-                taking_hints = false;
-                crate::agent::close_hints(state, id, &mut hints);
-                writer = None;
             }
         }
         anyhow::Ok(())

@@ -18,9 +18,9 @@ use base64::Engine as _;
 use futures::future::BoxFuture;
 use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentEvent, AgentEventKind, AgentModelInfo, AgentSession,
-    AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, GENERAL, Landed,
-    LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, ServerEvent, SessionKind,
-    TERMINAL_TITLE, WrapUp, WrapUpTarget, leading_command, with_skill,
+    AgentStatus, ApprovalOption, Attachment, AutoReviewState, BusySession, FollowUps, GENERAL,
+    Landed, LandedPr, NewAgent, PermissionMode, PrDetail, PrKey, PromptImage, QueuedPrompt,
+    ServerEvent, SessionKind, TERMINAL_TITLE, WrapUp, WrapUpTarget, leading_command, with_skill,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
@@ -615,6 +615,8 @@ struct Live {
     asks: u64,
     /// The session's work was landed since its latest turn started.
     landed: bool,
+    /// What open pages were last told becomes of the user's prompts.
+    follow_ups: FollowUps,
 }
 
 /// What the user sent to steer a running turn: a prompt with the names
@@ -684,7 +686,49 @@ impl Live {
             answered_handoffs: HashSet::new(),
             asks: 0,
             landed: false,
+            follow_ups: FollowUps::default(),
         }
+    }
+
+    /// Runs `f`, and tells open pages if it changed what becomes of the
+    /// user's prompts.
+    fn update<T>(&mut self, f: impl FnOnce(&mut Live) -> T) -> T {
+        let result = f(self);
+        let takes_hints = self.hints.is_some() && !self.interrupted;
+        // Compared without copying the prompts: this runs for every piece
+        // of text an agent streams.
+        let same = self.follow_ups.takes_hints == takes_hints
+            && self
+                .queue
+                .iter()
+                .filter(|q| q.from_user)
+                .map(|q| (&q.prompt, &q.images, &q.attachments))
+                .eq(self
+                    .follow_ups
+                    .queued
+                    .iter()
+                    .map(|q| (&q.prompt, &q.images, &q.attachments)));
+        if !same {
+            self.follow_ups = FollowUps {
+                takes_hints,
+                queued: self
+                    .queue
+                    .iter()
+                    .filter(|q| q.from_user)
+                    .map(|q| QueuedPrompt {
+                        prompt: q.prompt.clone(),
+                        images: q.images.clone(),
+                        attachments: q.attachments.clone(),
+                    })
+                    .collect(),
+            };
+            let _ = self.events.send(AgentEvent {
+                seq: None,
+                at: None,
+                kind: AgentEventKind::FollowUps(self.follow_ups.clone()),
+            });
+        }
+        result
     }
 }
 
@@ -1209,7 +1253,9 @@ impl Agents {
     /// Runs `f` on the session's live state, creating it if needed.
     fn with_live<T>(&self, id: &str, f: impl FnOnce(&mut Live) -> T) -> T {
         let mut live = self.live.lock().unwrap();
-        f(live.entry(id.to_owned()).or_insert_with(Live::new))
+        live.entry(id.to_owned())
+            .or_insert_with(Live::new)
+            .update(f)
     }
 
     /// Settles what the session's agent last asked the user, so that a
@@ -1242,7 +1288,7 @@ impl Agents {
     /// Runs `f` on the session's live state if it has any, e.g. not once
     /// the session is deleted.
     fn with_existing_live<T>(&self, id: &str, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
-        self.live.lock().unwrap().get_mut(id).map(f)
+        self.live.lock().unwrap().get_mut(id).map(|l| l.update(f))
     }
 
     /// Lets `interrupt` stop the current turn with `stopper`. An
@@ -1275,8 +1321,10 @@ impl Agents {
         self.with_live(id, |l| l.secret.clone())
     }
 
-    pub fn subscribe(&self, id: &str) -> broadcast::Receiver<AgentEvent> {
-        self.with_live(id, |l| l.events.subscribe())
+    /// The session's events from now on, and what becomes of the user's
+    /// prompts as of now.
+    pub fn subscribe(&self, id: &str) -> (broadcast::Receiver<AgentEvent>, FollowUps) {
+        self.with_live(id, |l| (l.events.subscribe(), l.follow_ups.clone()))
     }
 
     /// The backends sessions can pick, with their models: each backend
@@ -4919,8 +4967,9 @@ impl<'a> TurnSink<'a> {
         }
     }
 
-    /// The agent got a hint and works on: whether the turn ended is up
-    /// to its next result, even when it answered already.
+    /// The agent works on, e.g. on a hint or because a background task
+    /// woke it up: whether the turn ended is up to its next result, even
+    /// when it answered already.
     pub fn resumed(&mut self) {
         self.ended = None;
     }
@@ -6054,7 +6103,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Hi there"
         .await
         .unwrap();
         assert_eq!(session.title, "-first");
-        let mut events = state.agents.subscribe(&session.id);
+        let (mut events, _) = state.agents.subscribe(&session.id);
         wait_for_turns(&state, &session.id, 1).await;
         assert_eq!(
             state.db.agent(&session.id).unwrap().unwrap().base_sha,
@@ -7476,6 +7525,169 @@ read -r more && echo "more: $more" >> {log}
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "ceiling: 0\n");
         let session = state.db.agent(id).unwrap().unwrap();
         assert_eq!(session.status, AgentStatus::Idle);
+    }
+
+    /// The end of a background task wakes Claude up for a turn of its own
+    /// in the same process, which takes hints like any other, whether the
+    /// task ended after the answer or before it.
+    #[tokio::test]
+    async fn a_turn_woken_by_a_task_takes_hints() {
+        let ended = r#"echo '{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}'"#;
+        let answer =
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"started"}'"#;
+        for (first, second) in [(answer, ended), (ended, answer)] {
+            let fx = crate::git::tests::fixture();
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+echo '{{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}}'
+{first}
+{second}
+echo '{{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}}'
+# Longer than the turn would wait for Claude to wake up.
+sleep 1.5
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Woken"}}]}},"parent_tool_use_id":null}}'
+read -r hint || exit 1
+uuid=$(echo "$hint" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"'$uuid'","parent_tool_use_id":null}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+# Its stdin closes after this answer; a hang here fails the test.
+read -r more
+"#
+            );
+            let state = state_with_claude(&fx, dir.path(), &script);
+            let session = hinted_session(&state).await;
+            let id = &session.id;
+            let woken = AgentEventKind::Text("Woken".into());
+            for _ in 0..750 {
+                let events = state.db.agent_events(id).unwrap();
+                if events.iter().any(|e| e.kind == woken) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            hint(&state, id, "use the other file");
+            wait_for_status(&state, id, AgentStatus::Idle).await;
+            let events = state.db.agent_events(id).unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.kind, AgentEventKind::HintDelivered { .. })),
+                "{events:?}"
+            );
+            // One process, so one prompt.
+            let prompts = events
+                .iter()
+                .filter(|e| matches!(e.kind, AgentEventKind::Prompt(_)))
+                .count();
+            assert_eq!(prompts, 1, "{events:?}");
+        }
+    }
+
+    /// Claude dying in a turn that a background task woke it up for fails
+    /// the session, even though it answered before.
+    #[tokio::test]
+    async fn a_turn_woken_by_a_task_must_end() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"started"}'
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}'
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-test"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Woken"}]},"parent_tool_use_id":null}'
+exit 1
+"#;
+        let state = state_with_claude(&fx, dir.path(), script);
+        let session = hinted_session(&state).await;
+        // The answer and the error.
+        let transcript = wait_for_turns(&state, &session.id, 2).await;
+        assert!(
+            matches!(transcript.last(), Some(AgentEventKind::Error(_))),
+            "{transcript:?}"
+        );
+        let session = state.db.agent(&session.id).unwrap().unwrap();
+        assert_eq!(session.status, AgentStatus::Failed);
+    }
+
+    /// Open pages hear what becomes of the user's prompts whenever it
+    /// changes, and a page that connects gets it as of then.
+    #[tokio::test]
+    async fn pages_hear_what_becomes_of_prompts() {
+        let state = crate::sync::test_state();
+        let id = "s";
+        let (mut events, now) = state.agents.subscribe(id);
+        assert_eq!(now, FollowUps::default());
+        let mut next = || match events.try_recv() {
+            Ok(AgentEvent {
+                seq: None,
+                kind: AgentEventKind::FollowUps(f),
+                ..
+            }) => Some(f),
+            Ok(e) => panic!("{e:?}"),
+            Err(_) => None,
+        };
+        let queued = |prompts: &[&str]| {
+            prompts
+                .iter()
+                .map(|p| QueuedPrompt {
+                    prompt: (*p).to_owned(),
+                    images: Vec::new(),
+                    attachments: Vec::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        state.agents.with_live(id, |l| l.running = true);
+        assert_eq!(next(), None);
+        let mut hints = state.agents.open_hints(id);
+        assert_eq!(
+            next(),
+            Some(FollowUps {
+                takes_hints: true,
+                queued: Vec::new(),
+            })
+        );
+        // A hint isn't queued; a command is.
+        hint(&state, id, "go left");
+        assert_eq!(next(), None);
+        hint(&state, id, "/compact");
+        assert_eq!(
+            next(),
+            Some(FollowUps {
+                takes_hints: true,
+                queued: queued(&["/compact"]),
+            })
+        );
+        // The turn is over before its backend took the hint.
+        close_hints(&state, id, &mut hints);
+        let both = FollowUps {
+            takes_hints: false,
+            queued: queued(&["/compact", "go left"]),
+        };
+        assert_eq!(next(), Some(both.clone()));
+        assert_eq!(state.agents.subscribe(id).1, both);
+        // The server's own prompts aren't the user's to follow.
+        queue_next(&state, id, "revise the plan".into(), None);
+        assert_eq!(next(), None);
+        // A prompt that starts is no longer queued.
+        state.agents.with_live(id, |l| {
+            l.queue.pop_front();
+            l.queue.pop_front();
+        });
+        assert_eq!(
+            next(),
+            Some(FollowUps {
+                takes_hints: false,
+                queued: queued(&["go left"]),
+            })
+        );
+        interrupt(&state, id);
+        assert_eq!(next(), Some(FollowUps::default()));
     }
 
     /// A task's end without its tool call's id still ends the task the
