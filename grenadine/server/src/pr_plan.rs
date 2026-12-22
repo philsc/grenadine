@@ -335,7 +335,7 @@ pub fn runs(prs: &[Based]) -> Vec<Vec<u64>> {
     };
     let children = |number: u64| -> Vec<u64> {
         prs.iter()
-            .filter(|p| parent(p) == Some(number) && p.number != number)
+            .filter(|p| parent(p) == Some(number))
             .map(|p| p.number)
             .collect()
     };

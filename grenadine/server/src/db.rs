@@ -633,10 +633,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::AssociatePrs,
     Migration::Sql(
         r#"
-    -- The branch the session's PRs last went into, the PR whose head it
-    -- is, if any, and the last commit of it they had, see PrBase.
-    ALTER TABLE agents ADD COLUMN pr_base_branch TEXT;
-    ALTER TABLE agents ADD COLUMN pr_base_number INTEGER;
+    -- The last commit below the session's PRs, see Db::agent_pr_base.
     ALTER TABLE agents ADD COLUMN pr_base_sha TEXT;
 "#,
     ),
@@ -1013,16 +1010,6 @@ pub struct AssociatedPr {
     /// or last pushed. `None` when that isn't known, for a session from
     /// before it was recorded.
     pub seen: Option<String>,
-}
-
-/// The branch a session's bottom PR goes into.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrBase {
-    pub branch: String,
-    /// The PR it's the head of, if it's known to be one's.
-    pub number: Option<u64>,
-    /// The last of its commits that the session's work had.
-    pub sha: Option<String>,
 }
 
 fn kind_str(k: VersionKind) -> &'static str {
@@ -2432,37 +2419,24 @@ impl Db {
         )? > 0)
     }
 
-    /// Where the PRs of session `id` went at the last `update_prs`, for a
-    /// new one once it has no open ones; `None` when it hasn't pushed since
-    /// it was associated with its PRs, whose own base counts then.
-    pub fn agent_pr_base(&self, id: &str) -> Result<Option<PrBase>> {
+    /// The last commit below the PRs that session `id` was associated with,
+    /// when it started, joined them or last called `update_prs`: up to
+    /// there the work is other PRs' or the trunk's. `None` when it isn't
+    /// known.
+    pub fn agent_pr_base(&self, id: &str) -> Result<Option<String>> {
         Ok(self
             .conn()
-            .query_row(
-                "SELECT pr_base_branch, pr_base_number, pr_base_sha FROM agents
-                 WHERE id = ? AND pr_base_branch IS NOT NULL",
-                [id],
-                |r| {
-                    Ok(PrBase {
-                        branch: r.get(0)?,
-                        number: r.get(1)?,
-                        sha: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+            .query_row("SELECT pr_base_sha FROM agents WHERE id = ?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten())
     }
 
-    pub fn set_agent_pr_base(&self, id: &str, base: Option<&PrBase>) -> Result<()> {
+    pub fn set_agent_pr_base(&self, id: &str, sha: Option<&str>) -> Result<()> {
         self.conn().execute(
-            "UPDATE agents SET pr_base_branch = ?, pr_base_number = ?, pr_base_sha = ?
-             WHERE id = ?",
-            params![
-                base.map(|b| &b.branch),
-                base.and_then(|b| b.number),
-                base.and_then(|b| b.sha.as_ref()),
-                id
-            ],
+            "UPDATE agents SET pr_base_sha = ? WHERE id = ?",
+            params![sha, id],
         )?;
         Ok(())
     }

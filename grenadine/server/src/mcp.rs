@@ -284,10 +284,9 @@ pub async fn handle(
                     another session with handoff. An open pull request left out of `prs` is \
                     closed and its branch deleted if this session opened it; one it didn't open \
                     stays open as it is, and this session is no longer associated with it. To \
-                    close one it didn't open, name it in `close`. Once this session has no \
-                    open pull requests, a new one goes into the branch that the last ones were \
-                    stacked on, or the one that branch was merged into, while HEAD still builds \
-                    on it, and otherwise into the default branch. Without `prs`, the pull \
+                    close one it didn't open, name it in `close`. To open one on top of \
+                    a pull request that isn't this session's, join that with manage_prs and \
+                    leave it out of `prs`. Without `prs`, the pull \
                     requests are pushed as they are in the worktree when it's clear which \
                     commits belong to which, and a lone commit opens a pull request; otherwise \
                     the call asks for `prs`. New pull requests should be given a `branch` in \
