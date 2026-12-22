@@ -29,7 +29,7 @@ use grenadine_core::api::{
 use serde_json::{Value, json};
 
 use crate::agent::{self, Decision, PrsRequest};
-use crate::reflow::{COMMIT_WIDTH, overlong, reflow};
+use crate::reflow::{overlong_hint, wrap_description};
 use crate::sync::State;
 
 /// How many lines of a terminal Claude gets unless it asks for more.
@@ -658,16 +658,7 @@ async fn edit_pr(
         },
     };
     let title = text("title")?;
-    // Only blank lines go: the first line's indent makes it code.
-    let body = text("body")?.map(|_| {
-        let body = args["body"].as_str().unwrap_or_default().trim_end();
-        let start = body
-            .split_inclusive('\n')
-            .take_while(|l| l.trim().is_empty())
-            .map(str::len)
-            .sum();
-        reflow(&body[start..], COMMIT_WIDTH)
-    });
+    let body = text("body")?.map(|_| wrap_description(args["body"].as_str().unwrap_or_default()));
     if title.is_none() && body.is_none() {
         bail!("Pass a `title` or a `body` to change.");
     }
@@ -712,16 +703,11 @@ async fn edit_pr(
         }
         // The card may have been open for long.
         let now = state.github.pr_node(&key, "title body").await?;
-        for (edited, field, what) in [
-            (title.is_some(), "title", "title"),
-            (body.is_some(), "body", "description"),
-        ] {
-            if edited && before[field] != now[field] {
-                bail!(
-                    "The {what} of #{number} changed while the user was asked, so nothing \
-                     was edited. Read it again and call edit_pr with the change made to it."
-                );
-            }
+        if let Some(what) = agent::changed_text(&before, &now, (title.is_some(), body.is_some())) {
+            bail!(
+                "The {what} of #{number} changed while the user was asked, so nothing was \
+                 edited. Read it again and call edit_pr with the change made to it."
+            );
         }
     }
     state
@@ -730,16 +716,8 @@ async fn edit_pr(
         .await?;
     state.resync(key);
     let mut out = format!("Updated #{number}.");
-    let long = body
-        .as_deref()
-        .map(|b| overlong(b, COMMIT_WIDTH))
-        .unwrap_or_default();
-    if !long.is_empty() {
-        out += &format!(
-            " These lines are over {COMMIT_WIDTH} columns and can't be wrapped automatically, \
-             so GitHub's squash merge may break them. Shorten them if you can:\n{}",
-            long.join("\n")
-        );
+    if let Some(hint) = body.as_deref().and_then(|b| overlong_hint("", b)) {
+        out += &format!(" {hint}");
     }
     Ok(out)
 }

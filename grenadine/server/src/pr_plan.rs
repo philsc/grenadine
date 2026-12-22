@@ -928,7 +928,7 @@ mod tests {
         );
     }
 
-    /// Managed PRs must be one linear run of open PRs; they come back
+    /// A session's PRs must be one linear run of open PRs; they come back
     /// bottom first.
     #[test]
     fn checks_a_chain() {

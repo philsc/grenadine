@@ -356,18 +356,20 @@ impl Repo {
         self.git_ok(&["check-ref-format", "--branch", name])
     }
 
-    /// Deletes the GitHub repository's `branches`, all or none of them.
-    pub fn delete_branches(&self, branches: &[String]) -> Result<()> {
+    /// Deletes the GitHub repository's `branches`, each given with the
+    /// commit it has to be at, all or none of them.
+    pub fn delete_branches(&self, branches: &[(String, String)]) -> Result<()> {
         if branches.is_empty() {
             return Ok(());
         }
-        let mut args = vec![
-            "push".to_owned(),
-            "--quiet".into(),
-            "--atomic".into(),
-            self.fetch_url(),
-        ];
-        args.extend(branches.iter().map(|b| format!(":refs/heads/{b}")));
+        let mut args = vec!["push".to_owned(), "--quiet".into(), "--atomic".into()];
+        args.extend(
+            branches
+                .iter()
+                .map(|(b, at)| format!("--force-with-lease=refs/heads/{b}:{at}")),
+        );
+        args.push(self.fetch_url());
+        args.extend(branches.iter().map(|(b, _)| format!(":refs/heads/{b}")));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.git(&args)?;
         Ok(())
@@ -1143,6 +1145,48 @@ pub(crate) mod tests {
             rebased,
             changed,
         }
+    }
+
+    /// A push goes through only while each branch is where it's expected,
+    /// and otherwise moves none of them (AGENT-STACK-PUSH-2, -3). The same
+    /// goes for deleting branches.
+    #[test]
+    fn pushes_only_over_the_expected_heads() {
+        let f = fixture();
+        let old = run(&f.upstream, &["rev-parse", "HEAD"]);
+        let moved = commit(&f.upstream, "b", "1\n");
+        run(&f.upstream, &["branch", "still", &old]);
+        run(&f.upstream, &["branch", "moved", &moved]);
+        let mine = commit(&f.clone.path, "c", "1\n");
+        let tip = |branch: &str| {
+            let name = format!("refs/heads/{branch}");
+            run(
+                &f.upstream,
+                &["for-each-ref", "--format=%(objectname)", &name],
+            )
+        };
+        let push = |branch: &str, expect: Option<&str>| PushRef {
+            sha: mine.clone(),
+            branch: branch.into(),
+            expect: expect.map(str::to_owned),
+        };
+
+        for stale in [Some(old.as_str()), None] {
+            let refs = [push("still", Some(&old)), push("moved", stale)];
+            assert!(f.clone.push_commits(&refs).is_err(), "{stale:?}");
+            assert_eq!([tip("still"), tip("moved")], [old.clone(), moved.clone()]);
+        }
+        let refs = [push("moved", Some(&moved)), push("new", None)];
+        f.clone.push_commits(&refs).unwrap();
+        assert_eq!([tip("moved"), tip("new")], [mine.clone(), mine.clone()]);
+
+        let at = |branch: &str, sha: &str| (branch.to_owned(), sha.to_owned());
+        let stale = [at("still", &old), at("moved", &moved)];
+        assert!(f.clone.delete_branches(&stale).is_err());
+        assert_eq!([tip("still"), tip("moved")], [old.clone(), mine.clone()]);
+        let now = [at("still", &old), at("moved", &mine)];
+        f.clone.delete_branches(&now).unwrap();
+        assert_eq!([tip("still"), tip("moved")], ["", ""]);
     }
 
     #[test]

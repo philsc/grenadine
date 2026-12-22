@@ -169,6 +169,32 @@ pub fn reflow(text: &str, width: usize) -> String {
     s
 }
 
+/// An agent's `text` as a PR's description: without blank lines around it,
+/// and wrapped for GitHub's squash merge. Only whole lines go from the
+/// top: the first line's indent makes it code.
+pub fn wrap_description(text: &str) -> String {
+    let text = text.trim_end();
+    let start = text
+        .split_inclusive('\n')
+        .take_while(|l| l.trim().is_empty())
+        .map(str::len)
+        .sum();
+    reflow(&text[start..], COMMIT_WIDTH)
+}
+
+/// Tells an agent which lines of a wrapped description are still too long,
+/// if any. `of` says which description, to follow "These lines".
+pub fn overlong_hint(of: &str, description: &str) -> Option<String> {
+    let long = overlong(description, COMMIT_WIDTH);
+    (!long.is_empty()).then(|| {
+        format!(
+            "These lines{of} are over {COMMIT_WIDTH} columns and can't be wrapped automatically, \
+             so GitHub's squash merge may break them. Shorten them if you can:\n{}",
+            long.join("\n")
+        )
+    })
+}
+
 /// The lines of `text` over `width` chars, leaving out the clear trailers.
 /// After `reflow` those are the ones it can't break, such as code and URLs,
 /// and the ones it left alone since they may be trailers, such as a last
@@ -644,6 +670,22 @@ mod tests {
 
     fn fits(text: &str) -> bool {
         text.lines().all(|l| l.chars().count() <= 72)
+    }
+
+    /// Whitespace-only lines go from the top, but the first line keeps its
+    /// indent, which makes it code.
+    #[test]
+    fn descriptions_lose_the_blank_lines_around_them() {
+        assert_eq!(
+            wrap_description(" \n\t\n    code\n\ntext \n \n"),
+            "    code\n\ntext"
+        );
+        assert_eq!(overlong_hint("", "short"), None);
+        let hint = overlong_hint(" of x", &"y".repeat(80)).unwrap();
+        assert!(
+            hint.starts_with("These lines of x are over 72 columns"),
+            "{hint}"
+        );
     }
 
     #[test]

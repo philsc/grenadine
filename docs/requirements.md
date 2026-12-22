@@ -754,7 +754,8 @@ its open PRs must be one contiguous chain, each stacked on the one before
 it. `manage_prs` must refuse PRs that would leave a gap in the chain or
 put two of its PRs on the same parent, and PRs of another stack. The
 refusal must say that such work belongs to another session, and point to
-`handoff`.
+`handoff`. PRs that aren't open or haven't synced yet must be refused for
+that reason instead.
 _Why:_ `update_prs` maps the session's commits onto its PRs bottom first,
 which only works for a single chain.
 
@@ -795,8 +796,9 @@ _Why:_ joining again must not stand in for holding what others pushed.
 
 **AGENT-STACK-PUSH-1.** Every session associated with a PR must be able to
 push to it. A push must go through when each PR's new tip contains that
-PR's head on GitHub, also when it holds merge commits. Each tip must
-contain the tip of the PR below it.
+PR's head on GitHub, also when it holds merge commits, and also when the
+branch the PR merges into moved or was rewritten. Each tip must contain the
+tip of the PR below it.
 _Why:_ such a push only adds commits, so it can't drop anyone's work.
 
 **AGENT-STACK-PUSH-2.** A rewrite must only go through while GitHub is
@@ -833,9 +835,12 @@ must be rewrapped as `edit_pr` does.
 delete its branch when the session opened it. One the session didn't open
 must stay open and untouched, and the session must no longer be associated
 with it. The remaining PRs must stay stacked on the PRs left out below
-them. A branch that someone else's open PR is stacked on must be kept.
-_Why:_ closing a PR isn't the session's to do by accident, and GitHub
-closes a PR whose base branch is deleted.
+them. A branch must be kept when someone else's open PR is stacked on it,
+or when someone else pushed commits to it that the session's push doesn't
+contain. The session must be told so.
+_Why:_ closing a PR isn't the session's to do by accident, GitHub closes a
+PR whose base branch is deleted, and a push may not drop others' commits
+either.
 
 **AGENT-STACK-LEAVE-2.** Leaving out a PR must be refused when the
 remaining ones would no longer be one chain, e.g. the middle one of three
@@ -843,7 +848,8 @@ that the session didn't open.
 
 **AGENT-STACK-CLOSE-1.** `update_prs` must close the associated PRs named
 in `close`, whoever opened them. The branch of one the session didn't open
-must be kept.
+must be kept. A call that only closes PRs must be refused when it would
+also close one that `close` doesn't name.
 
 **AGENT-STACK-APPROVE-1.** `update_prs` must ask the user before it
 changes or closes a PR the session didn't open, i.e. one it was started on
@@ -860,7 +866,8 @@ so it holds with no page open.
 **AGENT-STACK-APPROVE-2.** The request must name the PRs the push changes
 and the ones it closes, and say when it replaces commits. A push that is
 refused anyway must not ask. When a PR moved, merged, closed or was
-retargeted while the user was asked, nothing must be pushed.
+retargeted while the user was asked, or a title or description that the push
+replaces changed on GitHub, nothing must be pushed.
 
 **AGENT-PR-EDIT-1.** Agents must be able to change a PR's title and
 description with `edit_pr`. It must rewrap the description's paragraphs

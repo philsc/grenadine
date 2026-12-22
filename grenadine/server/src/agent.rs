@@ -30,12 +30,12 @@ use crate::claude;
 use crate::db::AssociatedPr;
 use crate::devin;
 use crate::git::{PushRef, REF_PREFIX, Repo};
-use crate::github::{PrStatus, StackLookup};
+use crate::github::{PrStatus, RefField, StackLookup};
 use crate::pr_plan::{
     Above, Based, Commit, Planned, PrSpec, StackOp, chain, chain_above, commit_list, default_specs,
-    list, not_associated, open_children, plan_prs, plan_stack, reachable, runs,
+    list, not_associated, plan_prs, plan_stack, reachable, runs,
 };
-use crate::reflow::{COMMIT_WIDTH, overlong, reflow};
+use crate::reflow::{COMMIT_WIDTH, overlong_hint, reflow, wrap_description};
 use crate::sync::{ClonedRepo, State};
 
 /// The ref the trunk's tip is fetched into before a session branches off it.
@@ -1532,8 +1532,9 @@ pub fn check_start(state: &State, repo: &str, pr: Option<u64>) -> Result<()> {
 
 /// Associates a session that starts from a PR with that PR and, when the
 /// open PRs stacked on it make a single chain, with all of these. Where
-/// they fork, or one hasn't synced yet, which a sync is started for, it's
-/// the PR alone, and the start note tells the agent about `manage_prs`.
+/// they fork, or one has no synced head yet, which a sync is started for,
+/// it's the PR alone, and the start note tells the agent about
+/// `manage_prs`.
 fn associate_on_start(state: &Arc<State>, session: &AgentSession) -> Result<()> {
     let Some(number) = session.pr else {
         return Ok(());
@@ -1549,9 +1550,9 @@ fn associate_on_start(state: &Arc<State>, session: &AgentSession) -> Result<()> 
     if let Some(Above::Linear(above)) = pr.stack.as_ref().map(|s| chain_above(s, number)) {
         let mut chain = Vec::new();
         for n in above {
-            match state.db.pr(&key(n))? {
-                Some(detail) => chain.push(synced_pr(&detail)?),
-                None => {
+            match state.db.pr(&key(n))?.map(|detail| synced_pr(&detail)) {
+                Some(Ok(pr)) => chain.push(pr),
+                None | Some(Err(_)) => {
                     state.sync_once(key(n));
                     chain.clear();
                     break;
@@ -2926,8 +2927,7 @@ pub async fn land_now(
     match land(state, id, target, request, false).await? {
         Step::Landed { landed, notes } => {
             record_landed(state, id, &landed)?;
-            // A call that only closed PRs landed nothing.
-            if landed != Landed::from_prs(Vec::new()) {
+            if !landed_nothing(&landed) {
                 emit(state, id, AgentEventKind::Landed(landed.clone()))?;
             }
             Ok((landed, notes))
@@ -2949,8 +2949,19 @@ pub struct PrsRequest {
     pub tool_use: Option<String>,
 }
 
+/// Whether a landing left no work anywhere: a call of `update_prs` that
+/// only closed or left PRs.
+fn landed_nothing(landed: &Landed) -> bool {
+    *landed == Landed::from_prs(Vec::new())
+}
+
+/// Records where the session's work went. Its PRs are associated with it
+/// already, by `land_on_prs`.
 fn record_landed(state: &Arc<State>, id: &str, landed: &Landed) -> Result<()> {
-    state.db.set_agent_landed(id, landed)?;
+    // The session keeps what it landed before a call that landed nothing.
+    if !landed_nothing(landed) {
+        state.db.set_agent_landed(id, landed)?;
+    }
     // With the work landed, what the agent asked before is settled.
     state.agents.with_existing_live(id, |l| l.landed = true);
     crate::needs_input::clear(state, id);
@@ -2959,27 +2970,6 @@ fn record_landed(state: &Arc<State>, id: &str, landed: &Landed) -> Result<()> {
         Landed::Checkout { sha } => state.db.set_agent_base(id, sha)?,
         Landed::PullRequest { .. } | Landed::Stack { .. } => {
             if let Some(session) = state.db.agent(id)? {
-                let known = state.db.associated_prs(id)?;
-                let prs: Vec<AssociatedPr> = landed
-                    .prs()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, pr)| {
-                        let known = known.iter().find(|k| k.number == pr.number);
-                        known.cloned().unwrap_or_else(|| AssociatedPr {
-                            number: pr.number,
-                            url: pr.url,
-                            branch: match pr.branch.is_empty() {
-                                true => stack_branch(&session.branch, i),
-                                false => pr.branch,
-                            },
-                            opened: true,
-                            pushed: true,
-                            seen: None,
-                        })
-                    })
-                    .collect();
-                state.db.associate_prs(id, &session.repo, 0, &prs)?;
                 for pr in landed.prs() {
                     // The PR is new or was just pushed to, and the poll
                     // may take a while to reach it, or may leave it alone
@@ -3370,10 +3360,15 @@ async fn land_on_prs(
     let closes_all = sorted.kept.is_empty()
         && !request.close.is_empty()
         && request.prs.as_ref().is_none_or(Vec::is_empty);
-    if closes_all && sorted.closing.len() + sorted.left.len() > request.close.len() {
+    let unnamed: Vec<u64> = numbers(&sorted.closing)
+        .into_iter()
+        .filter(|n| !request.close.contains(n))
+        .collect();
+    if closes_all && !unnamed.is_empty() {
         bail!(
-            "`prs` is empty, so {} would be left out too; name what happens to each of them",
-            list(&numbers(&[&sorted.closing[..], &sorted.left].concat()))
+            "`prs` is empty, so {}, which this session opened, would be closed too; list a pull \
+             request in `prs` to keep it, or in `close` to close it",
+            list(&unnamed)
         );
     }
     let push = if closes_all {
@@ -3427,9 +3422,21 @@ async fn land_on_prs(
             sorted: &sorted,
             statuses: &statuses,
         };
-        if ask_to_push(state, session, tool_use, &changes).await? {
+        if let Some(texts) = ask_to_push(state, session, tool_use, &changes).await? {
             // The card may have been open for long.
             let now = self::statuses(state, session, &prs).await;
+            // GitHub not answering says nothing about the PRs.
+            let unknown: Vec<u64> = numbers(&prs)
+                .into_iter()
+                .filter(|n| statuses.contains_key(n) != now.contains_key(n))
+                .collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "Nothing was pushed: GitHub didn't say where {} stood both before and after \
+                     the user was asked, so that may have changed. Call `update_prs` again",
+                    list(&unknown)
+                );
+            }
             let stands = |s: &BTreeMap<u64, PrStatus>| -> Vec<(u64, String, String)> {
                 s.iter()
                     .map(|(n, s)| (*n, s.state.clone(), s.base_ref.clone()))
@@ -3440,6 +3447,21 @@ async fn land_on_prs(
                     "Nothing was pushed: a pull request was merged, closed or retargeted while \
                      the user was asked. Call `update_prs` again"
                 );
+            }
+            for p in &planned {
+                let Some(pr) = &p.pr else { continue };
+                let Some(before) = texts.get(&pr.number) else {
+                    continue;
+                };
+                let now = pr_texts_on_github(state, session, pr.number).await?;
+                let edited = (p.title.is_some(), p.description.is_some());
+                if let Some(what) = changed_text(before, &now, edited) {
+                    bail!(
+                        "Nothing was pushed: the {what} of #{} changed while the user was asked. \
+                         Read it again and call `update_prs` with the change made to it",
+                        pr.number
+                    );
+                }
             }
         }
     }
@@ -3475,17 +3497,9 @@ async fn land_on_prs(
         let title = p.title.as_ref().map(|t| t.trim().to_owned()).or(title);
         let body = match &p.description {
             Some(d) => {
-                let body = reflow(d.trim_end().trim_start_matches(['\n', '\r']), COMMIT_WIDTH);
-                let long = overlong(&body, COMMIT_WIDTH);
-                if !long.is_empty() {
-                    notes.push(format!(
-                        "These lines of the description for {} are over {COMMIT_WIDTH} columns \
-                         and can't be wrapped automatically, so GitHub's squash merge may break \
-                         them:\n{}",
-                        short(&p.sha),
-                        long.join("\n")
-                    ));
-                }
+                let body = wrap_description(d);
+                let of = format!(" of the description for {}", short(&p.sha));
+                notes.extend(overlong_hint(&of, &body));
                 Some(body)
             }
             None => body,
@@ -3603,28 +3617,19 @@ async fn land_on_prs(
     }
     state.db.retire_prs(id, &session.repo, &numbers(closing))?;
     // Someone else's branch isn't the session's to delete.
-    let mut branches = Vec::new();
-    for pr in closing.iter().filter(|pr| pr.opened) {
-        let others = stacked_by_others(state, session, pr.number, &sorted)?;
-        if others.is_empty() {
-            branches.push(pr.branch.clone());
-        } else {
-            // GitHub closes a PR whose base branch goes away.
-            notes.push(format!(
-                "Kept #{}'s branch `{}`, which {} is stacked on.",
-                pr.number,
-                pr.branch,
-                list(&others)
-            ));
-        }
-    }
+    let branches = unused_branches(state, session, &sorted, &mut notes).await;
     if !branches.is_empty() {
         let _guard = cloned.git_lock.lock().await;
         let repo = cloned.repo.clone();
-        let result = tokio::task::spawn_blocking(move || repo.delete_branches(&branches)).await?;
-        if let Err(e) = result {
-            record_landed(state, id, &Landed::from_prs(prs))?;
-            return Err(e.context("couldn't delete the closed pull requests' branches"));
+        let tips: Vec<String> = planned.iter().map(|p| p.sha.clone()).collect();
+        let result =
+            tokio::task::spawn_blocking(move || delete_branches(&repo, &branches, &tips)).await?;
+        match result {
+            Ok(kept) => notes.extend(kept),
+            Err(e) => {
+                record_landed(state, id, &Landed::from_prs(prs))?;
+                return Err(e.context("couldn't delete the closed pull requests' branches"));
+            }
         }
     }
     gh_stack_sync(state, session, &stack_op, closing, &prs, &mut notes).await;
@@ -3636,9 +3641,13 @@ async fn land_on_prs(
             list(&left)
         ));
     }
-    // What merged or was closed is done with.
-    let done = [&sorted.merged[..], &sorted.closed].concat();
-    state.db.retire_prs(id, &session.repo, &numbers(&done))?;
+    // What merged or was closed is done with, once the session's base moved
+    // past it. A call that only closes PRs leaves that to the next push,
+    // which has the agent follow the merge.
+    if !closes_all {
+        let done = [&sorted.merged[..], &sorted.closed].concat();
+        state.db.retire_prs(id, &session.repo, &numbers(&done))?;
+    }
     // The closed PRs' pages show them closed now; the kept ones are
     // synced as they're recorded.
     for pr in closing {
@@ -3658,31 +3667,84 @@ async fn land_on_prs(
     })
 }
 
-/// The open PRs stacked on `number`, as the last sync saw it, that the
-/// session neither keeps nor closes.
-fn stacked_by_others(
+/// The PRs of `sorted.closing` whose branches may go: the ones the session
+/// opened, unless another open PR is stacked on the branch, since GitHub
+/// closes a PR whose base branch goes away. GitHub is asked, as the last
+/// sync may not know such a PR yet. The ones kept get a note.
+async fn unused_branches(
     state: &State,
     session: &AgentSession,
-    number: u64,
     sorted: &Sorted,
-) -> Result<Vec<u64>> {
-    let detail = state.db.pr(&PrKey {
-        repo: session.repo.clone(),
-        number,
-    })?;
-    Ok(detail
-        .and_then(|d| d.stack)
-        .map(|stack| open_children(&stack, number))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| {
-            sorted
-                .kept
-                .iter()
-                .chain(&sorted.closing)
-                .all(|pr| pr.number != *n)
-        })
-        .collect())
+    notes: &mut Vec<String>,
+) -> Vec<AssociatedPr> {
+    let opened: Vec<AssociatedPr> = sorted
+        .closing
+        .iter()
+        .filter(|pr| pr.opened)
+        .cloned()
+        .collect();
+    let branches: Vec<String> = opened.iter().map(|pr| pr.branch.clone()).collect();
+    let stacked = match state
+        .github
+        .prs_by_ref(&session.repo, RefField::Base, &branches)
+        .await
+    {
+        Ok(stacked) => stacked,
+        Err(e) => {
+            notes.push(format!(
+                "Kept the branches of {}, since GitHub couldn't be asked what is stacked on them: \
+                 {e:#}",
+                list(&numbers(&opened))
+            ));
+            return Vec::new();
+        }
+    };
+    let ours = numbers(&[&sorted.kept[..], &sorted.closing].concat());
+    let mut unused = Vec::new();
+    for (pr, stacked) in opened.into_iter().zip(stacked) {
+        let others: Vec<u64> = stacked
+            .iter()
+            .filter(|other| other.pr.state == "OPEN" && !ours.contains(&other.pr.number))
+            .map(|other| other.pr.number)
+            .collect();
+        if others.is_empty() {
+            unused.push(pr);
+        } else {
+            notes.push(format!(
+                "Kept #{}'s branch `{}`, which {} is stacked on.",
+                pr.number,
+                pr.branch,
+                list(&others)
+            ));
+        }
+    }
+    unused
+}
+
+/// Deletes the branches of the closed `prs` on GitHub. One that someone
+/// else pushed to since the session last saw it stays, unless one of the
+/// pushed `tips` contains its commits. Returns a note for each that stays.
+fn delete_branches(repo: &Repo, prs: &[AssociatedPr], tips: &[String]) -> Result<Vec<String>> {
+    let branches: Vec<String> = prs.iter().map(|pr| pr.branch.clone()).collect();
+    let remote = repo.remote_heads(&branches)?;
+    let mut notes = Vec::new();
+    let mut unused = Vec::new();
+    for pr in prs {
+        let Some(head) = remote.get(&pr.branch) else {
+            continue;
+        };
+        if pr.seen.as_ref() == Some(head) || tips.iter().any(|tip| repo.is_ancestor(head, tip)) {
+            unused.push((pr.branch.clone(), head.clone()));
+        } else {
+            notes.push(format!(
+                "Kept #{}'s branch `{}`: it's at {head}, which this session hasn't seen, so \
+                 someone else pushed to it.",
+                pr.number, pr.branch
+            ));
+        }
+    }
+    repo.delete_branches(&unused)?;
+    Ok(notes)
 }
 
 /// What a push would do, for the user to allow.
@@ -3794,26 +3856,36 @@ impl Changes<'_> {
 
 /// Asks the user about a push that touches PRs the session didn't open,
 /// unless the "Approve PR pushes" setting lets it through, and fails when
-/// they don't allow it. Returns whether a card was shown.
+/// they don't allow it. When a card was shown, returns the titles and
+/// descriptions, from before it, of the PRs that get a new one.
 async fn ask_to_push(
     state: &Arc<State>,
     session: &AgentSession,
     tool_use: &str,
     changes: &Changes<'_>,
-) -> Result<bool> {
+) -> Result<Option<BTreeMap<u64, Value>>> {
     let others = changes.others();
     if others.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let numbers: Vec<u64> = others.iter().map(|pr| pr.number).collect();
     let card = changes.card();
     let tool = "update_prs";
     if let Some(why) = skips_approval(state, session, &numbers).await {
         answer_unasked(state, &session.id, tool_use, tool, &card, true, why);
-        return Ok(false);
+        return Ok(None);
+    }
+    let mut texts = BTreeMap::new();
+    for p in changes.planned {
+        if let Some(pr) = &p.pr
+            && (p.title.is_some() || p.description.is_some())
+        {
+            let text = pr_texts_on_github(state, session, pr.number).await?;
+            texts.insert(pr.number, text);
+        }
     }
     match await_approval(state, &session.id, tool_use, tool, &card, Vec::new()).await {
-        Some(Decision { allow: true, .. }) => Ok(true),
+        Some(Decision { allow: true, .. }) => Ok(Some(texts)),
         Some(Decision {
             message: Some(why), ..
         }) => bail!(
@@ -3822,6 +3894,28 @@ async fn ask_to_push(
         ),
         _ => bail!("The user didn't allow the push to {}.", list(&numbers)),
     }
+}
+
+/// The PR's `title` and `body` as GitHub has them.
+async fn pr_texts_on_github(state: &State, session: &AgentSession, number: u64) -> Result<Value> {
+    let key = PrKey {
+        repo: session.repo.clone(),
+        number,
+    };
+    state.github.pr_node(&key, "title body").await
+}
+
+/// Which text of a PR changed on GitHub from `before` to `now`, of those
+/// that `edited`, its title and its description, says an edit replaces.
+pub(crate) fn changed_text(
+    before: &Value,
+    now: &Value,
+    edited: (bool, bool),
+) -> Option<&'static str> {
+    if edited.0 && before["title"] != now["title"] {
+        return Some("title");
+    }
+    (edited.1 && before["body"] != now["body"]).then_some("description")
 }
 
 /// Why the global settings let `update_prs` change the PRs `numbers`,
@@ -4309,8 +4403,9 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     }
     // Where the session's own work starts. `session.base_sha` is the tip
     // of the target branch as the session last saw it, except for one that
-    // started from a PR it still has: there it's in the PRs' commits,
-    // which start where they forked off the target.
+    // started from a PR: there it's in the PRs' commits, which start where
+    // they forked off the target.
+    let fork = repo.merge_base(&target, &head);
     let mut base = session.base_sha.clone();
     let mut rebased = None;
     if !merged.is_empty() {
@@ -4320,7 +4415,7 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
         && let Some(seen) = &left.seen
     {
         base = seen.clone();
-        rebased = repo.merge_base(&target, &head);
+        rebased = fork.clone();
     } else if sorted
         .kept
         .iter()
@@ -4332,14 +4427,27 @@ fn plan_push(repo: &Repo, input: &PlanInput) -> Result<Step> {
     {
         base = fork;
     } else if !repo.is_ancestor(&base, &head) {
-        rebased = repo.merge_base(&target, &head);
+        rebased = fork.clone();
+    }
+    // Once an open PR has the base among its commits, these start at the
+    // fork, wherever the target went since: GitHub shows them in the PR
+    // already, and adding to it changes nothing about that.
+    if merged.is_empty()
+        && let Some(fork) = &fork
+        && sorted
+            .kept
+            .iter()
+            .filter_map(|pr| pr.seen.as_ref())
+            .any(|seen| repo.is_ancestor(&base, seen))
+    {
+        base = fork.clone();
     }
     // A base that HEAD builds on but the target doesn't have anymore means
     // the branch moved under the session, e.g. it was force-pushed:
     // pushing would show the stale history's commits in the PR.
     let on_target = repo.is_ancestor(&base, &target);
     let stale = repo.is_ancestor(&base, &head) && !on_target && !repo.is_ancestor(&target, &base);
-    if stale || repo.merge_base(&target, &head).is_none() {
+    if stale || fork.is_none() {
         return Ok(Step::Ask {
             reason: format!(
                 "the commits don't build on {trunk}'s tip {}",
@@ -4719,9 +4827,11 @@ fn landed_note(session: &AgentSession, prs: &[AssociatedPr]) -> Option<String> {
         )),
         _ => None,
     };
-    // What a session that started from a PR hasn't touched yet is the
-    // start note's.
-    if prs.is_empty() || (session.pr.is_some() && !prs.iter().any(|pr| pr.opened || pr.pushed)) {
+    // What a session that started from a PR it still has hasn't touched yet
+    // is the start note's.
+    let started_on = |pr: &AssociatedPr| session.pr == Some(pr.number);
+    let untouched = !prs.iter().any(|pr| pr.opened || pr.pushed);
+    if prs.is_empty() || (untouched && prs.iter().any(started_on)) {
         return checkout;
     }
     let lines = prs
@@ -4832,8 +4942,7 @@ pub(crate) async fn session_pr(state: &Arc<State>, session: &AgentSession) -> Op
 }
 
 /// What `manage_prs` with the PRs `named` would do: the session's open
-/// PRs afterwards, bottom first, and which of them are new to it. The
-/// named PRs and the session's open ones have to make one contiguous
+/// PRs afterwards, bottom first. The named PRs and the session's open ones have to make one contiguous
 /// linear chain in their stack as Grenadine last synced it.
 pub(crate) fn plan_join(
     state: &Arc<State>,
@@ -4867,6 +4976,16 @@ pub(crate) fn plan_join(
     wanted.extend(named);
     let mut details: BTreeMap<u64, PrDetail> = BTreeMap::new();
     let mut unsynced = Vec::new();
+    let try_again = |unsynced: &[u64]| {
+        for &n in unsynced {
+            state.sync_once(key(n));
+        }
+        anyhow!(
+            "Grenadine hasn't synced {} yet as GitHub has it now; it started that, so try again \
+             in a minute",
+            list(unsynced)
+        )
+    };
     for &n in &wanted {
         match state.db.pr(&key(n))? {
             Some(d) => {
@@ -4878,13 +4997,14 @@ pub(crate) fn plan_join(
         }
     }
     if !unsynced.is_empty() {
-        for &n in &unsynced {
-            state.sync_once(key(n));
+        return Err(try_again(&unsynced));
+    }
+    for n in named {
+        match details[n].summary.state.as_str() {
+            "OPEN" => {}
+            "MERGED" => bail!("#{n} merged already, so it can't be changed; leave it out"),
+            _ => bail!("#{n} was closed, so it can't be changed; leave it out"),
         }
-        bail!(
-            "{} hasn't synced yet; Grenadine started syncing it, so try again in a minute",
-            list(&unsynced)
-        );
     }
     // The poll may not have seen a merge yet that a sync has.
     own.retain(|pr| {
@@ -4915,28 +5035,70 @@ pub(crate) fn plan_join(
         .filter_map(|n| details.get(n)?.stack.as_ref())
         .find(|s| members.iter().all(|n| s.prs.iter().any(|p| p.number == *n)));
     let ordered = match stack {
-        Some(stack) => chain(stack, &members).map_err(|e| outside(format!("{e:#}")))?,
-        None => match members[..] {
-            // A PR that isn't stacked may have no stack recorded.
-            [one] if details.get(&one).is_some_and(|d| d.summary.state == "OPEN") => vec![one],
-            [one] => bail!("#{one} isn't open"),
-            _ => {
-                return Err(outside(format!(
-                    "{} aren't all in one stack as Grenadine last synced it",
-                    list(&members)
-                )));
+        Some(stack) => {
+            // The PRs are open, so a stack that says otherwise is old.
+            let old: Vec<u64> = stack
+                .prs
+                .iter()
+                .filter(|p| members.contains(&p.number) && p.state != "OPEN")
+                .map(|p| p.number)
+                .collect();
+            if !old.is_empty() {
+                return Err(try_again(&old));
             }
-        },
+            chain(stack, &members).map_err(|e| outside(format!("{e:#}")))?
+        }
+        None => {
+            let missing: Vec<u64> = members
+                .iter()
+                .filter(|n| !details.contains_key(n))
+                .copied()
+                .collect();
+            if !missing.is_empty() {
+                return Err(try_again(&missing));
+            }
+            // The PRs may have been stacked after their stacks were last
+            // looked up, so their own branches decide.
+            let based: Vec<Based> = members
+                .iter()
+                .map(|n| Based {
+                    number: *n,
+                    branch: details[n].head_ref.clone(),
+                    base: details[n].base_ref.clone(),
+                })
+                .collect();
+            match <[Vec<u64>; 1]>::try_from(runs(&based)) {
+                Ok([one]) => one,
+                Err(_) => {
+                    return Err(outside(format!(
+                        "{} aren't all in one stack as Grenadine last synced it",
+                        list(&members)
+                    )));
+                }
+            }
+        }
     };
+    let recorded = state.db.known_prs(&session.id)?;
     ordered
         .into_iter()
         .map(|n| match own.iter().find(|p| p.number == n) {
             Some(p) => Ok(p.clone()),
-            None => Ok(AssociatedPr {
-                // One it opened without update_prs, e.g. with gh.
-                opened: session.pr != Some(n) && polled.iter().any(|p| p.key == key(n)),
-                ..synced_pr(&details[&n])?
-            }),
+            None => {
+                let pr = synced_pr(&details[&n])?;
+                Ok(match recorded.iter().find(|p| p.number == n) {
+                    // One it had until it merged or was closed.
+                    Some(had) => AssociatedPr {
+                        opened: had.opened,
+                        pushed: had.pushed,
+                        ..pr
+                    },
+                    // One it opened without update_prs, e.g. with gh.
+                    None => AssociatedPr {
+                        opened: session.pr != Some(n) && polled.iter().any(|p| p.key == key(n)),
+                        ..pr
+                    },
+                })
+            }
         })
         .collect()
 }
@@ -5062,8 +5224,8 @@ pub(crate) async fn join_prs(
 /// What a session started from a pull request is told about it: which
 /// commits are the PR's versus the session's own, that `@{u}` is the
 /// PR's target branch, how it changes the PR, and that `session_pr` says
-/// more. `prs` is what the session is associated with: with PRs stacked
-/// on this one among them, it hears about these too.
+/// more. `prs` is what the session is associated with: with others than
+/// this one among them, it hears about these too.
 fn pr_note(pr: &SessionPr, prs: &[AssociatedPr]) -> String {
     let Some(detail) = pr.detail.as_ref() else {
         return format!(
@@ -5078,10 +5240,8 @@ fn pr_note(pr: &SessionPr, prs: &[AssociatedPr]) -> String {
         detail.summary.title, detail.summary.url, detail.head_ref, detail.base_ref
     );
     let at = prs.iter().position(|p| p.number == n);
-    if let Some(at) = at
-        && at + 1 < prs.len()
-    {
-        return note + &stack_note(pr, &prs[at..]);
+    if at.is_some() && prs.len() > 1 {
+        return note + &stack_note(pr, prs) + &above_note(detail, prs);
     }
     if let Some(merge_base) = &pr.merge_base {
         note += &format!(
@@ -5094,6 +5254,18 @@ fn pr_note(pr: &SessionPr, prs: &[AssociatedPr]) -> String {
     note += " This branch's upstream is the pull request's target branch, so \
              `git merge-base @{u} HEAD` gives the PR's base. The grenadine MCP server's \
              session_pr tool gives these details and the PR's stack.";
+    let gone = match detail.summary.state.as_str() {
+        "MERGED" => Some("merged"),
+        "CLOSED" => Some("was closed"),
+        _ => None,
+    };
+    if let Some(gone) = gone {
+        return note
+            + &format!(
+                " #{n} {gone} since, so it can't be changed anymore. New work goes into another \
+                 pull request."
+            );
+    }
     note += &match at {
         Some(_) => format!(
             " To change #{n}, commit on top of its head and call the grenadine MCP server's \
@@ -5117,37 +5289,42 @@ fn pr_note(pr: &SessionPr, prs: &[AssociatedPr]) -> String {
              doesn't include."
         );
     }
-    match detail.stack.as_ref().map(|s| chain_above(s, n)) {
-        Some(Above::Fork { at, children }) => {
-            note += &format!(
-                " Open pull requests are stacked on #{n}, but the stack forks: {} are all \
-                 stacked on #{at}. So this session is associated with #{n} only. To work on the \
-                 pull requests above it too, call the grenadine MCP server's manage_prs tool with \
-                 the one chain of them this session should join.",
-                list(&children)
-            );
-        }
-        Some(Above::Linear(above)) if !above.is_empty() => {
-            note += &format!(
-                " The open pull requests {} are stacked on #{n}, and this session isn't \
-                 associated with them. To bring a change to #{n} into them too, join them first \
-                 with the grenadine MCP server's manage_prs tool.",
-                list(&above)
-            );
-        }
-        _ => {}
+    note + &above_note(detail, prs)
+}
+
+/// What a session started from the PR `detail` is told about open PRs
+/// stacked on its own, `prs`, that it isn't associated with.
+fn above_note(detail: &PrDetail, prs: &[AssociatedPr]) -> String {
+    let top = prs.last().map_or(detail.summary.key.number, |pr| pr.number);
+    match detail.stack.as_ref().map(|s| chain_above(s, top)) {
+        Some(Above::Fork { at, children }) => format!(
+            " Open pull requests are stacked on #{top}, but the stack forks: {} are all stacked \
+             on #{at}. So this session isn't associated with the ones above #{top}. To work on \
+             them too, call the grenadine MCP server's manage_prs tool with the one chain of them \
+             this session should join.",
+            list(&children)
+        ),
+        Some(Above::Linear(above)) if !above.is_empty() => format!(
+            " The open pull requests {} are stacked on #{top}, and this session isn't associated \
+             with them. To bring a change to #{top} into them too, join them first with the \
+             grenadine MCP server's manage_prs tool.",
+            list(&above)
+        ),
+        _ => String::new(),
     }
-    note
 }
 
 /// What a session associated with `stack`, its source PR (`pr`) and the
-/// PRs stacked on it, bottom first, is told about them: their branches
+/// PRs stacked with it, bottom first, is told about them: their branches
 /// and commits, and that each gets its own entry in `update_prs`.
 fn stack_note(pr: &SessionPr, stack: &[AssociatedPr]) -> String {
-    let mut below = pr.merge_base.clone();
+    let mut below: Option<String> = None;
     let lines = stack
         .iter()
         .map(|p| {
+            if p.number == pr.number && pr.merge_base.is_some() {
+                below = pr.merge_base.clone();
+            }
             let range = match (&below, &p.seen) {
                 (Some(from), Some(head)) => format!(", commits {from}..{head}"),
                 (None, Some(head)) => format!(", head {head}"),
@@ -5165,8 +5342,21 @@ fn stack_note(pr: &SessionPr, stack: &[AssociatedPr]) -> String {
         ),
         _ => format!("This worktree started at {}.", pr.base_sha),
     };
+    let opened: Vec<u64> = stack
+        .iter()
+        .filter(|p| p.opened)
+        .map(|p| p.number)
+        .collect();
+    let closes = match opened.is_empty() {
+        true => String::new(),
+        false => format!(
+            " That doesn't go for the ones this session opened, {}: leaving one of these out \
+             closes it and deletes its branch.",
+            list(&opened)
+        ),
+    };
     format!(
-        " Open pull requests are stacked on it, and this session is associated with it and them, \
+        " Open pull requests are stacked with it, and this session is associated with it and them, \
          bottom first, each on its own branch:\n{lines}\n{started} When the user says \"this \
          PR\", they mean #{}'s commits. {ADD_COMMITS} To change one that isn't the top one, check \
          out its head detached, commit there, and merge the result into each pull request above \
@@ -5176,7 +5366,7 @@ fn stack_note(pr: &SessionPr, stack: &[AssociatedPr]) -> String {
          each to its own branch. Other sessions may push to them too: a push that doesn't contain \
          the heads on GitHub is refused as a whole and says what to do. New commits can also go \
          into new pull requests stacked on the top one. Pull requests left out of `prs` stay open \
-         as they are, and this session is no longer associated with them. The grenadine MCP \
+         as they are, and this session is no longer associated with them.{closes} The grenadine MCP \
          server's session_pr tool gives these details and the PRs' stack.",
         pr.number,
         list(&numbers(stack))
@@ -8703,6 +8893,25 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             .unwrap();
     }
 
+    /// Records `landed` as an earlier landing that opened its PRs.
+    fn record_opened(state: &Arc<State>, id: &str, landed: &Landed) {
+        let session = state.db.agent(id).unwrap().unwrap();
+        let prs: Vec<AssociatedPr> = landed
+            .prs()
+            .into_iter()
+            .map(|pr| AssociatedPr {
+                number: pr.number,
+                url: pr.url,
+                branch: pr.branch,
+                opened: true,
+                pushed: true,
+                seen: None,
+            })
+            .collect();
+        state.db.associate_prs(id, &session.repo, 0, &prs).unwrap();
+        record_landed(state, id, landed).unwrap();
+    }
+
     /// Starts a session from PR `number`'s head and waits for its turn.
     async fn start_from_pr(state: &Arc<State>, prompt: &str, number: u64) -> AgentSession {
         let session = create(
@@ -9200,7 +9409,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
 
         let event = wrap(&state, id, WrapUpTarget::PullRequest).await;
         assert_eq!(event, AgentEventKind::Landed(pr));
@@ -9232,7 +9441,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
         send(
             &state,
             id,
@@ -9339,7 +9548,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: format!("https://github.com/owner/name/pull/{number}"),
             branch: format!("b{number}"),
         };
-        record_landed(&state, &session.id, &Landed::from_prs(vec![pr(24), pr(25)])).unwrap();
+        record_opened(&state, &session.id, &Landed::from_prs(vec![pr(24), pr(25)]));
         for number in [24, 25] {
             let key = PrKey {
                 repo: "owner/name".into(),
@@ -9379,7 +9588,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
         run(worktree, &["commit", "--amend", "-qm", "Amended b"]);
 
         let (landed, _) = land_now(
@@ -9430,7 +9639,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
         send(
             &state,
             id,
@@ -9491,7 +9700,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
         for prompt in ["commit c more", "commit d last"] {
             send(
                 &state,
@@ -9704,6 +9913,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
     struct Hub {
         upstream: PathBuf,
         prs: Arc<std::sync::Mutex<BTreeMap<u64, HubPr>>>,
+        /// Whether it doesn't say where PRs stand.
+        mute: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Hub {
@@ -9714,6 +9925,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             let hub = Hub {
                 upstream: fx.upstream.clone(),
                 prs: Arc::default(),
+                mute: Arc::default(),
             };
             let (graphql, pulls) = (hub.clone(), hub.clone());
             let app = Router::new()
@@ -9770,7 +9982,27 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             }
             let mut data = serde_json::json!({});
             if let Some(n) = vars["number"].as_u64() {
-                data["repository"]["pullRequest"]["id"] = n.to_string().into();
+                let pr = prs.get(&n);
+                data["repository"]["pullRequest"] = serde_json::json!({
+                    "id": n.to_string(),
+                    "title": pr.map(|pr| &pr.title),
+                    "body": pr.map(|pr| &pr.body),
+                });
+            }
+            for i in 0.. {
+                let Some(branch) = vars[format!("r{i}")].as_str() else {
+                    break;
+                };
+                assert!(query.contains("baseRefName: $r0"), "{query}");
+                let on: Vec<Value> = prs
+                    .iter()
+                    .filter(|(_, pr)| pr.base == branch && pr.state != "CLOSED")
+                    .map(|(n, pr)| serde_json::json!({"number": n, "state": pr.state}))
+                    .collect();
+                data["repository"][format!("p{i}")]["nodes"] = on.into();
+            }
+            if self.mute.load(std::sync::atomic::Ordering::Relaxed) {
+                return serde_json::json!({"data": data});
             }
             for i in 0.. {
                 let Some(n) = vars[format!("x{i}")].as_u64() else {
@@ -10230,7 +10462,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             branch: branch.into(),
         };
         let landed = Landed::from_prs(vec![theirs(41, "pr-b"), theirs(42, "pr-c")]);
-        record_landed(&state, &other.id, &landed).unwrap();
+        record_opened(&state, &other.id, &landed);
 
         let err = plan_join(&state, &session, &[42]).unwrap_err();
         assert!(format!("{err:#}").contains("contiguous"), "{err:#}");
@@ -10281,7 +10513,10 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert!(text.contains("handoff"), "{text}");
         assert!(text.contains("#40, #41, #42"), "{text}");
         let err = plan_join(&state, &session, &[99]).unwrap_err();
-        assert!(format!("{err:#}").contains("hasn't synced yet"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("hasn't synced #99 yet"),
+            "{err:#}"
+        );
         assert_eq!(associated(&state, &session.id), [40, 41, 42]);
     }
 
@@ -10384,6 +10619,356 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             .unwrap();
         assert_eq!(hub.pr(42).state, "CLOSED");
         assert!(associated(&state, id).is_empty());
+        // That landed nothing, so the session still shows what it did land.
+        let landed = state.db.agent(id).unwrap().unwrap().landed.unwrap();
+        assert_eq!(landed.prs()[0].number, 42);
+    }
+
+    /// A session started from a PR goes on pushing to it after the PR's
+    /// base branch moved, whether that's the trunk or the PR below, and
+    /// also once that PR was squash-merged (AGENT-STACK-PUSH-1).
+    #[tokio::test]
+    async fn a_moved_base_branch_doesnt_stop_later_pushes() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+
+        // The trunk moves below #40.
+        let session = start_from_pr(&state, "look around", 40).await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        let c = commit(tree, "w1", "1\n");
+        let stack = |c: &str| {
+            [
+                (heads[&40].clone(), 40),
+                (heads[&41].clone(), 41),
+                (c.to_owned(), 42),
+            ]
+        };
+        let push = async |c: &str| {
+            let prs = stack(c);
+            let prs: Vec<(&str, u64)> = prs.iter().map(|(c, n)| (c.as_str(), *n)).collect();
+            update(&state, id, &prs, &[]).await.unwrap();
+            assert_eq!(hub.tip("pr-c"), c);
+        };
+        push(&c).await;
+        // Without that the whole stack can be pushed again too.
+        push(&commit(tree, "w2", "1\n")).await;
+        let trunk = commit(&fx.upstream, "m", "1\n");
+        push(&commit(tree, "w3", "1\n")).await;
+        // Merging the trunk in is fine, and so is what comes after it.
+        run(
+            tree,
+            &["fetch", "-q", "https://github.com/owner/name.git", "main"],
+        );
+        push(&merge(tree, &trunk)).await;
+        commit(&fx.upstream, "m", "2\n");
+        push(&commit(tree, "w4", "1\n")).await;
+
+        // #41's branch moves below #42.
+        let top = hub.tip("pr-c");
+        store_pr_on(&state, &fx, 42, "pr-c", "pr-b", &top, None);
+        let session = start_from_pr(&state, "look around", 42).await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        let first = commit(tree, "x1", "1\n");
+        update(&state, id, &[(&first, 42)], &[]).await.unwrap();
+        hub.push("pr-b", "q");
+        let second = commit(tree, "x2", "1\n");
+        update(&state, id, &[(&second, 42)], &[]).await.unwrap();
+        assert_eq!(hub.tip("pr-c"), second);
+
+        // The session leaves #42 for a PR on it, and #42 is squash-merged.
+        let new = commit(tree, "n1", "1\n");
+        let request = PrsRequest {
+            prs: Some(vec![entry(&new, None)]),
+            ..PrsRequest::default()
+        };
+        let landing = begin_landing(&state, id).unwrap();
+        land_now(&state, id, WrapUpTarget::PullRequest, request, &landing)
+            .await
+            .unwrap();
+        drop(landing);
+        assert_eq!(associated(&state, id), [43]);
+        run(&fx.upstream, &["merge", "-q", "--squash", "pr-c"]);
+        run(&fx.upstream, &["commit", "-qm", "squashed"]);
+        hub.edit(42, |pr| pr.state = "MERGED");
+        hub.edit(43, |pr| pr.base = "main".into());
+        let newer = commit(tree, "n2", "1\n");
+        update(&state, id, &[(&newer, 43)], &[]).await.unwrap();
+        assert_eq!(hub.tip(&hub.pr(43).branch), newer);
+    }
+
+    /// A new PR still isn't opened on a history that its base branch
+    /// doesn't have anymore: it would show the replaced commits.
+    #[tokio::test]
+    async fn a_new_pr_on_a_rewritten_branch_asks_for_a_rebase() {
+        use crate::git::tests::commit;
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+        let session = start_from_pr(&state, "look around", 42).await;
+        let new = commit(Path::new(&session.worktree), "n", "1\n");
+        let onto = hub.rewrite("pr-c", "theirs");
+        let request = PrsRequest {
+            prs: Some(vec![entry(&new, None)]),
+            ..PrsRequest::default()
+        };
+        let landing = begin_landing(&state, &session.id).unwrap();
+        let target = WrapUpTarget::PullRequest;
+        let err = land_now(&state, &session.id, target, request, &landing)
+            .await
+            .unwrap_err();
+        let command = format!("git rebase --onto {onto} {}", heads[&42]);
+        assert!(format!("{err:#}").contains(&command), "{err:#}");
+    }
+
+    /// A session with `n` new PRs on #42, which it left, and its commits.
+    async fn with_new_prs(state: &Arc<State>, n: usize) -> (AgentSession, Vec<String>) {
+        use crate::git::tests::commit;
+        let session = start_from_pr(state, "look around", 42).await;
+        let commits: Vec<String> = (0..n)
+            .map(|i| commit(Path::new(&session.worktree), &format!("n{i}"), "1\n"))
+            .collect();
+        let request = PrsRequest {
+            prs: Some(commits.iter().map(|c| entry(c, None)).collect()),
+            ..PrsRequest::default()
+        };
+        let landing = begin_landing(state, &session.id).unwrap();
+        let target = WrapUpTarget::PullRequest;
+        land_now(state, &session.id, target, request, &landing)
+            .await
+            .unwrap();
+        (session, commits)
+    }
+
+    /// The branch of a PR that's closed stays while someone else's PR is
+    /// stacked on it, also one the last sync doesn't know, and when
+    /// someone else pushed to it (AGENT-STACK-LEAVE-1).
+    #[tokio::test]
+    async fn a_closed_prs_branch_stays_while_others_need_it() {
+        use crate::git::tests::run;
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, _) = hub_chain(&fx, dir.path()).await;
+        let (session, commits) = with_new_prs(&state, 3).await;
+        let (id, tree) = (&session.id, Path::new(&session.worktree));
+        assert_eq!(associated(&state, id), [43, 44, 45]);
+        let branches = [44, 45].map(|n| hub.pr(n).branch);
+        run(&fx.upstream, &["branch", "theirs", &branches[0]]);
+        hub.add(50, "theirs", &branches[0]);
+        let theirs = hub.push(&branches[1], "q");
+
+        run(tree, &["reset", "-q", "--hard", &commits[0]]);
+        let (_, notes) = update(&state, id, &[(&commits[0], 43)], &[]).await.unwrap();
+        assert_eq!([44, 45].map(|n| hub.pr(n).state), ["CLOSED", "CLOSED"]);
+        assert_eq!(hub.tip(&branches[0]), commits[1]);
+        assert_eq!(hub.tip(&branches[1]), theirs);
+        let noted = |text: &str| notes.iter().any(|n| n.contains(text));
+        assert!(noted("which #50 is stacked on"), "{notes:?}");
+        assert!(noted("Kept #45's branch"), "{notes:?}");
+        assert!(noted(&theirs), "{notes:?}");
+        assert_eq!(hub.pr(50).state, "OPEN");
+    }
+
+    /// A call that only closes PRs has to name each one the session
+    /// opened, but may leave the others.
+    #[tokio::test]
+    async fn closing_only_names_every_pr_it_closes() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, _) = hub_chain(&fx, dir.path()).await;
+        let (session, _) = with_new_prs(&state, 2).await;
+        let id = &session.id;
+        let err = update(&state, id, &[], &[43, 43]).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("#44, which this session opened, would be closed"),
+            "{err:#}"
+        );
+        assert_eq!([43, 44].map(|n| hub.pr(n).state), ["OPEN", "OPEN"]);
+        update(&state, id, &[], &[43, 44]).await.unwrap();
+        assert_eq!([43, 44].map(|n| hub.pr(n).state), ["CLOSED", "CLOSED"]);
+
+        let session = start_from_pr(&state, "look around", 41).await;
+        update(&state, &session.id, &[], &[42]).await.unwrap();
+        assert_eq!([41, 42].map(|n| hub.pr(n).state), ["OPEN", "CLOSED"]);
+        assert!(associated(&state, &session.id).is_empty());
+    }
+
+    /// A call that only closes PRs doesn't hide a merge: the next push
+    /// still has the agent follow it.
+    #[tokio::test]
+    async fn closing_only_leaves_a_merge_to_the_next_push() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, _) = hub_chain(&fx, dir.path()).await;
+        let session = start_from_pr(&state, "look around", 40).await;
+        let id = &session.id;
+        run(&fx.upstream, &["merge", "-q", "--squash", "pr-a"]);
+        run(&fx.upstream, &["commit", "-qm", "squashed"]);
+        hub.edit(40, |pr| pr.state = "MERGED");
+        update(&state, id, &[], &[41, 42]).await.unwrap();
+        assert_eq!(associated(&state, id), [40]);
+
+        commit(Path::new(&session.worktree), "w", "1\n");
+        let landing = begin_landing(&state, id).unwrap();
+        let target = WrapUpTarget::PullRequest;
+        let err = land_now(&state, id, target, PrsRequest::default(), &landing)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("#40 merged into main"),
+            "{err:#}"
+        );
+    }
+
+    /// A PR that was closed and reopened is joined again as what it was to
+    /// the session: only one it opened counts as opened by it.
+    #[tokio::test]
+    async fn joining_a_reopened_pr_keeps_who_opened_it() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = hub_chain(&fx, dir.path()).await;
+        let session = start(&state, "look around").await;
+        let id = &session.id;
+        for opened in [false, true] {
+            let prs = plan_join(&state, &session, &[42]).unwrap();
+            join_prs(&state, &session, prs, &[42]).await.unwrap();
+            let mut prs = state.db.associated_prs(id).unwrap();
+            prs[0].opened = opened;
+            state.db.associate_prs(id, "owner/name", 0, &prs).unwrap();
+            state.db.retire_prs(id, "owner/name", &[42]).unwrap();
+            assert!(associated(&state, id).is_empty());
+            let prs = plan_join(&state, &session, &[42]).unwrap();
+            assert_eq!((prs[0].number, prs[0].opened), (42, opened));
+        }
+    }
+
+    /// Only PRs that are known not to be one chain are left to another
+    /// session. One that isn't open says so, one that isn't synced is to
+    /// be tried again, and PRs stacked since their stacks were looked up
+    /// are joined.
+    #[tokio::test]
+    async fn manage_prs_offers_a_handoff_only_for_another_chain() {
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, heads) = hub_chain(&fx, dir.path()).await;
+        for (number, branch, _, base) in CHAIN {
+            let head = &heads[&number];
+            let alone = open_stack(&[(number, None, head)]);
+            store_pr_on(&state, &fx, number, branch, base, head, Some(&alone));
+        }
+        let session = start_from_pr(&state, "look around", 40).await;
+        assert_eq!(associated(&state, &session.id), [40]);
+        let prs = plan_join(&state, &session, &[42, 41]).unwrap();
+        assert_eq!(numbers(&prs), [40, 41, 42]);
+
+        // One it just opened isn't synced yet.
+        let opened = AssociatedPr {
+            number: 60,
+            opened: true,
+            ..prs[0].clone()
+        };
+        state
+            .db
+            .associate_prs(&session.id, "owner/name", 1, &[opened])
+            .unwrap();
+        let text = format!("{:#}", plan_join(&state, &session, &[41]).unwrap_err());
+        assert!(text.contains("hasn't synced #60 yet"), "{text}");
+        assert!(!text.contains("handoff"), "{text}");
+        state
+            .db
+            .dissociate_prs(&session.id, "owner/name", &[60])
+            .unwrap();
+
+        // The stack knows #41 as closed, but it's open again.
+        let mut old = chain_stack(&heads);
+        old.prs[1].state = "CLOSED".into();
+        store_chain(&state, &fx, &heads, &CHAIN, &old);
+        let text = format!("{:#}", plan_join(&state, &session, &[41]).unwrap_err());
+        assert!(text.contains("hasn't synced #41 yet"), "{text}");
+        assert!(!text.contains("handoff"), "{text}");
+    }
+
+    /// A PR above the starting one without a usable head doesn't cost the
+    /// session the starting one.
+    #[tokio::test]
+    async fn a_pr_above_without_a_head_leaves_the_starting_one() {
+        let state = crate::sync::test_state();
+        let (seven, eight) = ("7".repeat(40), "8".repeat(40));
+        let stack = open_stack(&[(7, None, &seven), (8, Some(7), &eight)]);
+        store_pr_meta(&state, 7, &[pr_version(1, &seven, None)], Some(&stack));
+        let gone = Version {
+            missing: true,
+            ..pr_version(1, &eight, None)
+        };
+        store_pr_meta(&state, 8, &[gone], Some(&stack));
+        let session = pr_session(7, "", SessionKind::Interactive);
+        state.db.create_agent(&session).unwrap();
+        associate_on_start(&state, &session).unwrap();
+        assert_eq!(associated(&state, &session.id), [7]);
+    }
+
+    /// The start note covers what the session's PRs became: ones it opened
+    /// or joined, and a starting PR that's done with.
+    #[tokio::test]
+    async fn the_pr_note_follows_the_sessions_prs() {
+        let state = crate::sync::test_state();
+        let head = |n: u64| n.to_string().repeat(40);
+        let stack = open_stack(&[
+            (6, None, &head(6)),
+            (7, Some(6), &head(7)),
+            (8, Some(7), &head(8)),
+        ]);
+        let version = pr_version(1, &head(7), Some(&head(5)));
+        store_pr_meta(&state, 7, &[version], Some(&stack));
+        let pr = |number: u64, opened| AssociatedPr {
+            number,
+            url: "u".into(),
+            branch: format!("b{number}"),
+            opened,
+            pushed: false,
+            seen: Some(head(number)),
+        };
+        let session = pr_session(7, &head(7), SessionKind::Interactive);
+        let mut ctx = session_pr(&state, &session).await.unwrap();
+
+        // It opened #8.
+        let note = pr_note(&ctx, &[pr(7, false), pr(8, true)]);
+        assert!(
+            note.contains("this session opened, #8: leaving one of these out closes it"),
+            "{note}"
+        );
+        // It joined #6, and #8 isn't its own.
+        let note = pr_note(&ctx, &[pr(6, false), pr(7, false)]);
+        assert!(note.contains("(#6, #7)"), "{note}");
+        assert!(
+            note.contains(&format!("#6 u on branch `b6`, head {}", head(6))),
+            "{note}"
+        );
+        assert!(
+            note.contains(&format!("commits {}..{}", head(5), head(7))),
+            "{note}"
+        );
+        assert!(
+            note.contains("pull requests #8 are stacked on #7"),
+            "{note}"
+        );
+        assert!(!note.contains("closes it"), "{note}");
+
+        // It's done with #7 but still has #8.
+        for (gone, text) in [
+            ("MERGED", "#7 merged since"),
+            ("CLOSED", "#7 was closed since"),
+        ] {
+            ctx.detail.as_mut().unwrap().summary.state = gone.into();
+            let prs = [pr(8, false)];
+            let note = pr_note(&ctx, &prs);
+            assert!(note.contains(text), "{note}");
+            assert!(!note.contains("manage_prs"), "{note}");
+            let landed = landed_note(&session, &prs).unwrap();
+            assert!(landed.contains("- #8 u"), "{landed}");
+        }
     }
 
     /// A chain that someone else's retarget or close broke is refused with
@@ -10725,42 +11310,110 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         assert_eq!((card, requests(&state, id).len()), (None, asked));
     }
 
-    /// A PR that moves while the card is open isn't pushed over.
-    #[tokio::test]
-    async fn a_pr_that_moves_while_the_user_is_asked_is_refused() {
-        use crate::git::tests::commit;
-        let fx = crate::git::tests::fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let (state, hub, _) = hub_chain(&fx, dir.path()).await;
-        let session = start_from_pr(&state, "look around", 42).await;
-        let mine = commit(Path::new(&session.worktree), "w", "1\n");
+    /// Calls `update_prs` with `prs`, makes `change` while its card waits,
+    /// allows it, and returns why it was refused.
+    async fn refused_after(
+        state: &Arc<State>,
+        id: &str,
+        prs: Vec<PrSpec>,
+        change: impl FnOnce(),
+    ) -> String {
+        let card = uuid();
         let request = PrsRequest {
-            prs: Some(vec![entry(&mine, 42)]),
+            prs: Some(prs),
             close: Vec::new(),
-            tool_use: Some("card".into()),
+            tool_use: Some(card.clone()),
         };
         let call = tokio::spawn({
-            let (state, id) = (state.clone(), session.id.clone());
+            let (state, id) = (state.clone(), id.to_owned());
             async move {
                 let landing = begin_landing(&state, &id).unwrap();
                 land_now(&state, &id, WrapUpTarget::PullRequest, request, &landing).await
             }
         });
         for _ in 0..1500 {
-            if !requests(&state, &session.id).is_empty() {
+            if requests(state, id).iter().any(|r| r.0 == card) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let theirs = hub.push("pr-c", "q");
+        change();
         let decision = Decision {
             allow: true,
             ..Decision::default()
         };
-        assert!(approve(&state, &session.id, "card", decision).unwrap());
-        let text = format!("{:#}", call.await.unwrap().unwrap_err());
+        assert!(approve(state, id, &card, decision).unwrap());
+        format!("{:#}", call.await.unwrap().unwrap_err())
+    }
+
+    /// A PR that moves while the card is open isn't pushed over, and a
+    /// title or description that someone edits meanwhile isn't replaced.
+    /// GitHub not answering isn't taken for a change of the PRs
+    /// (AGENT-STACK-APPROVE-2).
+    #[tokio::test]
+    async fn what_changes_while_the_user_is_asked_is_refused() {
+        use crate::git::tests::commit;
+        use std::sync::atomic::Ordering;
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, heads) = hub_chain(&fx, dir.path()).await;
+        let session = start_from_pr(&state, "look around", 42).await;
+        let id = &session.id;
+        let mine = commit(Path::new(&session.worktree), "w", "1\n");
+        let prs = || vec![entry(&mine, 42)];
+
+        let text = refused_after(&state, id, prs(), || {
+            hub.mute.store(true, Ordering::Relaxed);
+        })
+        .await;
+        hub.mute.store(false, Ordering::Relaxed);
+        assert!(text.contains("GitHub didn't say where #42 stood"), "{text}");
+        assert!(!text.contains("retargeted"), "{text}");
+
+        let text = refused_after(&state, id, prs(), || {
+            hub.edit(42, |pr| pr.base = "main".into());
+        })
+        .await;
+        hub.edit(42, |pr| pr.base = "pr-b".into());
+        assert!(text.contains("closed or retargeted"), "{text}");
+
+        let described = || {
+            let mut prs = prs();
+            prs[0].description = Some("Mine.".into());
+            prs
+        };
+        let text = refused_after(&state, id, described(), || {
+            hub.edit(42, |pr| pr.body = "Theirs.".into());
+        })
+        .await;
+        assert!(text.contains("the description of #42 changed"), "{text}");
+        assert_eq!(hub.pr(42).body, "Theirs.");
+        assert_eq!(hub.tip("pr-c"), heads[&42]);
+
+        let theirs = hub.push("pr-c", "q");
+        let text = refused(&state, id, &[(&mine, 42)]).await;
         assert!(text.contains(&format!("#42 is at {theirs} now")), "{text}");
-        assert_eq!(hub.tip("pr-c"), theirs);
+        let merged = merge(Path::new(&session.worktree), &theirs);
+        let mut again = String::new();
+        let text = refused_after(&state, id, vec![entry(&merged, 42)], || {
+            again = hub.push("pr-c", "r");
+        })
+        .await;
+        assert!(text.contains(&format!("#42 is at {again} now")), "{text}");
+        assert_eq!(hub.tip("pr-c"), again);
+
+        // An edit of the title doesn't stop a new description.
+        let merged = merge(Path::new(&session.worktree), &again);
+        let mut spec = entry(&merged, 42);
+        spec.description = Some("Mine.".into());
+        hub.edit(42, |pr| pr.title = "Theirs".into());
+        let (card, result) = update_asking(&state, id, vec![spec], &[], true).await;
+        assert!(card.is_some());
+        result.unwrap();
+        assert_eq!(
+            (hub.pr(42).title.as_str(), hub.pr(42).body.as_str()),
+            ("Theirs", "Mine.")
+        );
     }
 
     /// "Never ask" lets such a push through, which the transcript still
@@ -11034,9 +11687,9 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let pr = |number| LandedPr {
             number,
             url: format!("https://github.com/owner/name/pull/{number}"),
-            branch: String::new(),
+            branch: format!("b{number}"),
         };
-        record_landed(&state, &session.id, &Landed::from_prs(vec![pr(24), pr(25)])).unwrap();
+        record_opened(&state, &session.id, &Landed::from_prs(vec![pr(24), pr(25)]));
 
         let err = land_now(
             &state,
@@ -11072,7 +11725,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &pr).unwrap();
+        record_opened(&state, id, &pr);
         send(
             &state,
             id,
@@ -11664,7 +12317,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
             url: "https://github.com/owner/name/pull/24".into(),
             branch: session.branch.clone(),
         };
-        record_landed(&state, id, &landed).unwrap();
+        record_opened(&state, id, &landed);
         send(
             &state,
             id,
