@@ -14,13 +14,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use futures::Stream;
 use grenadine_core::api::{
-    AgentBackendInfo, AgentEvent, AgentMessage, AgentSession, AgentStatus, AnswerHandoff, Approval,
-    AutoMerge, AutoReviewDetail, AutoReviewEntry, BlobsRequest, BlobsResponse, Changes,
-    CleanupState, DictationInfo, EditPr, Enqueue, GENERAL, GlobalSettings, InboxEdit, InboxWithPrs,
-    MERGE_POLL_LIMIT, MergeMethod, MergeProgress, MergeRequest, MergeStatus, Merged, NewAgent,
-    NewCleanupSession, NewComment, NewReply, NewThread, PING, PermissionMode, PrAgentDots,
-    PrDetail, PrKey, PrMissing, RepoSettings, ReviewerCandidates, ReviewerChange, ServerEvent,
-    Side, SubmitReview, WorktreeChanges, WrapUp, WriteHandoff, submit_blocker,
+    AgentBackendInfo, AgentEvent, AgentEventKind, AgentMessage, AgentSession, AgentStatus,
+    AnswerHandoff, Approval, AutoMerge, AutoReviewDetail, AutoReviewEntry, BlobsRequest,
+    BlobsResponse, Changes, CleanupState, DictationInfo, EditPr, Enqueue, GENERAL, GlobalSettings,
+    InboxEdit, InboxWithPrs, MERGE_POLL_LIMIT, MergeMethod, MergeProgress, MergeRequest,
+    MergeStatus, Merged, NewAgent, NewCleanupSession, NewComment, NewReply, NewThread, PING,
+    PermissionMode, PrAgentDots, PrDetail, PrKey, PrMissing, RepoSettings, ReviewerCandidates,
+    ReviewerChange, ServerEvent, Side, SubmitReview, WorktreeChanges, WrapUp, WriteHandoff,
+    submit_blocker,
 };
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -2111,13 +2112,19 @@ async fn approve(
 fn agent_event_stream(state: &State, id: &str) -> ApiResult<impl Stream<Item = String> + use<>> {
     // Subscribe first so that nothing falls between the stored events and
     // the live ones; live events that were stored already are skipped.
-    let live = state.agents.subscribe(id);
+    let (live, follow_ups) = state.agents.subscribe(id);
     let past = state.db.agent_events(id)?;
     let last = past.last().and_then(|e| e.seq).unwrap_or(0);
     let live = BroadcastStream::new(live)
         .map_while(Result::ok)
         .filter(move |e: &AgentEvent| e.seq.is_none_or(|s| s > last));
+    let follow_ups = AgentEvent {
+        seq: None,
+        at: None,
+        kind: AgentEventKind::FollowUps(follow_ups),
+    };
     let events = tokio_stream::iter(past)
+        .chain(tokio_stream::once(follow_ups))
         .chain(live)
         .filter_map(|e| serde_json::to_string(&e).ok());
     Ok(futures::StreamExt::take_until(
@@ -2453,6 +2460,12 @@ pub(crate) mod tests {
         };
         let stored = event().await;
         assert_eq!((stored.seq, stored.kind), (Some(1), text("stored")));
+        // Then what becomes of the user's prompts as of now.
+        let follow_ups = event().await;
+        assert_eq!(
+            (follow_ups.seq, follow_ups.kind),
+            (None, AgentEventKind::FollowUps(Default::default()))
+        );
         agent::emit(&state, &id, text("live")).unwrap();
         let live = event().await;
         assert_eq!((live.seq, live.kind), (Some(2), text("live")));

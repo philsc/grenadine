@@ -3665,3 +3665,13 @@ dialog.settings-dialog::backdrop {
 .turn-hint .turn-prompt {
   border: 1px dashed var(--border);
 }
+/* In the footer, which sticks to the bottom: a long queue scrolls instead
+   of covering the transcript. */
+.queued-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 25vh;
+  margin-bottom: 6px;
+  overflow-y: auto;
+}

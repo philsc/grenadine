@@ -1793,16 +1793,6 @@ impl AgentBackend {
         }
     }
 
-    /// Whether a prompt can go into a running turn as a hint, which
-    /// Claude Code takes at its next step. ACP, which Devin and
-    /// Antigravity speak, can't take one.
-    pub fn takes_hints(self) -> bool {
-        match self {
-            AgentBackend::Claude => true,
-            AgentBackend::Devin | AgentBackend::Antigravity => false,
-        }
-    }
-
     /// The unit the backend reports costs in.
     pub fn cost_unit(self) -> CostUnit {
         match self {
@@ -2552,6 +2542,32 @@ pub enum AgentEventKind {
     /// with this mode, unless the user picks another one after it or it's
     /// one that `AgentBackend::only_user_picks`.
     ModeChanged(PermissionMode),
+    /// What becomes of a prompt sent now changed. Never stored; a page
+    /// gets the current state when it connects.
+    FollowUps(FollowUps),
+}
+
+/// What becomes of the prompts the user sends to a session while it works.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUps {
+    /// Whether a prompt goes into the running turn as a hint. Otherwise
+    /// it's queued as a turn of its own.
+    pub takes_hints: bool,
+    /// The user's prompts waiting for their turn, the next one first.
+    pub queued: Vec<QueuedPrompt>,
+}
+
+/// A prompt of the user's that waits for its turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub prompt: String,
+    /// The images sent with it, by their names under
+    /// `/api/agents/{id}/images/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// The files sent with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// How a task that a tool call started went.
@@ -2584,6 +2600,7 @@ impl AgentEventKind {
                 | AgentEventKind::ThinkingDelta(_)
                 | AgentEventKind::Usage { .. }
                 | AgentEventKind::Model(_)
+                | AgentEventKind::FollowUps(_)
         )
     }
 
