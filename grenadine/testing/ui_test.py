@@ -10601,6 +10601,27 @@ class AgentTest(ServerTestCase):
             f"Leave it with {short}"
         )
 
+    def test_a_reference_names_a_terminal_only_session_as_its_row(self) -> None:
+        self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
+        self.page.get_by_role("button", name="Terminal only").click()
+        # Text typed before the session's page has loaded is lost when the
+        # page replaces its box.
+        expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        other = self.page.url.split("/")[-1]
+        self.page.get_by_label("Follow-up").fill("look at the logs")
+        row = self.page.locator(f".agent-item[href='#/agents/{other}'] .agent-title")
+        expect(row).to_have_text("look at the logs")
+
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Permissions").select_option(label="Ask for everything")
+        self.page.get_by_label("Prompt").fill(f"refer to {other}")
+        self.page.get_by_role("button", name="Start").click()
+        link = self.page.locator(
+            f'.transcript .turn-text a.session-link[href="#/agents/{other}"]'
+        )
+        expect(link.first).to_have_attribute("title", "look at the logs")
+
     def test_half_answered_question_survives_leaving_the_session(self) -> None:
         self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
         self.page.get_by_label("Permissions").select_option(label="Ask for everything")

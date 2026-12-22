@@ -169,7 +169,7 @@ fn session_refs(own: String) -> Memo<Vec<SessionRef>> {
             .map(|s| SessionRef {
                 hash: session_hash(&s.id, s.kind),
                 own: s.id == own,
-                title: s.summary.unwrap_or(s.title),
+                title: session_name(&s),
                 id: s.id,
             })
             .collect(),
@@ -1847,8 +1847,9 @@ fn unsent_line(session: &AgentSession) -> Option<String> {
         })
 }
 
-/// What `session` is called wherever it's shown: its summary, else its
-/// title. A terminal-only session that no prompt has named yet is named
+/// What `session` is called wherever it's shown, except on the debug page,
+/// which has its own copy of the rule for its usage rows: its summary, else
+/// its title. A terminal-only session that no prompt has named yet is named
 /// after the one being written in it, as a draft is.
 pub(crate) fn session_name(session: &AgentSession) -> String {
     unnamed_line(session)
