@@ -633,10 +633,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration::AssociatePrs,
     Migration::Sql(
         r#"
-    -- The branch the session's PRs last went into and the PR whose head
-    -- it is, if any, see PrBase.
+    -- The branch the session's PRs last went into, the PR whose head it
+    -- is, if any, and the last commit of it they had, see PrBase.
     ALTER TABLE agents ADD COLUMN pr_base_branch TEXT;
     ALTER TABLE agents ADD COLUMN pr_base_number INTEGER;
+    ALTER TABLE agents ADD COLUMN pr_base_sha TEXT;
 "#,
     ),
 ];
@@ -1014,12 +1015,14 @@ pub struct AssociatedPr {
     pub seen: Option<String>,
 }
 
-/// The branch a session's bottom PR goes into, and the PR it's the head
-/// of, if it's known to be one's.
+/// The branch a session's bottom PR goes into.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrBase {
     pub branch: String,
+    /// The PR it's the head of, if it's known to be one's.
     pub number: Option<u64>,
+    /// The last of its commits that the session's work had.
+    pub sha: Option<String>,
 }
 
 fn kind_str(k: VersionKind) -> &'static str {
@@ -2358,12 +2361,14 @@ impl Db {
     }
 
     /// The PRs that sessions opened that a poll should look up: the open
-    /// ones, and ones no poll has titled yet.
+    /// ones, ones no poll has titled yet, and closed ones that a session is
+    /// still associated with, since they may be reopened.
     pub fn agent_prs_to_refresh(&self) -> Result<Vec<PrKey>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT repo, number FROM agent_prs
-             WHERE state = 'OPEN' OR title IS NULL ORDER BY repo, number",
+             WHERE state = 'OPEN' OR title IS NULL OR (pushable = 1 AND state = 'CLOSED')
+             ORDER BY repo, number",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(PrKey {
@@ -2428,28 +2433,36 @@ impl Db {
     }
 
     /// Where the PRs of session `id` went at the last `update_prs`, for a
-    /// new one once it has no open ones; `None` before the first.
+    /// new one once it has no open ones; `None` when it hasn't pushed since
+    /// it was associated with its PRs, whose own base counts then.
     pub fn agent_pr_base(&self, id: &str) -> Result<Option<PrBase>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT pr_base_branch, pr_base_number FROM agents
+                "SELECT pr_base_branch, pr_base_number, pr_base_sha FROM agents
                  WHERE id = ? AND pr_base_branch IS NOT NULL",
                 [id],
                 |r| {
                     Ok(PrBase {
                         branch: r.get(0)?,
                         number: r.get(1)?,
+                        sha: r.get(2)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    pub fn set_agent_pr_base(&self, id: &str, base: &PrBase) -> Result<()> {
+    pub fn set_agent_pr_base(&self, id: &str, base: Option<&PrBase>) -> Result<()> {
         self.conn().execute(
-            "UPDATE agents SET pr_base_branch = ?, pr_base_number = ? WHERE id = ?",
-            params![base.branch, base.number, id],
+            "UPDATE agents SET pr_base_branch = ?, pr_base_number = ?, pr_base_sha = ?
+             WHERE id = ?",
+            params![
+                base.map(|b| &b.branch),
+                base.and_then(|b| b.number),
+                base.and_then(|b| b.sha.as_ref()),
+                id
+            ],
         )?;
         Ok(())
     }
@@ -4805,6 +4818,50 @@ mod tests {
             db.agent("b").unwrap().unwrap().handed_off_from.as_deref(),
             Some("a")
         );
+    }
+
+    /// A closed PR is looked up again, in case it's reopened, until the
+    /// session is done with it.
+    #[test]
+    fn refreshes_closed_prs_still_associated() {
+        let db = Db::in_memory();
+        db.create_agent(&AgentSession {
+            pr: None,
+            ..agent("a", AgentStatus::Idle)
+        })
+        .unwrap();
+        let pr = AssociatedPr {
+            number: 1,
+            url: "u".into(),
+            branch: "b".into(),
+            opened: true,
+            pushed: true,
+            seen: None,
+        };
+        db.associate_prs("a", "o/n", 0, &[pr]).unwrap();
+        let key = PrKey {
+            repo: "o/n".into(),
+            number: 1,
+        };
+        let poll = |state: &str| {
+            let status = crate::github::PrStatus {
+                state: state.into(),
+                queued: false,
+                conflicting: None,
+                title: "t".into(),
+                base_ref: "main".into(),
+                head_oid: "h".into(),
+                ci: None,
+            };
+            db.set_agent_pr_state(&key, &status).unwrap();
+            db.agent_prs_to_refresh().unwrap().len()
+        };
+        assert_eq!(poll("CLOSED"), 1);
+        assert_eq!(poll("OPEN"), 1);
+        assert_eq!(poll("MERGED"), 0);
+        poll("CLOSED");
+        db.retire_prs("a", "o/n", &[1]).unwrap();
+        assert_eq!(db.agent_prs_to_refresh().unwrap(), []);
     }
 
     #[test]
