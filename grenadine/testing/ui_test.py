@@ -6683,6 +6683,10 @@ class AgentTest(ServerTestCase):
         title = entry.locator(".agent-title")
         expect(title).to_have_text("Task: please write a note")
         expect(title).to_have_attribute("title", "please write a note")
+        # So is its page.
+        heading = self.page.locator(".agent-header h1")
+        expect(heading).to_have_text("Task: please write a note")
+        expect(heading).to_have_attribute("title", "please write a note")
         status = entry.locator(".agent-status")
         expect(status).to_have_text("idle")
         # The branch is on the session's page, not in the sidebar.
@@ -7133,7 +7137,7 @@ class AgentTest(ServerTestCase):
         expect(transcript.locator(".approval.pending")).to_have_count(0)
         expect(transcript.locator(".approval")).to_contain_text("Handed off: say hello")
         handed_off = transcript.locator(".handed-off")
-        expect(handed_off).to_have_text("Handed off to say goodbye")
+        expect(handed_off).to_have_text("Handed off to Task: say goodbye")
         expect(transcript.locator(".turn-end.muted")).to_have_count(1)
         expect(transcript.locator(".tool-result").last).to_contain_text(
             "with Claude in Ask for everything mode."
@@ -7152,12 +7156,14 @@ class AgentTest(ServerTestCase):
             "haiku"
         )
         origin = self.page.locator(".handed-off-from")
-        expect(origin).to_have_text("Handed off from hand off say hello")
+        expect(origin).to_have_text("Handed off from Task: hand off say hello")
         origin.get_by_role("link").click()
         expect(self.page).to_have_url(parent)
         # Until this session's page replaces the new session's, the new
         # session's follow-up box would take what's typed.
-        expect(self.page.locator(".agent-header h1")).to_have_text("hand off say hello")
+        expect(self.page.locator(".agent-header h1")).to_have_text(
+            "Task: hand off say hello"
+        )
         expect(origin).to_have_count(0)
 
         # A declined handoff tells the agent why.
@@ -7224,7 +7230,7 @@ class AgentTest(ServerTestCase):
             "Handed off: Carry on: write the docs"
         )
         handed_off = transcript.locator(".handed-off")
-        expect(handed_off).to_have_text("Handed off to say goodbye")
+        expect(handed_off).to_have_text("Handed off to Task: say goodbye")
 
         # Each session links to the other.
         handed_off.get_by_role("link").click()
@@ -7233,10 +7239,10 @@ class AgentTest(ServerTestCase):
         expect(child.locator(".turn-prompt").first).to_have_text("say goodbye")
         expect(self.page.locator(".composer .agent-mode")).to_have_value("auto")
         origin = self.page.locator(".handed-off-from")
-        expect(origin).to_have_text("Handed off from say hello")
+        expect(origin).to_have_text("Handed off from Task: say hello")
         origin.get_by_role("link").click()
         expect(self.page).to_have_url(parent)
-        expect(self.page.locator(".agent-header h1")).to_have_text("say hello")
+        expect(self.page.locator(".agent-header h1")).to_have_text("Task: say hello")
 
         # Without an instruction the new session goes on with the work,
         # and a declined proposal starts nothing.
@@ -8561,6 +8567,9 @@ class AgentTest(ServerTestCase):
             ".agent-item.selected .agent-title"
         )
         expect(title).to_have_text("Terminal session")
+        # The page's heading always says the same as the row.
+        heading = self.page.locator(".agent-header h1")
+        expect(heading).to_have_text("Terminal session")
         # Text typed before the session's page has loaded is lost when the
         # page replaces its box.
         expect(self.page.locator(".transcript .terminal-only")).to_be_visible()
@@ -8569,6 +8578,8 @@ class AgentTest(ServerTestCase):
         follow_up.fill("\n  look at the logs\nthen fix them")
         expect(title).to_have_text("look at the logs")
         expect(title).to_have_attribute("title", "look at the logs")
+        expect(heading).to_have_text("look at the logs")
+        expect(heading).to_have_attribute("title", "look at the logs")
         follow_up.fill("look at the build")
         expect(title).to_have_text("look at the build")
         # Away from its page too.
@@ -8602,10 +8613,12 @@ class AgentTest(ServerTestCase):
         # Nor does a follow-up being written meanwhile rename it.
         follow_up.fill("and the tests")
         expect(title).to_have_text("look at the build")
+        expect(heading).to_have_text("look at the build")
         holding = False
         for route in held:
             route.continue_()
         expect(title).to_have_text("Task: look at the build")
+        expect(heading).to_have_text("Task: look at the build")
 
     def test_a_dropped_prompt_stops_naming_a_terminal_only_session(self) -> None:
         self.page.goto(self.url + f"#/agents/new/{self.OTHER_REPO}")
@@ -10263,7 +10276,7 @@ class AgentTest(ServerTestCase):
             self.page.get_by_label("Prompt").fill(prompt)
             self.page.get_by_role("button", name="Start").click()
             expect(self.page).to_have_url(session_url)
-            expect(header).to_have_text(prompt)
+            expect(header).to_have_text(f"Task: {prompt}")
             return self.page.url
 
         self.page.goto(self.url)
@@ -10279,7 +10292,7 @@ class AgentTest(ServerTestCase):
             return self.page.locator(f'a.agent-item[href="#{url.split("#")[1]}"]')
 
         entry(first).click()
-        expect(header).to_have_text("first look")
+        expect(header).to_have_text("Task: first look")
         self.assertEqual(self.page.url, first)
         entry(second).click()
         expect(header).to_contain_text("look at")
@@ -10296,7 +10309,7 @@ class AgentTest(ServerTestCase):
         expect(header).to_contain_text("look at")
         self.page.go_back()
         expect(self.page).to_have_url(first)
-        expect(header).to_have_text("first look")
+        expect(header).to_have_text("Task: first look")
         length = self.page.evaluate("history.length")
         entry(first).click()
         self.assertEqual(self.page.evaluate("history.length"), length)

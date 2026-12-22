@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::agents::{
-    AgentView, NewSession, adopt_draft, session_status_class, session_status_label,
+    AgentView, NewSession, adopt_draft, session_name, session_status_class, session_status_label,
 };
 use crate::drafts::Drafts;
 use crate::inboxes::{load_flag, save_flag, storage};
@@ -47,9 +47,7 @@ fn pick(ids: &[String], current: Option<&str>, stored: Option<&str>) -> Option<S
 
 /// What a session's tab is called.
 fn label(s: &AgentSession) -> String {
-    s.summary
-        .clone()
-        .or_else(|| Some(s.title.clone()))
+    Some(session_name(s))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "New session".into())
 }
