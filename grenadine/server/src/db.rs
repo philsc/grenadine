@@ -631,6 +631,14 @@ const MIGRATIONS: &[Migration] = &[
 "#,
     ),
     Migration::AssociatePrs,
+    Migration::Sql(
+        r#"
+    -- The branch the session's PRs last went into and the PR whose head
+    -- it is, if any, see PrBase.
+    ALTER TABLE agents ADD COLUMN pr_base_branch TEXT;
+    ALTER TABLE agents ADD COLUMN pr_base_number INTEGER;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -1004,6 +1012,14 @@ pub struct AssociatedPr {
     /// or last pushed. `None` when that isn't known, for a session from
     /// before it was recorded.
     pub seen: Option<String>,
+}
+
+/// The branch a session's bottom PR goes into, and the PR it's the head
+/// of, if it's known to be one's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrBase {
+    pub branch: String,
+    pub number: Option<u64>,
 }
 
 fn kind_str(k: VersionKind) -> &'static str {
@@ -2409,6 +2425,33 @@ impl Db {
                 status.queued,
             ],
         )? > 0)
+    }
+
+    /// Where the PRs of session `id` went at the last `update_prs`, for a
+    /// new one once it has no open ones; `None` before the first.
+    pub fn agent_pr_base(&self, id: &str) -> Result<Option<PrBase>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT pr_base_branch, pr_base_number FROM agents
+                 WHERE id = ? AND pr_base_branch IS NOT NULL",
+                [id],
+                |r| {
+                    Ok(PrBase {
+                        branch: r.get(0)?,
+                        number: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_agent_pr_base(&self, id: &str, base: &PrBase) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agents SET pr_base_branch = ?, pr_base_number = ? WHERE id = ?",
+            params![base.branch, base.number, id],
+        )?;
+        Ok(())
     }
 
     /// Moves the commit that the session's own work starts after.

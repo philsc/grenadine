@@ -327,7 +327,12 @@ pub struct Based {
 /// it, bottom first. One run means they're a single chain. A fork ends a
 /// run, and each of its branches starts one.
 pub fn runs(prs: &[Based]) -> Vec<Vec<u64>> {
-    let parent = |pr: &Based| prs.iter().find(|p| p.branch == pr.base).map(|p| p.number);
+    // A PR from a fork's `main` into `main` isn't stacked on itself.
+    let parent = |pr: &Based| {
+        prs.iter()
+            .find(|p| p.branch == pr.base && p.number != pr.number)
+            .map(|p| p.number)
+    };
     let children = |number: u64| -> Vec<u64> {
         prs.iter()
             .filter(|p| parent(p) == Some(number) && p.number != number)

@@ -767,7 +767,8 @@ _Why:_ a change to a PR has to be brought into the PRs stacked on it too.
 
 **AGENT-STACK-CHAIN-3.** Merged and closed PRs must not count for the
 chain. A session whose PRs all merged must be able to open a new PR on the
-trunk.
+trunk. When they were closed or left instead, a new PR must go onto the
+branch they were stacked on, and must not show that branch's commits.
 
 **AGENT-STACK-FORK-1.** When the PRs stacked on the session's starting PR
 fork, i.e. some PR of the chain has two open children, the session must be
@@ -853,7 +854,7 @@ also close one that `close` doesn't name.
 
 **AGENT-STACK-APPROVE-1.** `update_prs` must ask the user before it
 changes or closes a PR the session didn't open, i.e. one it was started on
-or joined, or opens a PR on top of one it is associated with, unless the
+or joined, or opens a PR on top of such a PR, unless the
 global "Approve PR pushes" setting says otherwise: "Always ask" (the
 default) always asks, "Ask unless my PR" doesn't ask when the viewer wrote
 all of these PRs, and "Never ask" doesn't ask. A push that doesn't ask
