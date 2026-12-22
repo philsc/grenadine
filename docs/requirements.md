@@ -768,8 +768,9 @@ _Why:_ a change to a PR has to be brought into the PRs stacked on it too.
 **AGENT-STACK-CHAIN-3.** Merged and closed PRs must not count for the
 chain. A session whose PRs all merged must be able to open a new PR on the
 trunk. In the call that replaces closed or merged PRs, the new one must go
-into the branch that the top one of these went into on GitHub. When that's gone, or HEAD isn't
-on it anymore, or the session has no PRs, it must go into the trunk.
+into the branch that the top one of these went into on GitHub. When that's
+gone, or HEAD isn't on it anymore, or the session has no PRs, it must go
+into the trunk.
 
 **AGENT-STACK-CHAIN-4.** A new PR must not show commits of PRs that the
 session isn't associated with. `update_prs` must refuse one that would,
