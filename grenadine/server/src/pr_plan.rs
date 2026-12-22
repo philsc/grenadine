@@ -396,20 +396,10 @@ pub fn chain_above(stack: &Stack, number: u64) -> Above {
     }
 }
 
-/// Orders `members`, PRs of `stack`, bottom first, when they're one
-/// linear run of open PRs, each the parent of the next; otherwise says
-/// why they aren't.
+/// Orders `members`, open PRs of `stack`, bottom first, when they're one
+/// linear run, each the parent of the next; otherwise says why they
+/// aren't.
 pub fn chain(stack: &Stack, members: &[u64]) -> Result<Vec<u64>> {
-    for n in members {
-        match stack.prs.iter().find(|p| p.number == *n) {
-            Some(p) if p.state == "OPEN" => {}
-            Some(_) => bail!("#{n} isn't open"),
-            None => bail!(
-                "#{n} isn't in the stack as Grenadine last synced it; try again after the next \
-                 sync"
-            ),
-        }
-    }
     let parent = |n: u64| stack.prs.iter().find(|p| p.number == n)?.parent;
     let bottoms: Vec<u64> = members
         .iter()
@@ -943,7 +933,6 @@ mod tests {
             (41, Some(40), "OPEN"),
             (42, Some(41), "OPEN"),
             (43, Some(41), "OPEN"),
-            (50, None, "MERGED"),
         ]);
         assert_eq!(chain(&s, &[42, 40, 41]).unwrap(), [40, 41, 42]);
         assert_eq!(chain(&s, &[40, 39]).unwrap(), [39, 40]);
@@ -955,10 +944,6 @@ mod tests {
             format!("{e:#}").contains("#42, #43 are all stacked on #41"),
             "{e:#}"
         );
-        let e = chain(&s, &[50]).unwrap_err();
-        assert!(format!("{e:#}").contains("#50 isn't open"), "{e:#}");
-        let e = chain(&s, &[60]).unwrap_err();
-        assert!(format!("{e:#}").contains("isn't in the stack"), "{e:#}");
     }
 
     /// A new PR's `branch` names the branch its commit is pushed to;

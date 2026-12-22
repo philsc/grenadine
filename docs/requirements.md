@@ -768,7 +768,7 @@ _Why:_ a change to a PR has to be brought into the PRs stacked on it too.
 **AGENT-STACK-CHAIN-3.** Merged and closed PRs must not count for the
 chain. A session whose PRs all merged must be able to open a new PR on the
 trunk. In the call that replaces closed or merged PRs, the new one must go
-into the branch these went into on GitHub. When that's gone, or HEAD isn't
+into the branch that the top one of these went into on GitHub. When that's gone, or HEAD isn't
 on it anymore, or the session has no PRs, it must go into the trunk.
 
 **AGENT-STACK-CHAIN-4.** A new PR must not show commits of PRs that the
@@ -810,8 +810,17 @@ _Why:_ joining again must not stand in for holding what others pushed.
 push to it. A push must go through when each PR's new tip contains that
 PR's head on GitHub, also when it holds merge commits, and also when the
 branch the PR merges into moved or was rewritten. Each tip must contain the
-tip of the PR below it.
+tip of the PR below it. AGENT-STACK-MERGED-1 is the exception.
 _Why:_ such a push only adds commits, so it can't drop anyone's work.
+
+**AGENT-STACK-MERGED-1.** When a PR of the session merged into the branch
+that the bottom PR goes into, directly or through other merged PRs of the
+session, a push must be refused until HEAD contains that branch's tip.
+Merges that went elsewhere, or into a branch that's gone, must not stop a
+push. The refusal must name each such PR with the branch it went into on
+GitHub. It must tell the agent to merge the tip into its open PRs or, when
+it keeps none, to put its remaining commits onto the tip.
+_Why:_ otherwise the PRs would show what merged already once more.
 
 **AGENT-STACK-PUSH-2.** A rewrite must only go through while GitHub is
 still at the head the session last saw, also when the PR moves during the
