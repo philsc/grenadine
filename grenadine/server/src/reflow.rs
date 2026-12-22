@@ -10,8 +10,8 @@ pub const COMMIT_WIDTH: usize = 72;
 
 /// `text` with every paragraph and list item that has a line over `width`
 /// chars rewrapped at `width`. Code, headings, tables, quotes, HTML, link
-/// definitions and the trailers at the end are kept as they are, as are
-/// paragraphs and items that already fit.
+/// definitions and trailers are kept as they are, as are paragraphs and
+/// items that already fit.
 pub fn reflow(text: &str, width: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let trailers = trailers_start(&lines);
@@ -90,6 +90,17 @@ pub fn reflow(text: &str, width: usize) -> String {
             in_paragraph = false;
             continue;
         }
+        if is_stray_trailer(line) {
+            // Joined with the lines around it, it wouldn't be one anymore.
+            out.push(line.to_owned());
+            i += 1;
+            while i < lines.len() && continues_trailer(lines[i]) {
+                out.push(lines[i].to_owned());
+                i += 1;
+            }
+            in_paragraph = true;
+            continue;
+        }
         if code.is_some()
             || is_link_definition(text)
             || (marker.is_none() && (html || is_verbatim(trimmed)))
@@ -124,6 +135,7 @@ pub fn reflow(text: &str, width: usize) -> String {
             if is_link_definition(t)
                 || footnote_marker(t).is_some()
                 || is_delimiter_row(lines.get(i + 1))
+                || is_stray_trailer(lines[i])
             {
                 break;
             }
@@ -163,8 +175,12 @@ pub fn overlong(text: &str, width: usize) -> Vec<&str> {
     let mut clear = false;
     let mut out = Vec::new();
     for (i, line) in lines.into_iter().enumerate() {
-        if i >= trailers && !line.starts_with([' ', '\t']) {
-            clear = is_clear_trailer(line);
+        if i >= trailers {
+            if !line.starts_with([' ', '\t']) {
+                clear = is_clear_trailer(line);
+            }
+        } else if !continues_trailer(line) {
+            clear = is_stray_trailer(line);
         }
         if !clear && line.chars().count() > width {
             out.push(line);
@@ -188,11 +204,7 @@ fn trailers_start(lines: &[&str]) -> usize {
     };
     let last = &lines[blank + 1..end];
     let has_body = lines[..blank].iter().any(|l| !l.trim().is_empty());
-    let belongs = |l: &str| {
-        is_trailer(l)
-            || (l.starts_with([' ', '\t']) && list_marker(l.trim_start()).is_none())
-            || l.starts_with(CHERRY_PICK)
-    };
+    let belongs = |l: &str| is_trailer(l) || continues_trailer(l) || l.starts_with(CHERRY_PICK);
     if has_body && last.first().is_some_and(|l| is_trailer(l)) && last.iter().all(|l| belongs(l)) {
         blank + 1
     } else {
@@ -208,6 +220,25 @@ const CHERRY_PICK: &str = "(cherry picked from commit ";
 fn is_clear_trailer(line: &str) -> bool {
     line.starts_with(CHERRY_PICK)
         || (is_trailer(line) && line.split(':').next().is_some_and(|t| t.contains('-')))
+}
+
+/// Whether a line is a trailer even outside of the ones at the end, e.g.
+/// next to "Fixes #12". A hyphen in the token isn't enough there, since
+/// prose can start with "Follow-ups: ": the token has to end in "-by", or
+/// the value has to be a single word.
+fn is_stray_trailer(line: &str) -> bool {
+    line.starts_with(CHERRY_PICK)
+        || (is_clear_trailer(line)
+            && line.split_once(": ").is_some_and(|(token, value)| {
+                token.to_ascii_lowercase().ends_with("-by") || value.split_whitespace().count() == 1
+            }))
+}
+
+/// Whether a line below a trailer goes on with its value: it's indented, but
+/// not a list item.
+fn continues_trailer(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    line.starts_with([' ', '\t']) && !trimmed.is_empty() && list_marker(trimmed).is_none()
 }
 
 fn is_trailer(line: &str) -> bool {
@@ -503,8 +534,16 @@ fn wrap(text: &str, lead: &str, hang: &str, width: usize) -> Vec<String> {
 }
 
 /// The words of `text`, split on spaces, except that a code span stays one
-/// word: `git branch --list` isn't split across lines.
+/// word: `git branch --list` isn't split across lines. Backticks that no
+/// later run of the same length closes are plain text.
 fn words(text: &str) -> Vec<String> {
+    let runs: Vec<usize> = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .filter(|len| *len > 0)
+        .collect();
+    // How many of the runs came before.
+    let mut seen = 0;
     let mut out: Vec<String> = Vec::new();
     // The length of the backtick run that opened the code span we're in.
     let mut open = 0;
@@ -526,8 +565,11 @@ fn words(text: &str) -> Vec<String> {
             while chars.next_if_eq(&'`').is_some() {
                 run += 1;
             }
+            seen += 1;
             if open == 0 {
-                open = run;
+                if runs[seen..].contains(&run) {
+                    open = run;
+                }
             } else if open == run {
                 open = 0;
             }
@@ -741,6 +783,38 @@ Assisted-By: Claude"
         assert!(overlong(&body, 72).is_empty());
     }
 
+    /// A line such as "Fixes #12" isn't a trailer, so the paragraph it's in
+    /// isn't one of trailers. The real ones in it are still kept.
+    #[test]
+    fn keeps_trailers_next_to_other_lines() {
+        let long = "word ".repeat(20);
+        let by = "Co-authored-by: Someone With A Long Name <someone.with.a.long.name@example.com>";
+        let url = format!("Session-Url: https://example.com/{}", "x".repeat(70));
+        let pick = format!("(cherry picked from commit {})", "0123456789".repeat(5));
+        for trailers in [
+            format!("Fixes #12\n{by}\nAssisted-By: Claude"),
+            format!("{by}\nFixes #12\nAssisted-By: Claude"),
+            format!("Fixes #12\n{by}\n  and more {long}\n{url}\n{pick}\nFixes #13"),
+        ] {
+            for body in [
+                trailers.clone(),
+                format!("Text.\n\n{trailers}"),
+                format!("Text.\n\n{trailers}\n\nMore text."),
+                format!("- item\n\n{trailers}\n- item"),
+            ] {
+                assert_eq!(reflow(&body, 72), body);
+                assert!(overlong(&body, 72).is_empty(), "{body}");
+            }
+        }
+        // The prose around them is still wrapped, on its own.
+        let out = reflow(&format!("Text {long}\n{by}\nMore {long}"), 72);
+        let (before, after) = out.split_once(&format!("\n{by}\n")).expect(&out);
+        assert!(fits(before) && fits(after), "{out}");
+        // So is prose that only starts like a trailer.
+        let out = reflow(&format!("Follow-ups: {long}\n\nMore text."), 72);
+        assert!(fits(&out), "{out}");
+    }
+
     /// A last paragraph that may be trailers isn't wrapped, but its long
     /// lines are named.
     #[test]
@@ -782,6 +856,27 @@ Assisted-By: Claude"
         assert_eq!(
             reflow(body, 72),
             "Some more words to push the span past the edge:\n`git branch --contains abc`. More."
+        );
+    }
+
+    /// A backtick that nothing closes doesn't start a code span.
+    #[test]
+    fn wraps_text_with_a_stray_backtick() {
+        let long = "word ".repeat(20);
+        for body in [
+            format!("A stray ` here. {long}"),
+            format!("A `stray one {long}\n{long}\n{long}"),
+            format!("Two `` and then ` or ``` too. {long}"),
+        ] {
+            let out = reflow(&body, 72);
+            assert!(fits(&out), "{out}");
+            assert_eq!(reflow(&out, 72), out);
+        }
+        // The spans after it stay whole.
+        let body = "A stray `` and more words to push the span past the edge: `git branch -a`.";
+        assert_eq!(
+            reflow(body, 72),
+            "A stray `` and more words to push the span past the edge:\n`git branch -a`."
         );
     }
 

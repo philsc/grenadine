@@ -362,10 +362,9 @@ pub async fn handle(
                     Use this instead of `gh pr edit` or `gh api`: it wraps the \
                     description's paragraphs and lists at 72 columns, since GitHub's squash \
                     merge breaks longer lines badly in the commit message. Code blocks, \
-                    tables, headings, quotes, link definitions and the git trailers at the \
-                    end are kept as they are. The result names the lines that are still too \
-                    long. Editing a pull request this session doesn't manage asks the user \
-                    first.",
+                    tables, headings, quotes, link definitions and git trailers are kept as \
+                    they are. The result names the lines that are still too long. Editing a \
+                    pull request this session doesn't manage asks the user first.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

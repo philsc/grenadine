@@ -792,10 +792,11 @@ so it holds with no page open.
 
 **AGENT-PR-EDIT-1.** Agents must be able to change a PR's title and
 description with `edit_pr`. It must rewrap the description's paragraphs
-and list items that have a line over 72 columns, keep the trailers at the
-end as they are, and name the other lines that stay longer. A last
-paragraph that may be prose rather than trailers, such as one starting
-with "Note: ", may be kept too, but then its long lines must be named.
+and list items that have a line over 72 columns, keep the trailers as
+they are, also next to other lines such as "Fixes #12", and name the
+other lines that stay longer. A last paragraph that may be prose rather
+than trailers, such as one starting with "Note: ", may be kept too, but
+then its long lines must be named.
 _Why:_ GitHub's squash merge breaks lines over 72 columns without joining
 the rest, which leaves one-word lines in the commit message.
 
