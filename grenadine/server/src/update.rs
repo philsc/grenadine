@@ -119,6 +119,13 @@ pub struct Build {
     dir: PathBuf,
 }
 
+/// The branch's newest known commit.
+struct Tip {
+    sha: String,
+    /// Whether it couldn't be fetched and is the one fetched last.
+    stale: bool,
+}
+
 impl Build {
     /// `None` when the server wasn't started through `bazel run`.
     /// `failed` is set if this server went on after the last update's
@@ -164,9 +171,24 @@ impl Build {
         Ok(build)
     }
 
-    /// Fetches the branch and returns its tip.
-    fn fetch(&self) -> Result<String> {
-        self.repo.fetch_branch(BRANCH, REMOTE_REF)
+    /// Fetches the branch and returns its tip. When the fetch fails, e.g.
+    /// offline, that's the tip that was fetched last.
+    fn fetch(&self) -> Result<Tip> {
+        let error = match self.repo.fetch_branch(BRANCH, REMOTE_REF) {
+            Ok(sha) => return Ok(Tip { sha, stale: false }),
+            Err(e) => e,
+        };
+        let Ok(sha) = self
+            .repo
+            .git(&["rev-parse", "--verify", "--quiet", REMOTE_REF])
+        else {
+            return Err(error);
+        };
+        tracing::warn!("using the last fetched origin/{BRANCH}: {error:#}");
+        Ok(Tip {
+            sha: sha.trim().to_owned(),
+            stale: true,
+        })
     }
 
     /// Moves the clone to the branch's tip. Returns the commit it was at
@@ -174,7 +196,7 @@ impl Build {
     fn check_out(&self) -> Result<(String, String)> {
         // First, since it takes a while, and the checks are to hold when
         // the clone moves.
-        let target = self.fetch()?;
+        let target = self.fetch()?.sha;
         let path = self.repo.path.display();
         if let Ok(branch) = self
             .repo
@@ -564,10 +586,11 @@ async fn with_clone<T: Send + 'static>(
 /// Fetches the branch and lists its commits that aren't running.
 pub async fn check(state: &Arc<State>) -> Result<UpdateCheck> {
     with_clone(state, |build| {
-        let target = build.fetch()?;
-        let range = format!("{}..{target}", build.running.sha);
+        let tip = build.fetch()?;
+        let range = format!("{}..{}", build.running.sha, tip.sha);
         Ok(UpdateCheck {
             behind: log(&build.repo, &[&range])?,
+            stale: tip.stale,
         })
     })
     .await
@@ -845,6 +868,38 @@ chmod 755 "$script"
         assert_eq!(head(&f), target);
     }
 
+    #[tokio::test]
+    async fn a_failed_fetch_falls_back_to_the_last_one() {
+        let f = fixture();
+        let b = build(&f, BAZEL);
+        let fetched = add_commit(&f.upstream, "b", "1\n");
+        b.fetch().unwrap();
+        add_commit(&f.upstream, "c", "1\n");
+        std::fs::rename(&f.upstream, f._dir.path().join("gone")).unwrap();
+
+        let state = state(Some(b));
+        let check = check(&state).await.unwrap();
+        assert!(check.stale);
+        let behind: Vec<_> = check.behind.iter().map(|c| &c.sha).collect();
+        assert_eq!(behind, [&fetched]);
+
+        assert!(start(&state));
+        until(&state, |p| *p == UpdatePhase::Restarting).await;
+        assert_eq!(head(&f), fetched);
+    }
+
+    #[test]
+    fn a_failed_fetch_without_an_earlier_one_is_an_error() {
+        let f = fixture();
+        let b = build(&f, "");
+        let before = head(&f);
+        run(&f.clone.path, &["update-ref", "-d", REMOTE_REF]);
+        std::fs::rename(&f.upstream, f._dir.path().join("gone")).unwrap();
+        let e = format!("{:#}", b.check_out().unwrap_err());
+        assert!(e.contains("git fetch"), "{e}");
+        assert_eq!(head(&f), before);
+    }
+
     #[test]
     fn restores_only_an_unchanged_clone() {
         let f = fixture();
@@ -868,6 +923,7 @@ chmod 755 "$script"
         let state = state(Some(b));
         let target = add_commit(&f.upstream, "b", "1\n");
         let check = check(&state).await.unwrap();
+        assert!(!check.stale);
         assert_eq!(check.behind.len(), 1);
         assert_eq!(check.behind[0].sha, target);
         assert_eq!(check.behind[0].title, "b");

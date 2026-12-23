@@ -898,11 +898,16 @@ These requirements cover updating the running server to the newest
 
 **UPDATE-1.** The Debug tab must show the commit the server runs, the
 commits of `origin/main` it doesn't have, and a button to update. A server
-that wasn't started with `bazel run` must not offer to update.
+that wasn't started with `bazel run` must not offer to update. When
+`origin/main` can't be fetched, the tab must compare with the one fetched
+last and say so, without showing the fetch's error. It must only show that
+error when the clone has no `origin/main`.
+_Why:_ updating to a commit that's already there works offline too.
 
 **UPDATE-2.** An update must build in the clone that `bazel run` started
-the server from. It must refuse to touch a clone that has a branch checked
-out, uncommitted changes to tracked files, or commits that aren't in
+the server from. When `origin/main` can't be fetched, it must build the one
+fetched last. It must refuse to touch a clone that has a branch checked out,
+uncommitted changes to tracked files, or commits that aren't in
 `origin/main`.
 _Why:_ the clone may hold someone's work.
 
