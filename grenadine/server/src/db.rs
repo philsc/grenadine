@@ -612,6 +612,16 @@ const MIGRATIONS: &[Migration] = &[
     CREATE INDEX inbox_prs_by_pr ON inbox_prs (repo, number);
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- The commit each session last saw at the head of a PR's branch: where
+    -- it started or what it last pushed there. NULL when that wasn't
+    -- recorded. pushed_only says that the session added commits to a PR it
+    -- neither opened nor managed.
+    ALTER TABLE agent_prs ADD COLUMN seen_head TEXT;
+    ALTER TABLE agent_prs ADD COLUMN pushed_only INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -793,6 +803,36 @@ pub struct SyncMark {
     /// Whether the PR was in a merge queue at the last sync; `None` for
     /// rows synced before it was recorded.
     pub queued: Option<bool>,
+}
+
+/// Gives the PRs of `heads` that session `id` took over and hasn't pushed to
+/// yet the lease that `lease` makes of their commit.
+fn set_leases(
+    conn: &Connection,
+    id: &str,
+    heads: &[(u64, String)],
+    lease: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let sql = "SELECT landed FROM agents WHERE id = ?";
+    let landed: Option<String> = conn.query_row(sql, [id], |r| r.get(0))?;
+    let Some(Ok(landed)) = landed.map(|json| serde_json::from_str::<Landed>(&json)) else {
+        return Ok(());
+    };
+    let mut prs = landed.prs();
+    let mut changed = false;
+    for pr in prs.iter_mut().filter(|pr| pr.lease.is_some()) {
+        if let Some((_, sha)) = heads.iter().find(|(number, _)| *number == pr.number) {
+            pr.lease = lease(sha);
+            changed = true;
+        }
+    }
+    if changed {
+        conn.execute(
+            "UPDATE agents SET landed = ? WHERE id = ?",
+            params![serde_json::to_string(&Landed::from_prs(prs))?, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// The landed PRs of every session of `repo` but `except` that has any.
@@ -2130,8 +2170,9 @@ impl Db {
         )?;
         for number in &taken {
             tx.execute(
-                "INSERT OR IGNORE INTO agent_prs (agent_id, repo, number, state)
-                 VALUES (?, ?, ?, 'OPEN')",
+                "INSERT INTO agent_prs (agent_id, repo, number, state)
+                 VALUES (?, ?, ?, 'OPEN')
+                 ON CONFLICT DO UPDATE SET pushed_only = 0",
                 params![to, repo, number],
             )?;
         }
@@ -2143,10 +2184,70 @@ impl Db {
     /// unless it's recorded already.
     pub fn add_agent_pr(&self, id: &str, key: &PrKey, state: &str) -> Result<()> {
         self.conn().execute(
-            "INSERT OR IGNORE INTO agent_prs (agent_id, repo, number, state) VALUES (?, ?, ?, ?)",
+            "INSERT INTO agent_prs (agent_id, repo, number, state) VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET pushed_only = 0",
             params![id, key.repo, key.number, state],
         )?;
         Ok(())
+    }
+
+    /// Records that the session pushed the commits `pushed` to PRs of
+    /// `repo`, by number. The PRs join the session's, and the ones it took
+    /// over count as pushed to.
+    pub fn record_push(&self, id: &str, repo: &str, pushed: &[(u64, String)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (number, sha) in pushed {
+            tx.execute(
+                "INSERT INTO agent_prs (agent_id, repo, number, state, seen_head, pushed_only)
+                 VALUES (?, ?, ?, 'OPEN', ?, 1)
+                 ON CONFLICT DO UPDATE SET seen_head = excluded.seen_head",
+                params![id, repo, number, sha],
+            )?;
+        }
+        set_leases(&tx, id, pushed, |_| None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that the session has seen those of its PRs of `repo` that
+    /// are in `seen` at these commits, without having pushed them.
+    pub fn record_seen(&self, id: &str, repo: &str, seen: &[(u64, String)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (number, sha) in seen {
+            tx.execute(
+                "UPDATE agent_prs SET seen_head = ?
+                 WHERE agent_id = ? AND repo = ? AND number = ?",
+                params![sha, id, repo, number],
+            )?;
+        }
+        set_leases(&tx, id, seen, |sha| Some(sha.to_owned()))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The commits the session last saw its PRs of `repo` at, by PR.
+    pub fn seen_heads(&self, id: &str, repo: &str) -> Result<BTreeMap<u64, String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT number, seen_head FROM agent_prs
+             WHERE agent_id = ? AND repo = ? AND seen_head IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([id, repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The open PRs of `repo` that the session opened, started from or
+    /// managed at some point, rather than only adding commits to them.
+    pub fn open_own_prs(&self, id: &str, repo: &str) -> Result<Vec<u64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT number FROM agent_prs
+             WHERE agent_id = ? AND repo = ? AND state = 'OPEN' AND NOT pushed_only",
+        )?;
+        let rows = stmt.query_map([id, repo], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The PRs that sessions opened that a poll should look up: the open

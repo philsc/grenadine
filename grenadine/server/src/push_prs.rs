@@ -1,0 +1,1025 @@
+//! `push_prs`, the MCP tool that adds commits to open pull requests,
+//! whichever session manages them. It never rewrites, opens, closes or
+//! retargets one: every new tip has to contain what GitHub has on the
+//! pull request's branch, and a plain push enforces that even when the
+//! branch moves between the check and the push.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use grenadine_core::api::{AgentSession, PrKey, ServerEvent, SessionKind};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::agent::{self, Decision, short};
+use crate::git::Repo;
+use crate::sync::State;
+
+/// The most commits of a pull request that the approval card lists.
+const LISTED: usize = 50;
+
+/// One entry of the `prs` argument.
+#[derive(Clone, Deserialize)]
+struct Spec {
+    pr: u64,
+    commit: String,
+}
+
+/// A pull request to push to.
+struct Target {
+    number: u64,
+    title: String,
+    /// `None` when GitHub doesn't say who wrote it.
+    author: Option<String>,
+    branch: String,
+    base: String,
+    /// Its new tip.
+    tip: String,
+    /// The commits the push adds, oldest first, as SHA and subject; none
+    /// when the pull request is at `tip` already.
+    added: Vec<String>,
+}
+
+/// Pushes the commits `args.prs` names to their pull requests, all or
+/// none. Asks the user first about those the session doesn't manage and
+/// the one it started from, unless the settings say otherwise.
+pub async fn push_prs(
+    state: &Arc<State>,
+    id: &str,
+    tool_use: &str,
+    args: &Value,
+) -> Result<String> {
+    // As in `update_prs`, a resent call must not show a second card.
+    let _landing = agent::begin_landing(state, id)?;
+    let session = state.db.agent(id)?.context("The session is gone.")?;
+    if session.kind == SessionKind::AutoReview {
+        bail!("{}", agent::UNATTENDED_DENIAL);
+    }
+    let mut specs: Vec<Spec> = serde_json::from_value(args["prs"].clone())
+        .context("`prs` must be a list of {pr, commit} objects")?;
+    if specs.is_empty() {
+        bail!("`prs` must name at least one pull request");
+    }
+    for (i, spec) in specs.iter().enumerate() {
+        if specs[..i].iter().any(|s| s.pr == spec.pr) {
+            bail!("#{} can only have one commit in `prs`", spec.pr);
+        }
+    }
+    let asked = needs_asking(&session, &specs);
+    if !asked.is_empty() {
+        let targets = check(state, &session, &specs, false).await?;
+        ask(state, &session, tool_use, &targets, &asked).await?;
+        // The card may have been open for long. The commits stay the ones
+        // the user saw, whatever the names in `prs` stand for now.
+        for (spec, target) in specs.iter_mut().zip(&targets) {
+            spec.commit = target.tip.clone();
+        }
+        let session = state.db.agent(id)?.context("The session is gone.")?;
+        if needs_asking(&session, &specs) != asked {
+            bail!(
+                "Which pull requests this session manages changed while the user was asked, so \
+                 nothing was pushed; call push_prs again."
+            );
+        }
+    }
+    let targets = check(state, &session, &specs, true).await?;
+    let (pushed, seen): (Vec<_>, Vec<_>) = targets.iter().partition(|t| !t.added.is_empty());
+    let heads = |targets: Vec<&Target>| -> Vec<(u64, String)> {
+        targets.iter().map(|t| (t.number, t.tip.clone())).collect()
+    };
+    state.db.record_push(id, &session.repo, &heads(pushed))?;
+    // Naming a pull request's own head says that the session has it, e.g.
+    // after a merge that only fast-forwarded.
+    state.db.record_seen(id, &session.repo, &heads(seen))?;
+    for target in &targets {
+        state.resync(PrKey {
+            repo: session.repo.clone(),
+            number: target.number,
+        });
+    }
+    // The next poll fills in the titles right away.
+    state.poke.notify_one();
+    state.send(ServerEvent::AgentsChanged);
+    let lines: Vec<String> = targets
+        .iter()
+        .map(|t| match t.added.len() {
+            0 => format!("#{} was at {} already.", t.number, t.tip),
+            n => format!(
+                "#{} is now at {} on branch `{}`, with {n} more commits.",
+                t.number, t.tip, t.branch
+            ),
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+/// The pull requests of `specs` that the user is asked about: all but
+/// those the session opened or pushed to as their manager. The one it
+/// started from is always among them.
+fn needs_asking(session: &AgentSession, specs: &[Spec]) -> Vec<u64> {
+    let managed = agent::landed_prs(session);
+    specs
+        .iter()
+        .map(|s| s.pr)
+        .filter(|n| {
+            session.pr == Some(*n)
+                || !managed
+                    .iter()
+                    .any(|pr| pr.number == *n && pr.lease.is_none())
+        })
+        .collect()
+}
+
+/// Asks the user about pushing to the pull requests `asked`; fails when
+/// they don't allow it.
+async fn ask(
+    state: &Arc<State>,
+    session: &AgentSession,
+    tool_use: &str,
+    targets: &[Target],
+    asked: &[u64],
+) -> Result<()> {
+    let targets: Vec<&Target> = targets
+        .iter()
+        .filter(|t| asked.contains(&t.number) && !t.added.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let prs: Vec<Value> = targets
+        .iter()
+        .map(|t| {
+            let hidden = t.added.len().saturating_sub(LISTED);
+            let mut commits = t.added[hidden..].to_vec();
+            if hidden > 0 {
+                commits.insert(0, format!("{hidden} older commits"));
+            }
+            json!({
+                "pr": t.number,
+                "title": t.title,
+                "author": t.author,
+                "branch": t.branch,
+                "adds": commits,
+            })
+        })
+        .collect();
+    let input = json!({ "prs": prs });
+    let authors: Option<Vec<&str>> = targets.iter().map(|t| t.author.as_deref()).collect();
+    let id = &session.id;
+    let decision = match crate::mcp::skips_approval(state, session, authors.as_deref()).await {
+        Some(why) => Some(agent::answer_unasked(
+            state, id, tool_use, "push_prs", &input, true, why,
+        )),
+        None => agent::await_approval(state, id, tool_use, "push_prs", &input, Vec::new()).await,
+    };
+    match decision {
+        Some(Decision { allow: true, .. }) => Ok(()),
+        Some(Decision {
+            message: Some(why), ..
+        }) => bail!("The user didn't allow the push, so nothing was pushed: {why}"),
+        _ => bail!("The user didn't allow the push, so nothing was pushed."),
+    }
+}
+
+/// Looks up the pull requests of `specs` and checks that each can take its
+/// commit; with `push`, also pushes them.
+async fn check(
+    state: &Arc<State>,
+    session: &AgentSession,
+    specs: &[Spec],
+    push: bool,
+) -> Result<Vec<Target>> {
+    let cloned = state
+        .repos
+        .get(&session.repo)
+        .context("This session isn't in a configured repository.")?
+        .clone();
+    let mut targets = Vec::new();
+    for Spec { pr: number, commit } in specs {
+        let key = PrKey {
+            repo: session.repo.clone(),
+            number: *number,
+        };
+        let fields = "state title isCrossRepository headRefName baseRefName author { login }";
+        let pr = state.github.pr_node(&key, fields).await?;
+        let text = |field: &str| pr[field].as_str().unwrap_or_default().to_owned();
+        if text("state") != "OPEN" {
+            bail!(
+                "#{number} is {}, so nothing was pushed; push_prs only adds commits to open \
+                 pull requests",
+                text("state").to_lowercase()
+            );
+        }
+        if pr["isCrossRepository"] != false {
+            bail!(
+                "#{number} comes from a fork, which push_prs can't push to, so nothing was pushed"
+            );
+        }
+        targets.push(Target {
+            number: *number,
+            title: text("title"),
+            author: pr["author"]["login"].as_str().map(str::to_owned),
+            branch: text("headRefName"),
+            base: text("baseRefName"),
+            tip: commit.clone(),
+            added: Vec::new(),
+        });
+    }
+    let worktree = PathBuf::from(&session.worktree);
+    let _guard = cloned.git_lock.lock().await;
+    let repo = cloned.repo.clone();
+    tokio::task::spawn_blocking(move || {
+        for t in &mut targets {
+            t.tip = repo.worktree_commit(&worktree, &t.tip).with_context(|| {
+                format!(
+                    "`{}` doesn't name a commit in this session's worktree",
+                    t.tip
+                )
+            })?;
+        }
+        check_tips(&repo, &mut targets)?;
+        if push {
+            push_tips(&repo, &mut targets)?;
+        }
+        Ok(targets)
+    })
+    .await?
+}
+
+/// Pushes the checked `targets`. When one moved since the check, the
+/// error says so like the check's.
+fn push_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
+    let refs: Vec<(String, String)> = targets
+        .iter()
+        .map(|t| (t.tip.clone(), t.branch.clone()))
+        .collect();
+    let Err(e) = repo.add_commits(&refs) else {
+        return Ok(());
+    };
+    // A push that timed out may have gone through all the same.
+    let heads = repo.remote_heads(&branches(targets))?;
+    if targets.iter().all(|t| heads.get(&t.branch) == Some(&t.tip)) {
+        return Ok(());
+    }
+    check_tips(repo, targets)?;
+    Err(e)
+}
+
+fn branches(targets: &[Target]) -> Vec<String> {
+    targets.iter().map(|t| t.branch.clone()).collect()
+}
+
+/// Fetches where GitHub has the pull requests' branches, refuses tips that
+/// would lose any of their commits, or, for a pull request stacked on
+/// another one of `targets`, that one's, and fills in what each tip adds.
+fn check_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
+    let heads = repo.remote_heads(&branches(targets))?;
+    let missing = repo.fetch_commits(&heads.values().cloned().collect::<Vec<_>>());
+    if !missing.is_empty() {
+        bail!("can't fetch {}; nothing was pushed", missing.join(", "));
+    }
+    let mut moved = Vec::new();
+    for t in targets.iter_mut() {
+        let Some(head) = heads.get(&t.branch) else {
+            bail!(
+                "#{}'s branch `{}` isn't on GitHub anymore; nothing was pushed",
+                t.number,
+                t.branch
+            );
+        };
+        if !repo.is_ancestor(head, &t.tip) {
+            moved.push(format!(
+                "- #{} is at {head}, which {} doesn't contain",
+                t.number,
+                short(&t.tip)
+            ));
+            continue;
+        }
+        t.added = repo
+            .commits(head, &t.tip)?
+            .iter()
+            .map(|(sha, message)| {
+                let subject = message.lines().next().unwrap_or_default();
+                format!("{} {subject}", short(sha))
+            })
+            .collect();
+    }
+    if !moved.is_empty() {
+        bail!(
+            "Nothing was pushed: push_prs only adds commits, so each commit must contain its \
+             pull request's current head.\n{}\nThose heads are fetched. Merge each into the \
+             pull request's commits with `git merge <head>`, then call push_prs again with the \
+             results. To replace the commits of a pull request this session manages instead, \
+             call update_prs.",
+            moved.join("\n")
+        );
+    }
+    for t in targets.iter() {
+        for below in targets.iter().filter(|b| b.branch == t.base) {
+            if !repo.is_ancestor(&below.tip, &t.tip) {
+                bail!(
+                    "Nothing was pushed: #{} is stacked on #{}, so its commit {} must contain \
+                     #{}'s, {}. Merge that into it and call push_prs again.",
+                    t.number,
+                    below.number,
+                    short(&t.tip),
+                    below.number,
+                    short(&below.tip)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use grenadine_core::api::{
+        AgentEventKind, ApprovePrPushes, GlobalSettings, Landed, LandedPr, WrapUpTarget,
+    };
+
+    use super::*;
+    use crate::git::tests::{Fixture, commit, fixture, run};
+    use crate::pr_plan::PrSpec;
+
+    const A: &str = "aaaaaaaa-2222-4333-8444-555555555555";
+    const B: &str = "bbbbbbbb-2222-4333-8444-555555555555";
+
+    /// #5 on `five` into main and #6 on `six` into `five`, on a fake
+    /// GitHub, and the sessions `A` and `B`, each with a worktree at #6's
+    /// head. `A` opened both PRs.
+    struct Setup {
+        fx: Fixture,
+        dir: tempfile::TempDir,
+        state: Arc<State>,
+        /// The PRs as GitHub's API describes them, by number.
+        nodes: Arc<Mutex<BTreeMap<u64, Value>>>,
+        /// The mutations GitHub got.
+        mutations: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Setup {
+        async fn new() -> Setup {
+            let fx = fixture();
+            for (branch, base) in [("five", "main"), ("six", "five")] {
+                run(&fx.upstream, &["checkout", "-qb", branch, base]);
+                commit(&fx.upstream, branch, "1\n");
+            }
+            run(&fx.upstream, &["checkout", "-q", "main"]);
+            run(&fx.clone.path, &["config", "user.name", "t"]);
+            run(&fx.clone.path, &["config", "user.email", "t@example.com"]);
+            let node = |branch: &str, base: &str| {
+                json!({
+                    "id": "PR", "state": "OPEN", "title": "t", "isCrossRepository": false,
+                    "headRefName": branch, "baseRefName": base, "author": {"login": "me"},
+                })
+            };
+            let nodes = BTreeMap::from([(5, node("five", "main")), (6, node("six", "five"))]);
+            let nodes = Arc::new(Mutex::new(nodes));
+            let mutations = Arc::new(Mutex::new(Vec::new()));
+            let api = stub(&fx, nodes.clone(), mutations.clone()).await;
+            let cloned = Arc::new(crate::sync::ClonedRepo {
+                repo: fx.clone.clone(),
+                git_lock: tokio::sync::Mutex::new(()),
+            });
+            let mut state = crate::sync::test_state_with(
+                [(fx.clone.slug.clone(), cloned)].into_iter().collect(),
+            );
+            Arc::get_mut(&mut state).unwrap().github =
+                crate::github::GitHub::new("token", &api).unwrap();
+            let s = Setup {
+                fx,
+                dir: tempfile::tempdir().unwrap(),
+                state,
+                nodes,
+                mutations,
+            };
+            let six = s.tip("six");
+            s.fx.clone.fetch_commits(std::slice::from_ref(&six));
+            for id in [A, B] {
+                s.session(id, &six, |_| {});
+            }
+            s.manage(A, &[(5, "five", false), (6, "six", false)]);
+            s.set(ApprovePrPushes::NeverAsk);
+            s
+        }
+
+        /// Adds a session with a worktree at `head`.
+        fn session(&self, id: &str, head: &str, f: impl FnOnce(&mut AgentSession)) {
+            let path = self.dir.path().join(id);
+            self.fx.clone.worktree_add(&path, id, head).unwrap();
+            let mut session = AgentSession {
+                pr: None,
+                branch: id.into(),
+                worktree: path.to_str().unwrap().into(),
+                base_sha: self.tip("main"),
+                ..AgentSession::fixture(id, "owner/name")
+            };
+            f(&mut session);
+            self.state.db.create_agent(&session).unwrap();
+        }
+
+        /// Makes the session manage `prs`, each `(number, branch, taken)`:
+        /// taken over and not pushed to yet, or else opened by it.
+        fn manage(&self, id: &str, prs: &[(u64, &str, bool)]) {
+            let landed = prs
+                .iter()
+                .map(|(number, branch, taken)| LandedPr {
+                    number: *number,
+                    url: "u".into(),
+                    branch: (*branch).into(),
+                    lease: taken.then(|| self.tip(branch)),
+                })
+                .collect();
+            let db = &self.state.db;
+            db.take_prs(id, "owner/name", &Landed::from_prs(landed), None)
+                .unwrap();
+            for (number, branch, taken) in prs {
+                if !taken {
+                    db.record_push(id, "owner/name", &[(*number, self.tip(branch))])
+                        .unwrap();
+                }
+            }
+        }
+
+        fn set(&self, approve_pr_pushes: ApprovePrPushes) {
+            let settings = GlobalSettings { approve_pr_pushes };
+            self.state.db.set_global_settings(&settings).unwrap();
+        }
+
+        fn worktree(&self, id: &str) -> std::path::PathBuf {
+            self.dir.path().join(id)
+        }
+
+        /// Checks out `at` in the session's worktree and commits `file` on
+        /// it.
+        fn commit_on(&self, id: &str, at: &str, file: &str) -> String {
+            run(&self.worktree(id), &["checkout", "-q", "--detach", at]);
+            commit(&self.worktree(id), file, "new\n")
+        }
+
+        fn merge(&self, id: &str, other: &str) -> String {
+            let path = self.worktree(id);
+            run(&path, &["merge", "-q", "--no-edit", other]);
+            head(&path)
+        }
+
+        fn tip(&self, branch: &str) -> String {
+            run(&self.fx.upstream, &["rev-parse", branch])
+        }
+
+        async fn push(&self, id: &str, prs: &[(u64, &str)]) -> Result<String> {
+            let prs: Vec<Value> = prs
+                .iter()
+                .map(|(pr, commit)| json!({"pr": pr, "commit": commit}))
+                .collect();
+            let tool_use = agent::approval_id("push_prs");
+            push_prs(&self.state, id, &tool_use, &json!({ "prs": prs })).await
+        }
+
+        /// `push`, which is refused with an error that has `why` in it.
+        async fn refused(&self, id: &str, prs: &[(u64, &str)], why: &str) {
+            let before = (self.tip("five"), self.tip("six"));
+            let text = format!("{:#}", self.push(id, prs).await.unwrap_err());
+            assert!(text.contains(why), "{text}");
+            assert_eq!((self.tip("five"), self.tip("six")), before);
+        }
+
+        /// The session's `update_prs`, with `prs` unless it's empty.
+        async fn update(&self, id: &str, prs: &[(u64, &str)]) -> Result<()> {
+            let specs: Vec<PrSpec> = prs
+                .iter()
+                .map(|(pr, commit)| PrSpec {
+                    commit: (*commit).into(),
+                    pr: Some(*pr),
+                    branch: None,
+                })
+                .collect();
+            let specs = (!specs.is_empty()).then_some(specs);
+            let landing = agent::begin_landing(&self.state, id)?;
+            let target = WrapUpTarget::PullRequest;
+            agent::land_now(&self.state, id, target, specs, &landing).await?;
+            Ok(())
+        }
+
+        /// The inputs of the requests in the session's transcript.
+        fn requests(&self, id: &str) -> Vec<(String, String)> {
+            let events = self.state.db.agent_events(id).unwrap();
+            events
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    AgentEventKind::ApprovalRequested { id, input, .. } => Some((id, input)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Pushes while the approval card is answered with `allow`, after
+        /// `meanwhile` ran. Returns the card's input, `None` without a
+        /// card, and the result.
+        async fn answered(
+            &self,
+            id: &str,
+            prs: &[(u64, &str)],
+            allow: bool,
+            meanwhile: impl FnOnce(),
+        ) -> (Option<String>, Result<String>) {
+            let before = self.requests(id).len();
+            let answer = async {
+                loop {
+                    if let Some((request, input)) = self.requests(id).into_iter().nth(before) {
+                        meanwhile();
+                        let decision = Decision {
+                            allow,
+                            ..Decision::default()
+                        };
+                        agent::approve(&self.state, id, &request, decision).unwrap();
+                        return input;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let push = self.push(id, prs);
+            tokio::pin!(push);
+            tokio::select! {
+                biased;
+                result = &mut push => (None, result),
+                input = answer => (Some(input), push.await),
+            }
+        }
+    }
+
+    fn head(path: &Path) -> String {
+        run(path, &["rev-parse", "HEAD"])
+    }
+
+    /// A GraphQL endpoint that looks PRs up in `nodes`, with their heads
+    /// from the upstream.
+    async fn stub(
+        fx: &Fixture,
+        nodes: Arc<Mutex<BTreeMap<u64, Value>>>,
+        mutations: Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        let upstream = fx.upstream.clone();
+        let answer = move |axum::Json(request): axum::Json<Value>| {
+            let query = request["query"].as_str().unwrap().to_owned();
+            let node = |number: &Value| {
+                let nodes = nodes.lock().unwrap();
+                let mut node = nodes.get(&number.as_u64()?)?.clone();
+                let branch = node["headRefName"].as_str()?.to_owned();
+                node["headRefOid"] = run(&upstream, &["rev-parse", &branch]).into();
+                Some(node)
+            };
+            let vars = &request["variables"];
+            let mut data = json!({"repository": {"pullRequest": node(&vars["number"])}});
+            for i in 0..5 {
+                data[format!("p{i}")] = json!({"pullRequest": node(&vars[format!("x{i}")])});
+            }
+            if query.trim_start().starts_with("mutation") {
+                mutations.lock().unwrap().push(query);
+            }
+            async move { axum::Json(json!({ "data": data })) }
+        };
+        let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        api
+    }
+
+    /// Two sessions add commits to one PR in turn. The one that's behind
+    /// is told the new head, which it merges, and only the manager stays
+    /// one (AGENT-PUSH-1, AGENT-PUSH-4).
+    #[tokio::test]
+    async fn two_sessions_push_to_one_pr_in_turn() {
+        let s = Setup::new().await;
+        let old = s.tip("five");
+        let theirs = s.commit_on(B, &old, "b");
+        let text = s.push(B, &[(5, &theirs[..10])]).await.unwrap();
+        assert!(text.contains(&format!("#5 is now at {theirs}")), "{text}");
+        assert_eq!(s.tip("five"), theirs);
+
+        let ours = s.commit_on(A, &old, "a");
+        s.refused(A, &[(5, &ours)], &format!("#5 is at {theirs}"))
+            .await;
+        let merged = s.merge(A, &theirs);
+        s.push(A, &[(5, &merged)]).await.unwrap();
+        assert_eq!(s.tip("five"), merged);
+
+        let next = s.commit_on(B, &theirs, "c");
+        s.refused(B, &[(5, &next)], &merged).await;
+        let next = s.merge(B, &merged);
+        s.push(B, &[(5, "HEAD")]).await.unwrap();
+        assert_eq!(s.tip("five"), next);
+
+        let b = s.state.db.agent(B).unwrap().unwrap();
+        assert_eq!(b.landed, None);
+        let shown = s.state.db.agent_pr_list(B).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].key.number, 5);
+        assert!(s.mutations.lock().unwrap().is_empty());
+    }
+
+    /// A stack goes out as a whole or not at all, and a PR has to contain
+    /// what's pushed to the one below it (AGENT-PUSH-1, AGENT-PUSH-2).
+    #[tokio::test]
+    async fn a_stack_is_pushed_as_a_whole() {
+        let s = Setup::new().await;
+        let (five, six) = (s.tip("five"), s.tip("six"));
+        let theirs = s.commit_on(B, &six, "b");
+        s.push(B, &[(6, &theirs)]).await.unwrap();
+
+        let low = s.commit_on(A, &five, "a");
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
+        let high = s.merge(A, &low);
+        let prs = [(5, low.as_str()), (6, high.as_str())];
+        s.refused(A, &prs, &format!("#6 is at {theirs}")).await;
+
+        let apart = s.commit_on(A, &theirs, "d");
+        let prs = [(5, low.as_str()), (6, apart.as_str())];
+        s.refused(A, &prs, "#6 is stacked on #5").await;
+
+        let high = s.merge(A, &low);
+        s.push(A, &[(6, &high), (5, &low)]).await.unwrap();
+        assert_eq!((s.tip("five"), s.tip("six")), (low, high));
+    }
+
+    /// A push that loses a race with another one changes nothing, though
+    /// the check passed.
+    #[tokio::test]
+    async fn a_pr_that_moves_after_the_check_is_safe() {
+        let s = Setup::new().await;
+        let (five, six) = (s.tip("five"), s.tip("six"));
+        let low = s.commit_on(A, &five, "a");
+        let high = s.merge(A, &six);
+        let target = |number, branch: &str, tip: &str| Target {
+            number,
+            title: String::new(),
+            author: None,
+            branch: branch.into(),
+            base: String::new(),
+            tip: tip.into(),
+            added: Vec::new(),
+        };
+        let mut targets = [target(5, "five", &low), target(6, "six", &high)];
+        check_tips(&s.fx.clone, &mut targets).unwrap();
+        let theirs = s.commit_on(B, &six, "b");
+        s.push(B, &[(6, &theirs)]).await.unwrap();
+        let err = push_tips(&s.fx.clone, &mut targets).unwrap_err();
+        assert!(format!("{err:#}").contains(&theirs), "{err:#}");
+        assert_eq!((s.tip("five"), s.tip("six")), (five, theirs));
+    }
+
+    #[tokio::test]
+    async fn refuses_rewrites_and_prs_it_cant_push_to() {
+        let s = Setup::new().await;
+        let five = s.tip("five");
+        let rewritten = s.commit_on(A, &s.tip("main"), "five");
+        s.refused(A, &[(5, &rewritten)], "only adds commits").await;
+        s.refused(A, &[], "at least one").await;
+        let good = s.commit_on(A, &five, "a");
+        s.refused(A, &[(5, &good), (5, &good)], "only have one")
+            .await;
+        s.refused(A, &[(5, "--help")], "doesn't name a commit")
+            .await;
+        s.refused(A, &[(9, &good)], "can't find").await;
+        for (field, value, why) in [
+            ("isCrossRepository", json!(true), "comes from a fork"),
+            ("state", json!("CLOSED"), "#5 is closed"),
+            ("state", json!("MERGED"), "#5 is merged"),
+        ] {
+            let old = s.nodes.lock().unwrap()[&5].clone();
+            s.nodes.lock().unwrap().get_mut(&5).unwrap()[field] = value;
+            s.refused(A, &[(5, &good)], why).await;
+            s.nodes.lock().unwrap().insert(5, old);
+        }
+        let review = "cccccccc-2222-4333-8444-555555555555";
+        s.session(review, &five, |a| a.kind = SessionKind::AutoReview);
+        s.refused(review, &[(5, &good)], agent::UNATTENDED_DENIAL)
+            .await;
+        assert_eq!(s.tip("five"), five);
+        s.push(A, &[(5, &good)]).await.unwrap();
+    }
+
+    /// Who is asked under each setting (AGENT-PUSH-3).
+    #[tokio::test]
+    async fn follows_the_approval_setting() {
+        use ApprovePrPushes::{AlwaysAsk, NeverAsk, UnlessMine};
+        let s = Setup::new().await;
+        s.state.set_viewer("me");
+        let mut n = 0;
+        for (setting, six_by, asks) in [
+            (AlwaysAsk, "me", true),
+            (UnlessMine, "me", false),
+            (UnlessMine, "them", true),
+            (NeverAsk, "them", false),
+        ] {
+            s.set(setting);
+            s.nodes.lock().unwrap().get_mut(&6).unwrap()["author"]["login"] = six_by.into();
+            n += 1;
+            let low = s.commit_on(B, &s.tip("five"), &format!("low{n}"));
+            run(
+                &s.worktree(B),
+                &["checkout", "-q", "--detach", &s.tip("six")],
+            );
+            let high = s.merge(B, &low);
+            let prs = [(5, low.as_str()), (6, high.as_str())];
+            if asks {
+                let (card, result) = s.answered(B, &prs, false, || {}).await;
+                let card = card.expect("no card");
+                assert!(card.contains(short(&low)), "{card}");
+                assert!(
+                    card.contains("\"pr\":5") && card.contains("\"pr\":6"),
+                    "{card}"
+                );
+                assert!(result.is_err());
+                assert_ne!(s.tip("five"), low);
+                let (_, result) = s.answered(B, &prs, true, || {}).await;
+                result.unwrap();
+            } else {
+                // Shown in the transcript, but allowed already.
+                s.push(B, &prs).await.unwrap();
+            }
+            assert_eq!((s.tip("five"), s.tip("six")), (low, high));
+        }
+
+        // A refused push shows no card.
+        s.set(AlwaysAsk);
+        let before = s.requests(B).len();
+        let bad = s.commit_on(B, &s.tip("main"), "bad");
+        s.refused(B, &[(5, &bad)], "only adds commits").await;
+        assert_eq!(s.requests(B).len(), before);
+    }
+
+    /// The manager isn't asked once it opened or pushed to the PR; one
+    /// that took it over is asked the first time, and one that started
+    /// from it every time (AGENT-PUSH-3).
+    #[tokio::test]
+    async fn asks_only_about_prs_that_arent_the_sessions_own() {
+        let s = Setup::new().await;
+        s.set(ApprovePrPushes::AlwaysAsk);
+        let own = s.commit_on(A, &s.tip("five"), "a");
+        s.push(A, &[(5, &own)]).await.unwrap();
+        assert!(s.requests(A).is_empty());
+
+        s.manage(B, &[(5, "five", true)]);
+        for (file, asks) in [("b", true), ("c", false)] {
+            let next = s.commit_on(B, &s.tip("five"), file);
+            let (card, result) = s.answered(B, &[(5, &next)], true, || {}).await;
+            result.unwrap();
+            assert_eq!(card.is_some(), asks);
+        }
+
+        let started = "cccccccc-2222-4333-8444-555555555555";
+        s.session(started, &s.tip("five"), |a| a.pr = Some(5));
+        s.manage(started, &[(5, "five", false)]);
+        s.state
+            .db
+            .take_prs(
+                started,
+                "owner/name",
+                &s.state.db.agent(started).unwrap().unwrap().landed.unwrap(),
+                Some(5),
+            )
+            .unwrap();
+        for file in ["d", "e"] {
+            let next = s.commit_on(started, &s.tip("five"), file);
+            let (card, result) = s.answered(started, &[(5, &next)], true, || {}).await;
+            result.unwrap();
+            assert!(card.is_some());
+        }
+    }
+
+    /// What changed while the card was open counts: the PR merged, moved,
+    /// or the name the agent gave stands for another commit.
+    #[tokio::test]
+    async fn checks_again_after_the_card() {
+        let s = Setup::new().await;
+        s.set(ApprovePrPushes::AlwaysAsk);
+        let five = s.tip("five");
+        let shown = s.commit_on(B, &five, "b");
+        let (_, result) = s
+            .answered(B, &[(5, "HEAD")], true, || {
+                commit(&s.worktree(B), "later", "new\n");
+            })
+            .await;
+        result.unwrap();
+        assert_eq!(s.tip("five"), shown);
+
+        let next = s.commit_on(B, &shown, "c");
+        let (_, result) = s
+            .answered(B, &[(5, &next)], true, || {
+                s.nodes.lock().unwrap().get_mut(&5).unwrap()["state"] = "MERGED".into();
+            })
+            .await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("merged"));
+        assert_eq!(s.tip("five"), shown);
+        s.nodes.lock().unwrap().get_mut(&5).unwrap()["state"] = "OPEN".into();
+
+        // A session that only pushed to the PR takes it over.
+        let (_, result) = s
+            .answered(A, &[(6, &s.commit_on(A, &s.tip("six"), "x"))], true, || {})
+            .await;
+        result.unwrap();
+        let (_, result) = s
+            .answered(B, &[(5, &next)], true, || {
+                s.manage(B, &[(5, "five", false)]);
+            })
+            .await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("changed while"));
+        assert_eq!(s.tip("five"), shown);
+    }
+
+    /// `update_prs` neither replaces nor closes over another session's
+    /// commits, also when it's tried again, until the session has merged
+    /// them (AGENT-STACK-LEASE-3).
+    #[tokio::test]
+    async fn update_prs_keeps_another_sessions_commits() {
+        let s = Setup::new().await;
+        let (main, six) = (s.tip("main"), s.tip("six"));
+        let theirs = s.commit_on(B, &six, "b");
+        s.push(B, &[(6, &theirs)]).await.unwrap();
+
+        // Amended commits, and a call that leaves #6 out.
+        let low = s.commit_on(A, &main, "five");
+        for with_six in [true, true, false, false] {
+            let high = s.commit_on(A, &low, "six");
+            let mut prs = vec![(5, low.as_str()), (6, high.as_str())];
+            if !with_six {
+                run(&s.worktree(A), &["checkout", "-q", "--detach", &low]);
+                prs.pop();
+            }
+            let five = s.tip("five");
+            let err = format!("{:#}", s.update(A, &prs).await.unwrap_err());
+            assert!(err.contains(&format!("six is at {theirs}")), "{err}");
+            assert_eq!((s.tip("five"), s.tip("six")), (five, theirs.clone()));
+        }
+        assert!(s.mutations.lock().unwrap().is_empty());
+
+        // A push that names their head counts it as seen, but isn't one.
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
+        let same = s.merge(A, &theirs);
+        assert_eq!(same, theirs);
+        let text = s.push(A, &[(6, &same)]).await.unwrap();
+        assert!(text.contains("already"), "{text}");
+        let db = &s.state.db;
+        assert_eq!(db.seen_heads(A, "owner/name").unwrap()[&6], theirs);
+        s.push(A, &[(5, &s.tip("five"))]).await.unwrap();
+        let theirs = s.commit_on(B, &theirs, "c");
+        s.push(B, &[(6, &theirs)]).await.unwrap();
+
+        // Merged and pushed, the commits are the session's to replace.
+        s.commit_on(A, &six, "a");
+        let merged = s.merge(A, &theirs);
+        s.push(A, &[(6, &merged)]).await.unwrap();
+        let high = s.commit_on(A, &low, "six");
+        s.update(A, &[(5, &low), (6, &high)]).await.unwrap();
+        assert_eq!((s.tip("five"), s.tip("six")), (low.clone(), high));
+
+        // And to close.
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &low]);
+        let _ = s.update(A, &[(5, &low)]).await;
+        assert!(!s.mutations.lock().unwrap().is_empty());
+    }
+
+    /// A tip that contains another session's commits goes through without
+    /// `push_prs`, for a PR the session took over too.
+    #[tokio::test]
+    async fn update_prs_takes_a_tip_that_contains_the_head() {
+        for taken in [false, true] {
+            let s = Setup::new().await;
+            s.manage(A, &[(5, "five", taken)]);
+            let theirs = s.commit_on(B, &s.tip("five"), "b");
+            s.push(B, &[(5, &theirs)]).await.unwrap();
+            let tip = s.commit_on(A, &theirs, "a");
+            s.update(A, &[(5, &tip)]).await.unwrap();
+            assert_eq!(s.tip("five"), tip);
+        }
+    }
+
+    /// `update_prs` replaces commits as before after the session's own
+    /// `push_prs`, for a PR it took over too, and for a session from
+    /// before heads were recorded.
+    #[tokio::test]
+    async fn update_prs_works_after_push_prs() {
+        for taken in [false, true] {
+            let s = Setup::new().await;
+            s.manage(A, &[(5, "five", taken)]);
+            let next = s.commit_on(A, &s.tip("five"), "a");
+            s.push(A, &[(5, &next)]).await.unwrap();
+            let amended = s.commit_on(A, &s.tip("main"), "amended");
+            s.update(A, &[]).await.unwrap();
+            assert_eq!(s.tip("five"), amended);
+        }
+
+        let s = Setup::new().await;
+        let old = "cccccccc-2222-4333-8444-555555555555";
+        s.session(old, &s.tip("main"), |_| {});
+        let landed = Landed::PullRequest {
+            number: 5,
+            url: "u".into(),
+            branch: "five".into(),
+        };
+        s.state.db.set_agent_landed(old, &landed).unwrap();
+        let replaced = s.commit_on(old, &s.tip("main"), "old");
+        s.update(old, &[(5, &replaced)]).await.unwrap();
+        assert_eq!(s.tip("five"), replaced);
+    }
+
+    /// GitHub rebases a stack whose bottom PR merged, which doesn't keep the
+    /// session from pushing its own rebased commits, but anything added to
+    /// GitHub's does.
+    #[tokio::test]
+    async fn update_prs_replaces_a_stack_github_rebased() {
+        for added in ["none", "commit", "merge"] {
+            let s = Setup::new().await;
+            let up = &s.fx.upstream;
+            let six = s.tip("six");
+            run(up, &["merge", "-q", "--squash", "five"]);
+            run(up, &["commit", "-qm", "Squashed"]);
+            run(up, &["checkout", "-q", "six"]);
+            run(up, &["rebase", "-q", "--onto", "main", "five"]);
+            match added {
+                "commit" => drop(commit(up, "other", "1\n")),
+                "merge" => {
+                    run(up, &["checkout", "-qb", "side", "main"]);
+                    commit(up, "six", "their fix\n");
+                    run(up, &["checkout", "-q", "six"]);
+                    run(up, &["merge", "-q", "-s", "ours", "--no-edit", "side"]);
+                }
+                _ => {}
+            }
+            run(up, &["checkout", "-q", "main"]);
+            commit(up, "later", "1\n");
+            {
+                let mut nodes = s.nodes.lock().unwrap();
+                nodes.get_mut(&5).unwrap()["state"] = "MERGED".into();
+                nodes.get_mut(&6).unwrap()["baseRefName"] = "main".into();
+            }
+            let theirs = s.tip("six");
+            assert_ne!(theirs, six);
+            let main = s.tip("main");
+            s.fx.clone.fetch_commits(std::slice::from_ref(&main));
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &main]);
+            run(&s.worktree(A), &["cherry-pick", &six]);
+            let ours = head(&s.worktree(A));
+            let result = s.update(A, &[(6, &ours)]).await;
+            assert_eq!(result.is_ok(), added == "none", "{added}: {result:?}");
+            assert_eq!(s.tip("six"), if added == "none" { ours } else { theirs });
+        }
+    }
+
+    /// A fast-forward to another session's commits, which needs no push,
+    /// neither shows a card nor makes a PR the session's own.
+    #[tokio::test]
+    async fn naming_a_prs_own_head_isnt_a_push() {
+        let s = Setup::new().await;
+        s.set(ApprovePrPushes::AlwaysAsk);
+        s.push(B, &[(5, &s.tip("five"))]).await.unwrap();
+        assert!(s.requests(B).is_empty());
+        assert!(s.state.db.agent_pr_list(B).unwrap().is_empty());
+
+        s.manage(B, &[(5, "five", true)]);
+        let theirs = commit_upstream(&s, "five");
+        // The refusal fetches the head.
+        let behind = s.commit_on(B, &s.tip("six"), "behind");
+        s.refused(B, &[(5, &behind)], &theirs).await;
+        s.push(B, &[(5, &theirs)]).await.unwrap();
+        let b = s.state.db.agent(B).unwrap().unwrap();
+        assert_eq!(agent::landed_prs(&b)[0].lease, Some(theirs.clone()));
+        let next = s.commit_on(B, &theirs, "b");
+        let (card, _) = s.answered(B, &[(5, &next)], true, || {}).await;
+        assert!(card.is_some());
+    }
+
+    fn commit_upstream(s: &Setup, branch: &str) -> String {
+        run(&s.fx.upstream, &["checkout", "-q", branch]);
+        let sha = commit(&s.fx.upstream, "theirs", "1\n");
+        run(&s.fx.upstream, &["checkout", "-q", "main"]);
+        sha
+    }
+
+    /// A session that only pushed to a PR goes on updating its own ones
+    /// without naming them.
+    #[tokio::test]
+    async fn update_prs_works_for_a_session_that_only_pushed() {
+        let s = Setup::new().await;
+        s.manage(B, &[(6, "six", false)]);
+        s.nodes.lock().unwrap().get_mut(&6).unwrap()["baseRefName"] = "main".into();
+        let next = s.commit_on(B, &s.tip("five"), "b");
+        s.push(B, &[(5, &next)]).await.unwrap();
+        let own = s.commit_on(B, &s.tip("main"), "own");
+        s.update(B, &[]).await.unwrap();
+        assert_eq!((s.tip("five"), s.tip("six")), (next, own));
+        // Managing the PR ends that, so losing it is noticed again.
+        assert_eq!(s.state.db.open_own_prs(B, "owner/name").unwrap(), [6]);
+        s.manage(B, &[(5, "five", true)]);
+        assert_eq!(s.state.db.open_own_prs(B, "owner/name").unwrap(), [5, 6]);
+    }
+}
