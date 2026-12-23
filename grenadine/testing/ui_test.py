@@ -12070,6 +12070,26 @@ chmod 755 "$script"
         ).to_be_enabled()
         expect(self.bar()).to_have_count(0)
 
+    def test_failed_fetch(self) -> None:
+        self.push("Fetched before")
+        self.page.goto(self.url + "#/debug")
+        expect(self.section().locator("li").first).to_have_text("Fetched before")
+        note = self.section().get_by_text("Couldn't fetch")
+        expect(note).to_have_count(0)
+
+        self.push("Not fetched")
+        bare = self.gh.repo(scenarios.REPO).bare
+        gone = bare.with_name("gone")
+        bare.rename(gone)
+        self.addCleanup(gone.rename, bare)
+        self.page.reload()
+        expect(note).to_be_visible()
+        expect(self.section().locator("li").first).to_have_text("Fetched before")
+        expect(self.section().locator(".error")).to_have_count(0)
+        expect(
+            self.section().get_by_role("button", name="Update and restart")
+        ).to_be_enabled()
+
     def test_waits_for_sessions(self) -> None:
         self.start_session()
         session = self.page.url

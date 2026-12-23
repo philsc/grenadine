@@ -279,6 +279,9 @@ fn Server(running: CommitInfo) -> impl IntoView {
                     </ul>
                 }.into_any(),
             }}
+            {move || matches!(check.get(), Some(Ok(c)) if c.stale).then(|| view! {
+                <p class="muted">"Couldn't fetch; showing the last fetched origin/main."</p>
+            })}
             <button on:click=start disabled=disabled>{label}</button>
             {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
         </section>

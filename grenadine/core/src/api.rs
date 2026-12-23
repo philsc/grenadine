@@ -1441,6 +1441,9 @@ pub struct UpdateStatus {
 pub struct UpdateCheck {
     /// The commits that aren't running yet, newest first.
     pub behind: Vec<CommitInfo>,
+    /// Whether the newest commits couldn't be fetched, so that `behind` only
+    /// goes up to the ones fetched last.
+    pub stale: bool,
 }
 
 /// A login shell in an agent session's worktree.
