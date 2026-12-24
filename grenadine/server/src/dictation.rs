@@ -1168,7 +1168,8 @@ mod tests {
     /// Transcribes a 16 kHz mono WAV with a real model, phrase by phrase
     /// as a recording would be. Run by hand with
     /// `--test_env=WHISPER_MODEL=... --test_env=WHISPER_WAV=...
-    /// --test_arg=--ignored --test_arg=real_model --test_output=all`.
+    /// --test_sharding_strategy=disabled --test_arg=--ignored
+    /// --test_arg=real_model --test_output=all`.
     #[test]
     #[ignore]
     fn real_model() {
@@ -1198,8 +1199,8 @@ mod tests {
     /// Streams a 16 kHz mono WAV through a session in real time with real
     /// models and prints when each message arrives. Run by hand with
     /// `--test_env=WHISPER_MODEL=... --test_env=WHISPER_PREVIEW_MODEL=...
-    /// --test_env=WHISPER_WAV=... --test_arg=--ignored
-    /// --test_arg=real_session --test_arg=--nocapture`.
+    /// --test_env=WHISPER_WAV=... --test_sharding_strategy=disabled
+    /// --test_arg=--ignored --test_arg=real_session --test_arg=--nocapture`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn real_session() {
