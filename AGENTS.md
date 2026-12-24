@@ -12,7 +12,7 @@ Never invoke these tools directly, even if they are installed on the host:
 - `node`, `npm`, `npx`, `pnpm`
 - `prettier`, `ruff`, `buildifier`, `taplo`
 
-The `Cargo.toml` files exist only so that crate_universe and rust-analyzer see the same dependencies as Bazel. They are not a second build system.
+The `Cargo.toml` files exist only so that rules_rs and rust-analyzer see the same dependencies as Bazel. They are not a second build system.
 
 Use plain `bazel` commands. `.bazelrc` already configures what this repo needs. Additional flags are not necessary.
 
@@ -61,12 +61,10 @@ Rust crates: edit the relevant `Cargo.toml`, then run:
 
 ```sh
 bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace --manifest-path=$PWD/Cargo.toml
-CARGO_BAZEL_REPIN=1 bazel mod tidy
+bazel mod tidy
 ```
 
 This is the only permitted use of cargo, and only through the Bazel wrapper above.
-
-Reformatting a `Cargo.toml` changes the manifest digest in `cargo-bazel-lock.json`, so rerun `CARGO_BAZEL_REPIN=1 bazel mod tidy` afterwards.
 
 Python packages: edit `requirements.in`, then run `bazel run //:requirements`. `bazel test //:requirements_test` checks that the lock is up to date. It's tagged `manual` because it needs the network, so `bazel test //...` skips it; run it by hand after changing `requirements.in`.
 
