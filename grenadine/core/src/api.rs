@@ -83,19 +83,20 @@ pub fn with_skill(prompt: &str, skill: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalSettings {
-    /// When `update_prs` asks before it pushes onto the PR a session
-    /// started from.
+    /// When `update_prs` and `push_prs` ask before they push to a PR.
     pub approve_pr_pushes: ApprovePrPushes,
 }
 
 /// Whether a session that started from a PR asks the user before
-/// `update_prs` stacks pull requests on that PR or replaces its commits.
+/// `update_prs` stacks pull requests on that PR or replaces its commits,
+/// and any session before `push_prs` adds commits to that PR or to one it
+/// doesn't manage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovePrPushes {
     #[default]
     AlwaysAsk,
-    /// Asks only when the PR's author isn't the viewer.
+    /// Asks only when the author of one of the PRs isn't the viewer.
     UnlessMine,
     NeverAsk,
 }

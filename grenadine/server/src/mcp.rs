@@ -9,7 +9,8 @@
 //! see what a command it asked the user to run printed. `show_image` puts
 //! an image, such as a screenshot, into the transcript. `update_prs` and
 //! `land_on_checkout` land the session's work the way the page's wrap-up
-//! does, from inside the agent's own turn. `edit_pr` changes a PR's title
+//! does, from inside the agent's own turn. `push_prs` adds commits to any
+//! open PR. `edit_pr` changes a PR's title
 //! and description. `handoff` starts a new
 //! session, with a fresh context, once the user agrees.
 
@@ -29,6 +30,7 @@ use grenadine_core::api::{
 use serde_json::{Value, json};
 
 use crate::agent::{self, Decision};
+use crate::push_prs::push_prs;
 use crate::reflow::{COMMIT_WIDTH, overlong, reflow};
 use crate::sync::State;
 
@@ -58,12 +60,13 @@ const IDLE: Duration = Duration::from_secs(3);
 
 /// The tools agents may use without asking: all of this server's but
 /// `approve`, which answers for a permission request.
-pub const ALLOWED_TOOLS: [&str; 10] = [
+pub const ALLOWED_TOOLS: [&str; 11] = [
     "mcp__grenadine__list_terminals",
     "mcp__grenadine__read_terminal",
     "mcp__grenadine__wait_for_terminal",
     "mcp__grenadine__show_image",
     "mcp__grenadine__update_prs",
+    "mcp__grenadine__push_prs",
     "mcp__grenadine__land_on_checkout",
     "mcp__grenadine__session_pr",
     "mcp__grenadine__manage_prs",
@@ -286,7 +289,10 @@ pub async fn handle(
                     own branch and needs its own entry in `prs`. Pull requests another \
                     session took over from this one can't be updated or closed anymore. \
                     The titles and descriptions of pull requests that are already open are \
-                    left alone; change those with edit_pr.",
+                    left alone; change those with edit_pr. A call that would replace or \
+                    close a pull request with commits this session hasn't seen, e.g. another \
+                    session's, is refused as a whole and names them. To only add commits to \
+                    open pull requests, whoever manages them, use push_prs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -315,6 +321,40 @@ pub async fn handle(
                             },
                         },
                     },
+                },
+            }, {
+                "name": "push_prs",
+                "description": "Adds commits to open pull requests of this session's \
+                    repository, whether this session, another one or nobody manages them. It \
+                    only adds: each `commit` must contain its pull request's current head on \
+                    GitHub, and that of a pull request stacked on another one listed must \
+                    contain that one's `commit` too; merge commits are fine. All of them are \
+                    pushed or none. When a pull request moved on, the call is refused and says \
+                    to which commit, already fetched: merge it and call this again. Pull \
+                    requests left out aren't touched, and none is opened, closed, retargeted \
+                    or rewritten; use update_prs for that. Pull requests from forks can't be \
+                    pushed to. The user may be asked first, unless this session opened the \
+                    pull requests or pushed to them as their manager.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prs": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "pr": {"type": "integer"},
+                                    "commit": {
+                                        "type": "string",
+                                        "description": "A full or abbreviated SHA of the \
+                                            pull request's new tip commit.",
+                                    },
+                                },
+                                "required": ["pr", "commit"],
+                            },
+                        },
+                    },
+                    "required": ["prs"],
                 },
             }, {
                 "name": "land_on_checkout",
@@ -486,6 +526,7 @@ pub async fn handle(
                 "update_prs" => {
                     update_prs(&state, &id, &agent::approval_id("update_prs"), args).await
                 }
+                "push_prs" => push_prs(&state, &id, &agent::approval_id("push_prs"), args).await,
                 "land_on_checkout" => land_on_checkout(&state, &id).await,
                 "session_pr" => session_pr(&state, &session).await,
                 "manage_prs" => {
@@ -605,7 +646,9 @@ async fn update_prs(
                 "stack": format!("Joins #{number}'s GitHub stack when #{number} is its top or in no stack."),
             }),
         };
-        let decision = match skips_approval(state, &session, pr.as_ref()).await {
+        let author = pr.as_ref().map(|pr| [pr.summary.author.as_str()]);
+        let authors = author.as_ref().map(|a| a.as_slice());
+        let decision = match skips_approval(state, &session, authors).await {
             Some(message) => Some(agent::answer_unasked(
                 state,
                 id,
@@ -638,14 +681,14 @@ async fn update_prs(
     Ok(out)
 }
 
-/// Why the global settings let `update_prs` push onto the session's
-/// source PR `pr` without asking; `None` when the user is asked.
-/// Unattended reviews are never let through, and a PR or viewer that
-/// isn't known is asked about.
-async fn skips_approval(
+/// Why the global settings let the session push to PRs by `authors`
+/// without asking; `None` when the user is asked. Unattended reviews are
+/// never let through, and authors or a viewer that aren't known are asked
+/// about.
+pub(crate) async fn skips_approval(
     state: &State,
     session: &AgentSession,
-    pr: Option<&grenadine_core::api::PrDetail>,
+    authors: Option<&[&str]>,
 ) -> Option<&'static str> {
     if session.kind == SessionKind::AutoReview {
         return None;
@@ -661,11 +704,12 @@ async fn skips_approval(
         ApprovePrPushes::AlwaysAsk => None,
         ApprovePrPushes::NeverAsk => Some("Allowed by the Approve PR pushes setting."),
         ApprovePrPushes::UnlessMine => {
-            let author = &pr?.summary.author;
+            let authors = authors?;
             match state.viewer_login().await {
-                Ok(me) if me == *author => {
-                    Some("Allowed by the Approve PR pushes setting: the PR is yours.")
-                }
+                Ok(me) if authors.iter().all(|a| *a == me) => Some(match authors.len() {
+                    1 => "Allowed by the Approve PR pushes setting: the PR is yours.",
+                    _ => "Allowed by the Approve PR pushes setting: the PRs are yours.",
+                }),
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!("can't look up the viewer's login: {e:#}");
@@ -1188,6 +1232,7 @@ mod tests {
                 "wait_for_terminal",
                 "show_image",
                 "update_prs",
+                "push_prs",
                 "land_on_checkout",
                 "session_pr",
                 "manage_prs",

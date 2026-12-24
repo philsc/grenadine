@@ -308,6 +308,24 @@ impl Repo {
         Ok(())
     }
 
+    /// Pushes each of `refs`, a commit and a branch, like `push_commits`,
+    /// but only if every branch's tip is contained in its new commit.
+    pub fn add_commits(&self, refs: &[(String, String)]) -> Result<()> {
+        let mut args = vec![
+            "push".to_owned(),
+            "--quiet".into(),
+            "--atomic".into(),
+            self.fetch_url(),
+        ];
+        args.extend(
+            refs.iter()
+                .map(|(sha, branch)| format!("{sha}:refs/heads/{branch}")),
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.git(&args)?;
+        Ok(())
+    }
+
     /// Which of `branches` exist on the GitHub repository.
     pub fn remote_branches(&self, branches: &[String]) -> Result<BTreeSet<String>> {
         let mut found = BTreeSet::new();
@@ -354,18 +372,19 @@ impl Repo {
         self.git_ok(&["check-ref-format", "--branch", name])
     }
 
-    /// Deletes the GitHub repository's `branches`, all or none of them.
-    pub fn delete_branches(&self, branches: &[String]) -> Result<()> {
+    /// Deletes the GitHub repository's `branches`, all or none of them. One
+    /// that comes with a commit is only deleted while it's still there.
+    pub fn delete_branches(&self, branches: &[(String, Option<String>)]) -> Result<()> {
         if branches.is_empty() {
             return Ok(());
         }
-        let mut args = vec![
-            "push".to_owned(),
-            "--quiet".into(),
-            "--atomic".into(),
-            self.fetch_url(),
-        ];
-        args.extend(branches.iter().map(|b| format!(":refs/heads/{b}")));
+        let mut args = vec!["push".to_owned(), "--quiet".into(), "--atomic".into()];
+        args.extend(branches.iter().filter_map(|(b, at)| {
+            let at = at.as_ref()?;
+            Some(format!("--force-with-lease=refs/heads/{b}:{at}"))
+        }));
+        args.push(self.fetch_url());
+        args.extend(branches.iter().map(|(b, _)| format!(":refs/heads/{b}")));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.git(&args)?;
         Ok(())
@@ -413,6 +432,46 @@ impl Repo {
             .collect())
     }
 
+    /// Whether all that `new` has beyond `old` and `trunk` are copies of
+    /// `old`'s commits, as after a rebase. A merge commit isn't one, since
+    /// it may hold changes of its own. Neither is a commit that differs only
+    /// in whitespace, which `git cherry` would take for a copy, or only in
+    /// its message.
+    pub fn only_replays(&self, old: &str, new: &str, trunk: &str) -> bool {
+        self.unseen_commits(old, new, trunk)
+            .is_ok_and(|unseen| !unseen)
+    }
+
+    /// Whether `new` has commits beyond `old` and `trunk` that aren't copies
+    /// of `old`'s.
+    fn unseen_commits(&self, old: &str, new: &str, trunk: &str) -> Result<bool> {
+        let (old_, new_, trunk_) = (format!("^{old}"), format!("^{new}"), format!("^{trunk}"));
+        if !self
+            .git(&["rev-list", "--merges", new, &old_, &trunk_])?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        let patches = |tip: &str, without: &str| -> Result<Vec<(Option<String>, String)>> {
+            self.git(&["rev-list", "--no-merges", tip, without, &trunk_])?
+                .lines()
+                .map(|sha| {
+                    let patch = self.diff_patch_id(&format!("{sha}^"), sha)?;
+                    // Plumbing, so the user's log settings don't apply.
+                    let args = ["rev-list", "-1", "--no-commit-header", "--format=%B", sha];
+                    let message = self.git(&args)?;
+                    Ok((patch, message))
+                })
+                .collect()
+        };
+        let added = patches(new, &old_)?;
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let seen = patches(old, &new_)?;
+        Ok(added.iter().any(|patch| !seen.contains(patch)))
+    }
+
     /// Runs git in the worktree at `path` and returns its stdout.
     fn git_in(&self, path: &Path, args: &[&str]) -> Result<String> {
         let path = path.to_str().context("the worktree path isn't UTF-8")?;
@@ -424,6 +483,13 @@ impl Repo {
     /// The commit checked out in the worktree at `path`.
     pub fn worktree_head(&self, path: &Path) -> Result<String> {
         Ok(self.git_in(path, &["rev-parse", "HEAD"])?.trim().to_owned())
+    }
+
+    /// The full SHA of the commit that `rev` names in the worktree at `path`.
+    pub fn worktree_commit(&self, path: &Path, rev: &str) -> Result<String> {
+        let rev = format!("{rev}^{{commit}}");
+        let args = ["rev-parse", "--verify", "--end-of-options", &rev];
+        Ok(self.git_in(path, &args)?.trim().to_owned())
     }
 
     /// Why the worktree at `path` isn't ready to land, e.g. the files with
