@@ -435,7 +435,8 @@ impl Repo {
     /// Whether all that `new` has beyond `old` and `trunk` are copies of
     /// `old`'s commits, as after a rebase. A merge commit isn't one, since
     /// it may hold changes of its own. Neither is a commit that differs only
-    /// in whitespace, which `git cherry` would take for a copy.
+    /// in whitespace, which `git cherry` would take for a copy, or only in
+    /// its message.
     pub fn only_replays(&self, old: &str, new: &str, trunk: &str) -> bool {
         self.unseen_commits(old, new, trunk)
             .is_ok_and(|unseen| !unseen)
@@ -451,18 +452,24 @@ impl Repo {
         {
             return Ok(true);
         }
-        let ids = |tip: &str, without: &str| -> Result<Vec<Option<String>>> {
+        let patches = |tip: &str, without: &str| -> Result<Vec<(Option<String>, String)>> {
             self.git(&["rev-list", "--no-merges", tip, without, &trunk_])?
                 .lines()
-                .map(|sha| self.diff_patch_id(&format!("{sha}^"), sha))
+                .map(|sha| {
+                    let patch = self.diff_patch_id(&format!("{sha}^"), sha)?;
+                    // Plumbing, so the user's log settings don't apply.
+                    let args = ["rev-list", "-1", "--no-commit-header", "--format=%B", sha];
+                    let message = self.git(&args)?;
+                    Ok((patch, message))
+                })
                 .collect()
         };
-        let added = ids(new, &old_)?;
+        let added = patches(new, &old_)?;
         if added.is_empty() {
             return Ok(false);
         }
-        let seen = ids(old, &new_)?;
-        Ok(added.iter().any(|id| !seen.contains(id)))
+        let seen = patches(old, &new_)?;
+        Ok(added.iter().any(|patch| !seen.contains(patch)))
     }
 
     /// Runs git in the worktree at `path` and returns its stdout.

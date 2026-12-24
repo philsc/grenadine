@@ -4,6 +4,7 @@
 //! pull request's branch, and a plain push enforces that even when the
 //! branch moves between the check and the push.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,6 +35,8 @@ struct Target {
     author: Option<String>,
     branch: String,
     base: String,
+    /// Where its branch is on GitHub.
+    head: String,
     /// Its new tip.
     tip: String,
     /// The commits the push adds, oldest first, as SHA and subject; none
@@ -66,9 +69,10 @@ pub async fn push_prs(
             bail!("#{} can only have one commit in `prs`", spec.pr);
         }
     }
+    let mut approved = BTreeMap::new();
     let asked = needs_asking(&session, &specs);
     if !asked.is_empty() {
-        let targets = check(state, &session, &specs, false).await?;
+        let targets = check(state, &session, &specs, None).await?;
         ask(state, &session, tool_use, &targets, &asked).await?;
         // The card may have been open for long. The commits stay the ones
         // the user saw, whatever the names in `prs` stand for now.
@@ -82,8 +86,13 @@ pub async fn push_prs(
                  nothing was pushed; call push_prs again."
             );
         }
+        approved = targets
+            .into_iter()
+            .filter(|t| asked.contains(&t.number))
+            .map(|t| (t.number, t.head))
+            .collect();
     }
-    let targets = check(state, &session, &specs, true).await?;
+    let targets = check(state, &session, &specs, Some(approved)).await?;
     let (pushed, seen): (Vec<_>, Vec<_>) = targets.iter().partition(|t| !t.added.is_empty());
     let heads = |targets: Vec<&Target>| -> Vec<(u64, String)> {
         targets.iter().map(|t| (t.number, t.tip.clone())).collect()
@@ -183,12 +192,13 @@ async fn ask(
 }
 
 /// Looks up the pull requests of `specs` and checks that each can take its
-/// commit; with `push`, also pushes them.
+/// commit; with `push`, also pushes them. `push` has the heads that pull
+/// requests were at when the user was asked about them.
 async fn check(
     state: &Arc<State>,
     session: &AgentSession,
     specs: &[Spec],
-    push: bool,
+    push: Option<BTreeMap<u64, String>>,
 ) -> Result<Vec<Target>> {
     let cloned = state
         .repos
@@ -222,6 +232,7 @@ async fn check(
             author: pr["author"]["login"].as_str().map(str::to_owned),
             branch: text("headRefName"),
             base: text("baseRefName"),
+            head: String::new(),
             tip: commit.clone(),
             added: Vec::new(),
         });
@@ -239,12 +250,34 @@ async fn check(
             })?;
         }
         check_tips(&repo, &mut targets)?;
-        if push {
+        if let Some(approved) = push {
+            check_approved(&repo, &targets, &approved)?;
             push_tips(&repo, &mut targets)?;
         }
         Ok(targets)
     })
     .await?
+}
+
+/// Refuses to push commits the user wasn't shown. The card lists what each
+/// tip adds to the head in `approved`, so the push adds more than that
+/// exactly when the branch doesn't contain that head anymore.
+fn check_approved(repo: &Repo, targets: &[Target], approved: &BTreeMap<u64, String>) -> Result<()> {
+    for t in targets {
+        if let Some(shown) = approved.get(&t.number)
+            && !repo.is_ancestor(shown, &t.head)
+        {
+            bail!(
+                "Nothing was pushed: #{} was at {shown} when the user was asked, but its branch \
+                 was rewritten since and is at {} now. The push would bring back commits that \
+                 the user wasn't shown. Leave them out if they were dropped on purpose, and \
+                 call push_prs again.",
+                t.number,
+                t.head
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Pushes the checked `targets`. When one moved since the check, the
@@ -296,6 +329,7 @@ fn check_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
             ));
             continue;
         }
+        t.head.clone_from(head);
         t.added = repo
             .commits(head, &t.tip)?
             .iter()
@@ -593,6 +627,41 @@ mod tests {
         api
     }
 
+    /// A PR's branch that is rewound while the card is open would get back
+    /// commits that the card didn't list (AGENT-PUSH-3).
+    #[tokio::test]
+    async fn refuses_commits_the_card_didnt_list() {
+        let s = Setup::new().await;
+        let old = s.tip("five");
+        let dropped = s.commit_on(B, &old, "dropped");
+        let next = s.commit_on(B, &dropped, "next");
+        let six = s.tip("six");
+        s.commit_on(B, &six, "high");
+        let high = s.merge(B, &dropped);
+        let up = &s.fx.upstream;
+        let rewind = || drop(run(up, &["branch", "-qf", "five", &old]));
+        // The second call lists #5 at its own head, which the card omits.
+        for prs in [vec![(5, &*next)], vec![(5, &*dropped), (6, &*high)]] {
+            s.set(ApprovePrPushes::NeverAsk);
+            s.push(B, &[(5, &dropped)]).await.unwrap();
+            s.set(ApprovePrPushes::AlwaysAsk);
+            let (card, result) = s.answered(B, &prs, true, rewind).await;
+            let card = card.expect("no card");
+            assert!(
+                !card.contains("\"pr\":5") || !card.contains(short(&dropped)),
+                "{card}"
+            );
+            let text = format!("{:#}", result.expect_err("pushed"));
+            assert!(text.contains(&format!("#5 was at {dropped}")), "{text}");
+            assert_eq!((s.tip("five"), s.tip("six")), (old.clone(), six.clone()));
+        }
+        // Asked again, the user sees the dropped commit too.
+        let (card, result) = s.answered(B, &[(5, &next)], true, || {}).await;
+        assert!(card.unwrap().contains(short(&dropped)));
+        result.unwrap();
+        assert_eq!(s.tip("five"), next);
+    }
+
     /// Two sessions add commits to one PR in turn. The one that's behind
     /// is told the new head, which it merges, and only the manager stays
     /// one (AGENT-PUSH-1, AGENT-PUSH-4).
@@ -664,6 +733,7 @@ mod tests {
             author: None,
             branch: branch.into(),
             base: String::new(),
+            head: String::new(),
             tip: tip.into(),
             added: Vec::new(),
         };
@@ -937,7 +1007,7 @@ mod tests {
     /// GitHub's does.
     #[tokio::test]
     async fn update_prs_replaces_a_stack_github_rebased() {
-        for added in ["none", "commit", "merge", "whitespace"] {
+        for added in ["none", "commit", "merge", "whitespace", "message"] {
             let s = Setup::new().await;
             let up = &s.fx.upstream;
             let six = s.tip("six");
@@ -957,6 +1027,7 @@ mod tests {
                     std::fs::write(up.join("six"), " 1\n").unwrap();
                     run(up, &["commit", "-qa", "--amend", "--no-edit"]);
                 }
+                "message" => drop(run(up, &["commit", "-q", "--amend", "-m", "reworded"])),
                 _ => {}
             }
             run(up, &["checkout", "-q", "main"]);

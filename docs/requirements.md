@@ -832,7 +832,7 @@ commits, or to close a PR, whose branch isn't at the head the session last
 saw: where it started from the PR or took it over, or what it last pushed
 there. A push whose tip contains the branch's current head is always fine,
 and so is a branch that was only rebased, whose new commits all are copies
-of ones the session saw, whitespace included.
+of ones the session saw, down to the whitespace and the messages.
 A refusal must change nothing on GitHub, fetch the new heads, name them,
 and not count them as seen. A session from before heads were recorded
 isn't held to this until its next push.
@@ -862,9 +862,11 @@ pushes" setting, before it pushes to a PR the session doesn't manage, one
 it took over and hasn't pushed to yet, or the one it started from. "Ask
 unless my PR" must only skip the question when the viewer wrote all of
 these PRs. One request must cover the call, list these PRs with the
-commits it adds, and only show once the checks passed. Unattended reviews
-must be refused.
-_Why:_ nobody should approve a push that is then refused.
+commits it adds, and only show once the checks passed. A push that would
+add other commits by the time the user answers, since a branch was
+rewritten, must be refused. Unattended reviews must be refused.
+_Why:_ nobody should approve a push that is then refused, or push commits
+they weren't shown.
 
 **AGENT-PUSH-4.** A PR a session added commits to must join the PRs it
 shows, without making the session its manager.
