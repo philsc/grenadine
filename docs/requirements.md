@@ -832,7 +832,7 @@ commits, or to close a PR, whose branch isn't at the head the session last
 saw: where it started from the PR or took it over, or what it last pushed
 there. A push whose tip contains the branch's current head is always fine,
 and so is a branch that was only rebased, whose new commits all are copies
-of ones the session saw.
+of ones the session saw, whitespace included.
 A refusal must change nothing on GitHub, fetch the new heads, name them,
 and not count them as seen. A session from before heads were recorded
 isn't held to this until its next push.

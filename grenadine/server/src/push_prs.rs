@@ -937,7 +937,7 @@ mod tests {
     /// GitHub's does.
     #[tokio::test]
     async fn update_prs_replaces_a_stack_github_rebased() {
-        for added in ["none", "commit", "merge"] {
+        for added in ["none", "commit", "merge", "whitespace"] {
             let s = Setup::new().await;
             let up = &s.fx.upstream;
             let six = s.tip("six");
@@ -952,6 +952,10 @@ mod tests {
                     commit(up, "six", "their fix\n");
                     run(up, &["checkout", "-q", "six"]);
                     run(up, &["merge", "-q", "-s", "ours", "--no-edit", "side"]);
+                }
+                "whitespace" => {
+                    std::fs::write(up.join("six"), " 1\n").unwrap();
+                    run(up, &["commit", "-qa", "--amend", "--no-edit"]);
                 }
                 _ => {}
             }
