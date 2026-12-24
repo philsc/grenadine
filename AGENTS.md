@@ -53,6 +53,7 @@ CI runs the full suite on every PR, so locally run only the tests that a change 
 - Always run the non-UI tests. The command is the same for every change, and Bazel's cache skips the targets that a change doesn't reach.
 - Run UI tests only when the change affects what the UI shows or does. Then run only the tests you added or edited, plus the few that cover the changed feature. A server-only change that `server_test` covers needs no UI tests.
 - `--test_filter` is passed to pytest as `-k`. Join test names with `or` and pass the bare test name, not `Class.test_name`. `-k` matches substrings, so a name also selects every test whose name contains it (e.g. `test_a_merge` also runs `test_a_merge_failing_at_run_time_shows_the_error`); expect a few more tests than you named. A `|` regex makes every shard fail, and a class-qualified name selects nothing but still reports PASSED.
+- To run one `server_test` test, run `bazel test //grenadine/server:server_test --test_sharding_strategy=disabled --test_arg=NAME`. With sharding on, `--test_arg` adds to each shard's tests instead of narrowing them, and Rust tests ignore `--test_filter`.
 - In PR descriptions and replies, say which tests ran locally and that CI runs the rest.
 
 ## Dependencies

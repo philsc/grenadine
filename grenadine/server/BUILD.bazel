@@ -86,10 +86,11 @@ rust_binary(
 rust_test(
     name = "server_test",
     size = "small",
-    # It takes 30 to 45 s in CI, too close to the 60 s that small tests get.
-    timeout = "moderate",
     crate = ":server_lib",
     data = ["//grenadine/testing:fake_acp"],
     env = {"FAKE_ACP": "$(rootpath //grenadine/testing:fake_acp)"},
+    experimental_enable_sharding = True,
+    # The longest test takes about 7 s, so more shards wouldn't help much.
+    shard_count = 8,
     deps = all_crate_deps(normal_dev = True),
 )

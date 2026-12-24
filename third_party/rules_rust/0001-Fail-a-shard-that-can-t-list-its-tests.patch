@@ -1,0 +1,21 @@
+--- a/rust/private/test_sharding_wrapper.sh
++++ b/rust/private/test_sharding_wrapper.sh
+@@ -65,11 +65,15 @@
+ # Enumerate all tests using libtest's --list flag. Sort the list so execution
+ # order does not depend on libtest's output order.
+ # Output format: "test_name: test" - we need to strip the ": test" suffix
+-test_list=$("./${TEST_BINARY}" --list --format terse 2>/dev/null | grep ': test$' | sed 's/: test$//' | LC_ALL=C sort || true)
++if ! listing=$("./${TEST_BINARY}" --list --format terse); then
++    echo "Listing the tests of ${TEST_BINARY} failed" >&2
++    exit 1
++fi
++test_list=$(grep ': test$' <<< "$listing" | sed 's/: test$//' | LC_ALL=C sort || true)
+ 
+-# If no tests found, exit successfully
+ if [[ -z "$test_list" ]]; then
+-    exit 0
++    echo "${TEST_BINARY} lists no tests" >&2
++    exit 1
+ fi
+ 
+ # Filter tests for this shard. Use a stable name hash instead of list position
