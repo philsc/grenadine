@@ -4095,8 +4095,10 @@ fn push_stack(
 /// hasn't seen: each branch must be where the session took it over or last
 /// saw it (`seen`), unless the PR's new tip contains what's there or it was
 /// only rebased onto `trunk`, as GitHub does to a stack whose bottom PR
-/// merged. A session from before heads were recorded isn't held to that.
-/// `heads` are the PRs' heads as GitHub's API has them.
+/// merged. Nor may it undo that someone set a branch back to an older
+/// commit, which a tip that contains that commit would do too. A session
+/// from before heads were recorded isn't held to that. `heads` are the PRs'
+/// heads as GitHub's API has them.
 fn check_heads(
     repo: &Repo,
     planned: &[Planned],
@@ -4123,11 +4125,26 @@ fn check_heads(
         // of an unrelated one here, so GitHub has to confirm that it's the
         // PR's.
         let known = pr.lease.is_none() || (now.is_some() && heads.get(&pr.number) == now);
+        // A tip that is what's there already brings nothing back.
+        let set_back = now.filter(|now| {
+            known && tip != Some(*now) && now != &expect && repo.is_ancestor(now, expect)
+        });
         let safe = now.is_none_or(|now| {
             tip.is_some_and(|tip| repo.is_ancestor(now, tip))
                 || repo.only_replays(expect, now, trunk)
         });
-        if now != Some(expect) && !(known && safe) {
+        if now == Some(expect) || (known && safe && set_back.is_none()) {
+            continue;
+        }
+        if let Some(now) = set_back {
+            moved.push(format!(
+                "- #{}'s branch {} was set back to {now}, without later commits up to {} that \
+                 this session saw there",
+                pr.number,
+                pr.branch,
+                short(expect)
+            ));
+        } else {
             moved.push(format!(
                 "- #{}'s branch {} is at {} in this repository, not at {} as this session last \
                  saw it",
@@ -4140,11 +4157,14 @@ fn check_heads(
     }
     if !moved.is_empty() {
         bail!(
-            "Nothing was pushed or closed, since that could lose commits:\n{}\nIt may have been \
-             pushed to since, e.g. by another session, or come from a fork. Look at the new \
-             commits, which are fetched, merge them into the pull request's own with `git merge \
-             <commit>`, and push the result with push_prs. After that, update_prs can replace \
-             the pull request's commits or close it again.",
+            "Nothing was pushed or closed, since that could lose commits or bring back removed \
+             ones:\n{}\nA branch may have been pushed to since, e.g. by another session, or \
+             come from a fork. Look at the new commits, which are fetched, merge them into the \
+             pull request's own with `git merge <commit>`, and push the result with push_prs. \
+             After that, update_prs can replace the pull request's commits or close it again. \
+             For a branch that was set back, there is nothing to merge: leave out the commits \
+             that were removed on purpose, and name the commit it was set back to in push_prs \
+             before calling update_prs again.",
             moved.join("\n")
         );
     }

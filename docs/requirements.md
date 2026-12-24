@@ -817,8 +817,8 @@ it starts from a stacked one.
 **AGENT-STACK-LEASE-1.** The first push of each PR a session took over
 must only go through while the PR's branch is still at the head
 Grenadine last synced, or, for the PR the session started from, at the
-head it started from, or when the new tip contains the branch's current
-head. Each taken PR keeps its own head branch.
+head it started from, or as AGENT-STACK-LEASE-3 allows. Each taken PR
+keeps its own head branch.
 _Why:_ someone may have pushed to the branch since, and force-pushing
 over it would lose their commits.
 
@@ -830,16 +830,19 @@ session's to do with someone else's PR.
 **AGENT-STACK-LEASE-3.** `update_prs` must refuse to replace a PR's
 commits, or to close a PR, whose branch isn't at the head the session last
 saw: where it started from the PR or took it over, or what it last pushed
-there. A push whose tip contains the branch's current head is always fine,
-and so is a branch that was only rebased, whose new commits all are copies
-of ones the session saw, down to the whitespace and the messages.
+there. A push whose tip contains the branch's current head is fine, and so
+is a branch that was only rebased, whose new commits all are copies of
+ones the session saw, down to the whitespace and the messages. Neither
+holds for a branch that was set back to an ancestor of the head the
+session last saw, unless the push leaves it there.
 A refusal must change nothing on GitHub, fetch the new heads, name them,
 and not count them as seen. A session from before heads were recorded
 isn't held to this until its next push.
 _Why:_ any session can add commits to a PR with `push_prs`, and
 force-pushing over them would lose them. Counting a refused head as seen
 would let the retry do just that. GitHub rebases the rest of a stack
-itself when its bottom PR merges.
+itself when its bottom PR merges. Someone who sets a branch back removed
+commits on purpose, and a push that still has them would undo that.
 
 **AGENT-PUSH-1.** Agents must be able to add commits to any open PR of the
 session's repository with `push_prs`, whichever session manages it. Each

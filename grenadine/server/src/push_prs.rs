@@ -1002,6 +1002,50 @@ mod tests {
         assert_eq!(s.tip("five"), replaced);
     }
 
+    /// A branch that someone set back to drop a commit isn't one that was
+    /// only rebased: `update_prs` doesn't bring the commit back, whether or
+    /// not its tip contains the branch's head, until the session named that
+    /// head (AGENT-STACK-LEASE-3).
+    #[tokio::test]
+    async fn update_prs_doesnt_undo_a_rewind() {
+        for (taken, rebased) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = Setup::new().await;
+            let old = s.tip("five");
+            let dropped = s.commit_on(A, &old, "dropped");
+            s.push(A, &[(5, &dropped)]).await.unwrap();
+            s.manage(A, &[(5, "five", taken)]);
+            run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+
+            let from = if rebased { s.tip("main") } else { old.clone() };
+            let amended = s.commit_on(A, &from, "dropped");
+            for _ in 0..2 {
+                let err = s.update(A, &[(5, &amended)]).await;
+                let err = format!("{:#}", err.expect_err("pushed"));
+                assert!(err.contains(&format!("set back to {old}")), "{err}");
+                assert_eq!(s.tip("five"), old);
+            }
+            s.push(A, &[(5, &old)]).await.unwrap();
+            s.update(A, &[(5, &amended)]).await.unwrap();
+            assert_eq!(s.tip("five"), amended);
+        }
+
+        // A push that drops the commit too has nothing to bring back, e.g.
+        // when it's tried again after the connection was lost.
+        let s = Setup::new().await;
+        let old = s.tip("five");
+        let dropped = s.commit_on(A, &old, "dropped");
+        s.push(A, &[(5, &dropped)]).await.unwrap();
+        s.manage(A, &[(5, "five", false)]);
+        s.state
+            .db
+            .record_seen(A, "owner/name", &[(5, dropped)])
+            .unwrap();
+        run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &old]);
+        s.update(A, &[(5, &old)]).await.unwrap();
+        assert_eq!(s.tip("five"), old);
+    }
+
     /// GitHub rebases a stack whose bottom PR merged, which doesn't keep the
     /// session from pushing its own rebased commits, but anything added to
     /// GitHub's does.
