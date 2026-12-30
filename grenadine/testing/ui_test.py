@@ -9577,6 +9577,44 @@ class AgentTest(ServerTestCase):
             )
             time.sleep(0.1)
 
+    def test_pr_agents_panel_shows_the_question_below_its_header(self) -> None:
+        self.start_pr_session("ask me at length")
+
+        panel = self.pr_page()
+        panel.locator(".pr-agents-toggle").click()
+        mark = panel.locator(".transcript mark.asked").first
+        show = panel.get_by_role("button", name="Show question")
+        expect(show).to_be_visible(timeout=30_000)
+        # As tall as a title that wraps over a few lines makes it.
+        header = panel.locator(".agent-header.compact")
+        header.evaluate("e => { e.style.height = '120px'; }")
+
+        def below_header() -> float:
+            """How far the question's top is below the header's bottom."""
+            question, covering = mark.bounding_box(), header.bounding_box()
+            assert question is not None and covering is not None
+            return question["y"] - covering["y"] - covering["height"]
+
+        # The sticky header doesn't cover the question that the button
+        # scrolls to.
+        show.click()
+        expect(show).to_have_count(0)
+        self.assertGreaterEqual(below_header(), 0)
+
+        # A question that's partly in view needs no button, but one that's
+        # wholly under the header does.
+        main = panel.locator(".agent-page .main")
+        box = mark.bounding_box()
+        assert box is not None
+        main.evaluate(
+            "(e, by) => e.scrollBy(0, by)", below_header() + box["height"] / 2
+        )
+        self.page.wait_for_timeout(500)
+        self.assertLess(below_header(), 0)
+        expect(show).to_have_count(0)
+        main.evaluate("(e, by) => e.scrollBy(0, by)", box["height"])
+        expect(show).to_be_visible()
+
     def test_wrap_up(self) -> None:
         # The server's clone has main checked out, which the work lands on.
         clone = self.clones[self.OTHER_REPO]

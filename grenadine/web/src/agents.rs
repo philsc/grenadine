@@ -3834,8 +3834,19 @@ fn open_question(
     })
 }
 
-/// How far below the top of the pane "Show question" puts the question.
-const QUESTION_MARGIN: f64 = 80.0;
+/// How far below the top of what's visible in the pane "Show question" puts
+/// the question.
+const QUESTION_MARGIN: f64 = 24.0;
+
+/// Where the visible part of a session's `pane` starts. The compact header
+/// sticks to the pane's top and covers what scrolls under it.
+fn visible_top(pane: &web_sys::Element) -> f64 {
+    let top = pane.get_bounding_client_rect().top();
+    pane.query_selector(".agent-header.compact")
+        .ok()
+        .flatten()
+        .map_or(top, |h| h.get_bounding_client_rect().bottom().max(top))
+}
 
 /// A button in the footer that scrolls to the question that waits for the
 /// user, while there is one and none of it is in view.
@@ -3868,7 +3879,7 @@ fn ShowQuestion(
         };
         let marks = marks();
         // The footer covers the end of the pane.
-        let top = pane.get_bounding_client_rect().top();
+        let top = visible_top(&pane);
         let bottom = place
             .try_get_untracked()
             .flatten()
@@ -3877,7 +3888,7 @@ fn ShowQuestion(
         let hidden = !marks.is_empty()
             && !marks.iter().any(|m| {
                 let r = m.get_bounding_client_rect();
-                r.top() >= top && r.bottom() <= bottom
+                r.bottom() > top && r.top() < bottom
             });
         if away.try_get_untracked().is_some_and(|a| a != hidden) {
             away.set(hidden);
@@ -3898,7 +3909,7 @@ fn ShowQuestion(
             let on_size = Closure::<dyn FnMut()>::new(check);
             if let Ok(observer) = web_sys::ResizeObserver::new(on_size.as_ref().unchecked_ref()) {
                 observer.observe(&pane);
-                for part in [".transcript", ".agent-footer"] {
+                for part in [".agent-header", ".transcript", ".agent-footer"] {
                     if let Ok(Some(part)) = pane.query_selector(part) {
                         observer.observe(&part);
                     }
@@ -3927,7 +3938,7 @@ fn ShowQuestion(
         let (Some(pane), Some(first)) = (main.get_value(), marks().into_iter().next()) else {
             return;
         };
-        let below = first.get_bounding_client_rect().top() - pane.get_bounding_client_rect().top();
+        let below = first.get_bounding_client_rect().top() - visible_top(&pane);
         pane.set_scroll_top(pane.scroll_top() + (below - QUESTION_MARGIN) as i32);
     };
     view! {
