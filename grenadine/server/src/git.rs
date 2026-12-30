@@ -414,6 +414,35 @@ impl Repo {
             .collect())
     }
 
+    /// The commits that a branch had at `old` and lost when it was rewritten
+    /// to `new`, newest first, without those on `trunk`. None when `old`
+    /// isn't in this clone anymore.
+    pub fn removed_commits(&self, old: &str, new: &str, trunk: &str) -> Result<Vec<String>> {
+        if !self.has_commit(old) {
+            return Ok(Vec::new());
+        }
+        let out = self.git(&["rev-list", old, &format!("^{new}"), &format!("^{trunk}")])?;
+        Ok(out.lines().map(str::to_owned).collect())
+    }
+
+    /// The `removed_commits` that `tip` still has, so that pushing it would
+    /// bring them back.
+    pub fn restored_commits(
+        &self,
+        old: &str,
+        new: &str,
+        tip: &str,
+        trunk: &str,
+    ) -> Result<Vec<String>> {
+        let mut removed = self.removed_commits(old, new, trunk)?;
+        if !removed.is_empty() {
+            let has = self.removed_commits(tip, new, trunk)?;
+            let has: BTreeSet<&String> = has.iter().collect();
+            removed.retain(|sha| has.contains(sha));
+        }
+        Ok(removed)
+    }
+
     /// Whether all that `new` has beyond `old` and `trunk` are copies of
     /// `old`'s commits, as after a rebase. A merge commit isn't one, since
     /// it may hold changes of its own. Neither is a commit that differs only

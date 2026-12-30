@@ -13,7 +13,7 @@ use grenadine_core::api::{AgentSession, PrKey, ServerEvent, SessionKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agent::{self, Decision, short};
+use crate::agent::{self, Decision, short, short_list};
 use crate::git::Repo;
 use crate::sync::State;
 
@@ -258,11 +258,11 @@ async fn check(
                 )
             })?;
         }
-        check_tips(&repo, &mut targets)?;
+        check_tips(&repo, &mut targets, &seen)?;
         if let Some(approved) = &push {
             check_approved(&repo, &targets, approved)?;
         }
-        check_set_back(&repo, &targets, &seen)?;
+        check_removed(&repo, &targets, &seen)?;
         if let Some(approved) = &push {
             push_tips(&repo, &mut targets, approved)?;
         }
@@ -292,36 +292,68 @@ fn check_approved(repo: &Repo, targets: &[Target], approved: &BTreeMap<u64, Stri
     Ok(())
 }
 
-/// Refuses to undo that someone set a branch back to an older commit than
-/// the session last saw there (`seen`), which a tip built on the removed
-/// commits would do. A card doesn't make up for that: it would list them
-/// like any others. A tip that is the branch's head brings nothing back,
-/// and naming it is how the session says that it knows.
-fn check_set_back(repo: &Repo, targets: &[Target], seen: &BTreeMap<u64, String>) -> Result<()> {
-    let set_back: Vec<String> = targets
-        .iter()
-        .filter_map(|t| {
-            let seen = seen.get(&t.number)?;
-            let back = t.tip != t.head && t.head != *seen && repo.is_ancestor(&t.head, seen);
-            back.then(|| {
-                format!(
-                    "- #{}'s branch `{}` was set back to {}, without later commits up to {} \
-                     that this session saw there",
-                    t.number,
-                    t.branch,
-                    t.head,
-                    short(seen)
-                )
-            })
-        })
-        .collect();
-    if !set_back.is_empty() {
+/// The commits that a push of `t` would bring back: ones its branch had at
+/// `seen`, where the session last saw it, that someone removed since.
+fn restored(repo: &Repo, t: &Target, head: &str, seen: &str) -> Result<Vec<String>> {
+    if t.tip == head || repo.is_ancestor(seen, head) {
+        return Ok(Vec::new());
+    }
+    // Rare enough to look the trunk up only now. Its commits may leave a
+    // branch without anyone having removed them, e.g. in a rebase.
+    let trunk = repo
+        .fetch_default_branch(agent::TRUNK_REF)
+        .context("can't fetch the default branch; nothing was pushed")?;
+    repo.restored_commits(seen, head, &t.tip, &trunk)
+}
+
+/// Refuses to undo that someone removed commits the session last saw on a
+/// branch (`seen`), by setting it back to an older commit or by rewriting
+/// it, which a tip that still has them would do. A card doesn't make up for
+/// that: it would list them like any others. A tip that is the branch's head
+/// brings nothing back, and naming it is how the session says that it knows.
+///
+/// A branch that was only set back takes no other tip at all, since the tip
+/// may have the removed commits in another form, e.g. amended.
+fn check_removed(repo: &Repo, targets: &[Target], seen: &BTreeMap<u64, String>) -> Result<()> {
+    let mut removed = Vec::new();
+    for t in targets {
+        let Some(seen) = seen.get(&t.number) else {
+            continue;
+        };
+        if t.tip == t.head || t.head == *seen {
+            continue;
+        }
+        if repo.is_ancestor(&t.head, seen) {
+            removed.push(format!(
+                "- #{}'s branch `{}` was set back to {}, without later commits up to {} that \
+                 this session saw there",
+                t.number,
+                t.branch,
+                t.head,
+                short(seen)
+            ));
+            continue;
+        }
+        let restored = restored(repo, t, &t.head, seen)?;
+        if !restored.is_empty() {
+            removed.push(format!(
+                "- #{}'s branch `{}` was rewritten and is at {} now, without {}, which this \
+                 session saw there and {} still has",
+                t.number,
+                t.branch,
+                t.head,
+                short_list(&restored),
+                short(&t.tip)
+            ));
+        }
+    }
+    if !removed.is_empty() {
         bail!(
             "Nothing was pushed, since that could bring back removed commits:\n{}\nLeave out the \
              commits that were removed on purpose. Then call push_prs with the commit each \
-             branch was set back to, which pushes nothing but says that this session knows, and \
-             call it again with the new commits.",
-            set_back.join("\n")
+             branch is at now, which pushes nothing but says that this session knows, and call \
+             it again with the new commits.",
+            removed.join("\n")
         );
     }
     Ok(())
@@ -353,9 +385,9 @@ fn push_tips(repo: &Repo, targets: &mut [Target], approved: &BTreeMap<u64, Strin
     }
     let checked: BTreeMap<u64, String> =
         targets.iter().map(|t| (t.number, t.head.clone())).collect();
-    check_tips(repo, targets)?;
+    check_tips(repo, targets, &checked)?;
     check_approved(repo, targets, approved)?;
-    check_set_back(repo, targets, &checked)?;
+    check_removed(repo, targets, &checked)?;
     Err(e)
 }
 
@@ -366,13 +398,16 @@ fn branches(targets: &[Target]) -> Vec<String> {
 /// Fetches where GitHub has the pull requests' branches, refuses tips that
 /// would lose any of their commits, or, for a pull request stacked on
 /// another one of `targets`, that one's, and fills in what each tip adds.
-fn check_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
+/// `seen` is where the session last saw the branches: merging one that was
+/// rewritten since would bring back what was removed, so the error doesn't
+/// advise that.
+fn check_tips(repo: &Repo, targets: &mut [Target], seen: &BTreeMap<u64, String>) -> Result<()> {
     let heads = repo.remote_heads(&branches(targets))?;
     let missing = repo.fetch_commits(&heads.values().cloned().collect::<Vec<_>>());
     if !missing.is_empty() {
         bail!("can't fetch {}; nothing was pushed", missing.join(", "));
     }
-    let mut moved = Vec::new();
+    let (mut moved, mut rewritten) = (Vec::new(), Vec::new());
     for t in targets.iter_mut() {
         let Some(head) = heads.get(&t.branch) else {
             bail!(
@@ -382,6 +417,20 @@ fn check_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
             );
         };
         if !repo.is_ancestor(head, &t.tip) {
+            if let Some(seen) = seen.get(&t.number) {
+                let restored = restored(repo, t, head, seen)?;
+                if !restored.is_empty() {
+                    rewritten.push(format!(
+                        "- #{} is at {head}, which {} doesn't contain. Its branch was rewritten: \
+                         it no longer has {}, which this session saw there. Move this session's \
+                         new commits over with `git rebase --onto {head} {seen}`",
+                        t.number,
+                        short(&t.tip),
+                        short_list(&restored)
+                    ));
+                    continue;
+                }
+            }
             moved.push(format!(
                 "- #{} is at {head}, which {} doesn't contain",
                 t.number,
@@ -399,13 +448,28 @@ fn check_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
             })
             .collect();
     }
-    if !moved.is_empty() {
+    if !moved.is_empty() || !rewritten.is_empty() {
+        let mut advice = String::new();
+        if !moved.is_empty() {
+            let which = match rewritten.is_empty() {
+                true => "each",
+                false => "each that wasn't rewritten",
+            };
+            advice += &format!(
+                " Merge {which} into the pull request's commits with `git merge <head>`, then \
+                 call push_prs again with the results."
+            );
+        }
+        if !rewritten.is_empty() {
+            advice += " Don't merge the head of a rewritten branch into commits that still have \
+                       the removed ones, since that would bring them back. Rebase as shown, \
+                       which leaves them out, then call push_prs again with the results.";
+        }
+        moved.append(&mut rewritten);
         bail!(
             "Nothing was pushed: push_prs only adds commits, so each commit must contain its \
-             pull request's current head.\n{}\nThose heads are fetched. Merge each into the \
-             pull request's commits with `git merge <head>`, then call push_prs again with the \
-             results. To replace the commits of a pull request this session manages instead, \
-             call update_prs.",
+             pull request's current head.\n{}\nThose heads are fetched.{advice} To replace the \
+             commits of a pull request this session manages instead, call update_prs.",
             moved.join("\n")
         );
     }
@@ -766,6 +830,99 @@ mod tests {
         }
     }
 
+    /// Nor does a branch that was rewritten to drop or amend a commit, with
+    /// other commits on top: the session is told not to merge it, and
+    /// refused when it does so all the same (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn doesnt_bring_back_commits_a_rewrite_removed() {
+        for file in ["other", "dropped"] {
+            let s = Setup::new().await;
+            s.set(ApprovePrPushes::AlwaysAsk);
+            let up = &s.fx.upstream;
+            let old = s.tip("five");
+            let dropped = s.commit_on(A, &old, "dropped");
+            s.push(A, &[(5, &dropped)]).await.unwrap();
+            run(up, &["checkout", "-q", "five"]);
+            run(up, &["reset", "-q", "--hard", &old]);
+            let theirs = commit(up, file, "theirs\n");
+            run(up, &["checkout", "-q", "main"]);
+
+            let next = s.commit_on(A, &dropped, "next");
+            let rebase = format!("git rebase --onto {theirs} {dropped}");
+            s.refused(A, &[(5, &next)], &rebase).await;
+            run(
+                &s.worktree(A),
+                &["merge", "-q", "--no-edit", "-X", "ours", &theirs],
+            );
+            let merged = head(&s.worktree(A));
+            for _ in 0..2 {
+                let why = format!(
+                    "rewritten and is at {theirs} now, without {}",
+                    short(&dropped)
+                );
+                s.refused(A, &[(5, &merged)], &why).await;
+            }
+
+            // Doing as told leaves the commit out and needs nothing else.
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &next]);
+            run(
+                &s.worktree(A),
+                &["rebase", "-q", "--onto", &theirs, &dropped],
+            );
+            let rebased = head(&s.worktree(A));
+            s.push(A, &[(5, &rebased)]).await.unwrap();
+            assert_eq!(s.tip("five"), rebased);
+            assert!(!s.fx.clone.is_ancestor(&dropped, &rebased));
+            assert!(s.requests(A).is_empty());
+        }
+    }
+
+    /// Naming the head of a rewritten branch lets the session bring the
+    /// commits back on purpose (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn naming_a_rewritten_head_allows_the_old_commits() {
+        let s = Setup::new().await;
+        let old = s.tip("five");
+        let dropped = s.commit_on(A, &old, "dropped");
+        s.push(A, &[(5, &dropped)]).await.unwrap();
+        run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+        let theirs = commit_upstream(&s, "five");
+        s.fx.clone.fetch_commits(std::slice::from_ref(&theirs));
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &dropped]);
+        let merged = s.merge(A, &theirs);
+        s.refused(A, &[(5, &merged)], "was rewritten").await;
+        s.push(A, &[(5, &theirs)]).await.unwrap();
+        s.push(A, &[(5, &merged)]).await.unwrap();
+        assert_eq!(s.tip("five"), merged);
+    }
+
+    /// Commits of the trunk aren't ones that someone removed, though a
+    /// rewrite can leave them out too (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn commits_on_the_trunk_dont_count_as_removed() {
+        let s = Setup::new().await;
+        let up = &s.fx.upstream;
+        let old = s.tip("five");
+        let main = commit(up, "later", "1\n");
+        s.fx.clone.fetch_commits(std::slice::from_ref(&main));
+        // The session saw #5 with the trunk merged into it. Someone undid
+        // the merge, and the session's own work starts from the trunk.
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &old]);
+        run(
+            &s.worktree(A),
+            &["merge", "-q", "--no-ff", "--no-edit", &main],
+        );
+        let seen = head(&s.worktree(A));
+        s.push(A, &[(5, &seen)]).await.unwrap();
+        run(up, &["branch", "-qf", "five", &old]);
+        let theirs = commit_upstream(&s, "five");
+        s.commit_on(A, &main, "a");
+        s.fx.clone.fetch_commits(std::slice::from_ref(&theirs));
+        let merged = s.merge(A, &theirs);
+        s.push(A, &[(5, &merged)]).await.unwrap();
+        assert_eq!(s.tip("five"), merged);
+    }
+
     /// Two sessions add commits to one PR in turn. The one that's behind
     /// is told the new head, which it merges, and only the manager stays
     /// one (AGENT-PUSH-1, AGENT-PUSH-4).
@@ -842,7 +999,7 @@ mod tests {
             added: Vec::new(),
         };
         let mut targets = [target(5, "five", &low), target(6, "six", &high)];
-        check_tips(&s.fx.clone, &mut targets).unwrap();
+        check_tips(&s.fx.clone, &mut targets, &BTreeMap::new()).unwrap();
         let theirs = s.commit_on(B, &six, "b");
         s.push(B, &[(6, &theirs)]).await.unwrap();
         let err = push_tips(&s.fx.clone, &mut targets, &BTreeMap::new()).unwrap_err();
@@ -1150,6 +1307,38 @@ mod tests {
         assert_eq!(s.tip("five"), old);
     }
 
+    /// Nor does `update_prs` bring back a commit that someone dropped before
+    /// pushing others, though its tip contains the branch's head
+    /// (AGENT-STACK-LEASE-3).
+    #[tokio::test]
+    async fn update_prs_doesnt_bring_back_commits_a_rewrite_removed() {
+        for taken in [false, true] {
+            let s = Setup::new().await;
+            let old = s.tip("five");
+            let dropped = s.commit_on(A, &old, "dropped");
+            s.push(A, &[(5, &dropped)]).await.unwrap();
+            s.manage(A, &[(5, "five", taken)]);
+            run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+            let theirs = commit_upstream(&s, "five");
+            s.fx.clone.fetch_commits(std::slice::from_ref(&theirs));
+
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &dropped]);
+            let merged = s.merge(A, &theirs);
+            for tip in [&dropped, &merged] {
+                run(&s.worktree(A), &["checkout", "-q", "--detach", tip]);
+                let err = s.update(A, &[(5, tip)]).await;
+                let err = format!("{:#}", err.expect_err("pushed"));
+                let why = format!("rewritten: it no longer has {}", short(&dropped));
+                assert!(err.contains(&why), "{err}");
+                assert_eq!(s.tip("five"), theirs);
+            }
+
+            let next = s.commit_on(A, &theirs, "next");
+            s.update(A, &[(5, &next)]).await.unwrap();
+            assert_eq!(s.tip("five"), next);
+        }
+    }
+
     /// The push itself only goes through while each branch is where it was
     /// checked: one that was set back or deleted since doesn't get the
     /// removed commits back, not even through a PR listed at its own head or
@@ -1186,7 +1375,7 @@ mod tests {
                         target(6, "six", "five", &high),
                     ],
                 };
-                check_tips(repo, &mut targets).unwrap();
+                check_tips(repo, &mut targets, &none).unwrap();
                 targets
             };
 

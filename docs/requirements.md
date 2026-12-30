@@ -835,15 +835,18 @@ is a branch that was only rebased, whose new commits all are copies of
 ones the session saw, down to the whitespace and the messages. A copy may
 have other lines around its changes, as the new base has them. Neither
 holds for a branch that was set back to an ancestor of the head the
-session last saw, unless the push leaves it there.
+session last saw, unless the push leaves it there. A tip that contains the
+branch's current head must also be refused when it still has commits that
+the session saw on the branch and that a rewrite removed since.
 A refusal must change nothing on GitHub, fetch the new heads, name them,
 and not count them as seen. A session from before heads were recorded
 isn't held to this until its next push.
 _Why:_ any session can add commits to a PR with `push_prs`, and
 force-pushing over them would lose them. Counting a refused head as seen
 would let the retry do just that. GitHub rebases the rest of a stack
-itself when its bottom PR merges. Someone who sets a branch back removed
-commits on purpose, and a push that still has them would undo that.
+itself when its bottom PR merges. Someone who sets a branch back or
+rewrites it removed commits on purpose, and a push that still has them
+would undo that.
 
 **AGENT-PUSH-1.** Agents must be able to add commits to any open PR of the
 session's repository with `push_prs`, whichever session manages it. Each
@@ -851,13 +854,17 @@ new tip must contain the PR's current head on GitHub and, for a PR stacked
 on another listed one, that one's new tip. PRs that aren't listed must be
 left alone, and the tool must never open, close, retarget or rewrite a PR.
 Naming a PR's current head must push nothing and count it as seen, also
-for a PR that is new to the session. Any
-other tip must be refused, before the user is asked, for a PR whose branch
-was set back to an ancestor of the head the session last saw. PRs that are
-closed or merged or come from a fork must be refused.
+for a PR that is new to the session. Any other tip must be refused, before
+the user is asked, for a PR whose branch
+was set back to an ancestor of the head the session last saw. For a branch
+that was rewritten in another way, a tip that still has commits the session
+saw there must be refused, unless they are on the default branch, and the
+refusal must say that they were removed instead of advising a merge. PRs
+that are closed or merged or come from a fork must be refused.
 _Why:_ several sessions can work on one PR as long as nobody's commits are
-replaced. Someone who sets a branch back removed commits on purpose, and a
-session that still has them would bring them back without noticing.
+replaced. Someone who sets a branch back or rewrites it removed commits on
+purpose, and a session that still has them would bring them back without
+noticing.
 
 **AGENT-PUSH-2.** `push_prs` must push all of its PRs or none, in one
 atomic push that only goes through while every PR's branch is still at the

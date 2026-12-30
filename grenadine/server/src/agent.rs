@@ -3722,6 +3722,17 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
+/// The abbreviated `shas` for a message, which names only the first few.
+pub(crate) fn short_list(shas: &[String]) -> String {
+    const NAMED: usize = 10;
+    let named: Vec<&str> = shas.iter().take(NAMED).map(|sha| short(sha)).collect();
+    let mut list = named.join(", ");
+    if shas.len() > NAMED {
+        list += &format!(" and {} more", shas.len() - NAMED);
+    }
+    list
+}
+
 /// Where a session's own commits start in the worktree's history.
 enum Lower {
     /// After the merge base of the target and HEAD.
@@ -4095,8 +4106,9 @@ fn push_stack(
 /// hasn't seen: each branch must be where the session took it over or last
 /// saw it (`seen`), unless the PR's new tip contains what's there or it was
 /// only rebased onto `trunk`, as GitHub does to a stack whose bottom PR
-/// merged. Nor may it undo that someone set a branch back to an older
-/// commit, which a tip that contains that commit would do too. A session
+/// merged. Nor may it undo that someone removed commits from a branch, by
+/// setting it back to an older commit or by rewriting it, which a tip that
+/// contains the branch's head can do too. A session
 /// from before heads were recorded isn't held to that. `heads` are the PRs'
 /// heads as GitHub's API has them.
 fn check_heads(
@@ -4133,9 +4145,21 @@ fn check_heads(
             tip.is_some_and(|tip| repo.is_ancestor(now, tip))
                 || repo.only_replays(expect, now, trunk)
         });
-        if now == Some(expect) || (known && safe && set_back.is_none()) {
+        // Only for a tip that contains the head: another one may have the
+        // old commits of a branch that was only rebased.
+        let restores = match (now, tip) {
+            (Some(now), Some(tip)) if known && now != expect && repo.is_ancestor(now, tip) => {
+                !repo.restored_commits(expect, now, tip, trunk)?.is_empty()
+            }
+            _ => false,
+        };
+        if now == Some(expect) || (known && safe && set_back.is_none() && !restores) {
             continue;
         }
+        let removed = match now {
+            Some(now) if known => repo.removed_commits(expect, now, trunk)?,
+            _ => Vec::new(),
+        };
         if let Some(now) = set_back {
             moved.push(format!(
                 "- #{}'s branch {} was set back to {now}, without later commits up to {} that \
@@ -4143,6 +4167,14 @@ fn check_heads(
                 pr.number,
                 pr.branch,
                 short(expect)
+            ));
+        } else if let (Some(now), false) = (now, removed.is_empty()) {
+            moved.push(format!(
+                "- #{}'s branch {} is at {now} and was rewritten: it no longer has {}, which \
+                 this session saw there",
+                pr.number,
+                pr.branch,
+                short_list(&removed)
             ));
         } else {
             moved.push(format!(
@@ -4162,8 +4194,9 @@ fn check_heads(
              come from a fork. Look at the new commits, which are fetched, merge them into the \
              pull request's own with `git merge <commit>`, and push the result with push_prs. \
              After that, update_prs can replace the pull request's commits or close it again. \
-             For a branch that was set back, there is nothing to merge: leave out the commits \
-             that were removed on purpose, and name the commit it was set back to in push_prs \
+             Don't merge a branch that was set back or rewritten into commits that still have \
+             the removed ones: put only this session's own new commits on top of its head, \
+             leave out the commits that were removed on purpose, and name that head in push_prs \
              before calling update_prs again.",
             moved.join("\n")
         );
