@@ -330,7 +330,9 @@ pub async fn handle(
                     GitHub, and that of a pull request stacked on another one listed must \
                     contain that one's `commit` too; merge commits are fine. All of them are \
                     pushed or none. When a pull request moved on, the call is refused and says \
-                    to which commit, already fetched: merge it and call this again. Pull \
+                    to which commit, already fetched: merge it and call this again. When \
+                    someone set a branch back to an older commit than this session saw there, \
+                    name that commit in a call of its own before adding to it. Pull \
                     requests left out aren't touched, and none is opened, closed, retargeted \
                     or rewritten; use update_prs for that. Pull requests from forks can't be \
                     pushed to. The user may be asked first, unless this session opened the \

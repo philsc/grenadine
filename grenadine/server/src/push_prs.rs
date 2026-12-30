@@ -238,6 +238,13 @@ async fn check(
         });
     }
     let worktree = PathBuf::from(&session.worktree);
+    let mut seen = state.db.seen_heads(&session.id, &session.repo)?;
+    // As in `update_prs`, where a PR was taken over goes first.
+    seen.extend(
+        agent::landed_prs(session)
+            .into_iter()
+            .filter_map(|pr| Some((pr.number, pr.lease?))),
+    );
     let _guard = cloned.git_lock.lock().await;
     let repo = cloned.repo.clone();
     tokio::task::spawn_blocking(move || {
@@ -250,8 +257,11 @@ async fn check(
             })?;
         }
         check_tips(&repo, &mut targets)?;
-        if let Some(approved) = push {
-            check_approved(&repo, &targets, &approved)?;
+        if let Some(approved) = &push {
+            check_approved(&repo, &targets, approved)?;
+        }
+        check_set_back(&repo, &targets, &seen)?;
+        if push.is_some() {
             push_tips(&repo, &mut targets)?;
         }
         Ok(targets)
@@ -276,6 +286,41 @@ fn check_approved(repo: &Repo, targets: &[Target], approved: &BTreeMap<u64, Stri
                 t.head
             );
         }
+    }
+    Ok(())
+}
+
+/// Refuses to undo that someone set a branch back to an older commit than
+/// the session last saw there (`seen`), which a tip built on the removed
+/// commits would do. A card doesn't make up for that: it would list them
+/// like any others. A tip that is the branch's head brings nothing back,
+/// and naming it is how the session says that it knows.
+fn check_set_back(repo: &Repo, targets: &[Target], seen: &BTreeMap<u64, String>) -> Result<()> {
+    let set_back: Vec<String> = targets
+        .iter()
+        .filter_map(|t| {
+            let seen = seen.get(&t.number)?;
+            let back = t.tip != t.head && t.head != *seen && repo.is_ancestor(&t.head, seen);
+            back.then(|| {
+                format!(
+                    "- #{}'s branch `{}` was set back to {}, without later commits up to {} \
+                     that this session saw there",
+                    t.number,
+                    t.branch,
+                    t.head,
+                    short(seen)
+                )
+            })
+        })
+        .collect();
+    if !set_back.is_empty() {
+        bail!(
+            "Nothing was pushed, since that could bring back removed commits:\n{}\nLeave out the \
+             commits that were removed on purpose. Then call push_prs with the commit each \
+             branch was set back to, which pushes nothing but says that this session knows, and \
+             call it again with the new commits.",
+            set_back.join("\n")
+        );
     }
     Ok(())
 }
@@ -643,6 +688,7 @@ mod tests {
         // The second call lists #5 at its own head, which the card omits.
         for prs in [vec![(5, &*next)], vec![(5, &*dropped), (6, &*high)]] {
             s.set(ApprovePrPushes::NeverAsk);
+            s.push(B, &[(5, &old)]).await.unwrap();
             s.push(B, &[(5, &dropped)]).await.unwrap();
             s.set(ApprovePrPushes::AlwaysAsk);
             let (card, result) = s.answered(B, &prs, true, rewind).await;
@@ -655,11 +701,54 @@ mod tests {
             assert!(text.contains(&format!("#5 was at {dropped}")), "{text}");
             assert_eq!((s.tip("five"), s.tip("six")), (old.clone(), six.clone()));
         }
-        // Asked again, the user sees the dropped commit too.
+        // Once the session named the head, the user sees the dropped commit
+        // too.
+        s.push(B, &[(5, &old)]).await.unwrap();
         let (card, result) = s.answered(B, &[(5, &next)], true, || {}).await;
         assert!(card.unwrap().contains(short(&dropped)));
         result.unwrap();
         assert_eq!(s.tip("five"), next);
+    }
+
+    /// A branch that someone set back to drop a commit doesn't get it back
+    /// from a session that saw it there, with or without a card, until the
+    /// session named the branch's head (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn doesnt_undo_a_rewind() {
+        use ApprovePrPushes::{AlwaysAsk, NeverAsk};
+        // A opened #5, C took it over, and B only pushes to it.
+        let c = "cccccccc-2222-4333-8444-555555555555";
+        for (id, setting) in [(A, AlwaysAsk), (B, NeverAsk), (B, AlwaysAsk), (c, NeverAsk)] {
+            let s = Setup::new().await;
+            let old = s.tip("five");
+            if id == c {
+                s.session(c, &old, |_| {});
+            }
+            let dropped = s.commit_on(id, &old, "dropped");
+            if id == c {
+                // Someone else's commit, which C has seen by taking over.
+                s.push(B, &[(5, &dropped)]).await.unwrap();
+                s.manage(c, &[(5, "five", true)]);
+            } else {
+                s.push(id, &[(5, &dropped)]).await.unwrap();
+            }
+            s.set(setting);
+            run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+
+            let next = s.commit_on(id, &dropped, "next");
+            let cards = s.requests(id).len();
+            for _ in 0..2 {
+                s.refused(id, &[(5, &next)], &format!("set back to {old}"))
+                    .await;
+            }
+            assert_eq!(s.requests(id).len(), cards);
+
+            s.push(id, &[(5, &old)]).await.unwrap();
+            let next = s.commit_on(id, &old, "next");
+            let (_, result) = s.answered(id, &[(5, &next)], true, || {}).await;
+            result.unwrap();
+            assert_eq!(s.tip("five"), next);
+        }
     }
 
     /// Two sessions add commits to one PR in turn. The one that's behind

@@ -849,10 +849,13 @@ session's repository with `push_prs`, whichever session manages it. Each
 new tip must contain the PR's current head on GitHub and, for a PR stacked
 on another listed one, that one's new tip. PRs that aren't listed must be
 left alone, and the tool must never open, close, retarget or rewrite a PR.
-Naming a PR's current head must push nothing and count it as seen.
-PRs that are closed or merged or come from a fork must be refused.
+Naming a PR's current head must push nothing and count it as seen. Any
+other tip must be refused, before the user is asked, for a PR whose branch
+was set back to an ancestor of the head the session last saw. PRs that are
+closed or merged or come from a fork must be refused.
 _Why:_ several sessions can work on one PR as long as nobody's commits are
-replaced.
+replaced. Someone who sets a branch back removed commits on purpose, and a
+session that still has them would bring them back without noticing.
 
 **AGENT-PUSH-2.** `push_prs` must push all of its PRs or none, in one
 atomic push without force. A refusal must fetch the PRs' new heads and say

@@ -216,9 +216,10 @@ fn worktree_note(
         }
     };
     // What GitHub has of the session's work: what it started from, the
-    // trunk as last fetched, the branches of its pull requests, and every
-    // head its pull requests had: one that was squash-merged and whose
-    // branch is gone has its commits on the trunk only as a new one.
+    // trunk as last fetched, the branches of its pull requests, every head
+    // its pull requests had, and what it last saw or pushed on any other
+    // one: a pull request that was squash-merged and whose branch is gone
+    // has its commits on the trunk only as a new one.
     let unpushed = heads.and_then(|heads| {
         let mut known: Vec<String> = heads.into_values().collect();
         for pr in agent::landed_prs(session) {
@@ -228,6 +229,12 @@ fn worktree_note(
             };
             known.extend(state.db.versions(&key)?.into_iter().map(|v| v.sha));
         }
+        known.extend(
+            state
+                .db
+                .seen_heads(&session.id, &session.repo)?
+                .into_values(),
+        );
         known.push(agent::TRUNK_REF.to_owned());
         if !session.base_sha.is_empty() {
             known.push(session.base_sha.clone());
@@ -906,6 +913,32 @@ esac
             unpushed(&session, Err(anyhow!("too slow"))),
             "- Commits that aren't on GitHub: couldn't tell"
         );
+    }
+
+    /// Commits that `push_prs` added to a pull request the session doesn't
+    /// manage are on GitHub, and later ones aren't (AGENT-HANDOFF-USER-3).
+    #[tokio::test]
+    async fn counts_commits_pushed_to_another_sessions_pr_as_on_github() {
+        let fx = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let answer = "true";
+        let state = agent::tests::state_with_claude(&fx, dir.path(), &script(dir.path(), answer));
+        let session = session(&state).await;
+        let worktree = Path::new(&session.worktree);
+        let count = |expected: &str| {
+            let note = worktree_note(&state, &session, Ok(BTreeMap::new()));
+            let line = format!("- Commits that aren't on GitHub: {expected}\n");
+            assert!(note.ends_with(&line), "{note}");
+        };
+        let head = commit(worktree, "b", "2\n");
+        count("1");
+        state
+            .db
+            .record_push(&session.id, &session.repo, &[(7, head)])
+            .unwrap();
+        count("none");
+        commit(worktree, "c", "3\n");
+        count("1");
     }
 
     /// Only the session's own pull requests in its repository can be
