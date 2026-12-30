@@ -66,6 +66,8 @@ bazel mod tidy
 
 This is the only permitted use of cargo, and only through the Bazel wrapper above.
 
+Don't skip the first command: Bazel doesn't report a `Cargo.lock` that's out of date with a `Cargo.toml`. If a new dependency seems to be missing from a build, `Cargo.lock` wasn't updated.
+
 Python packages: edit `requirements.in`, then run `bazel run //:requirements`. `bazel test //:requirements_test` checks that the lock is up to date. It's tagged `manual` because it needs the network, so `bazel test //...` skips it; run it by hand after changing `requirements.in`.
 
 npm packages: edit `package.json`, then run:
