@@ -354,18 +354,19 @@ impl Repo {
         self.git_ok(&["check-ref-format", "--branch", name])
     }
 
-    /// Deletes the GitHub repository's `branches`, all or none of them.
-    pub fn delete_branches(&self, branches: &[String]) -> Result<()> {
+    /// Deletes the GitHub repository's `branches`, all or none of them. One
+    /// that comes with a commit is only deleted while it's still there.
+    pub fn delete_branches(&self, branches: &[(String, Option<String>)]) -> Result<()> {
         if branches.is_empty() {
             return Ok(());
         }
-        let mut args = vec![
-            "push".to_owned(),
-            "--quiet".into(),
-            "--atomic".into(),
-            self.fetch_url(),
-        ];
-        args.extend(branches.iter().map(|b| format!(":refs/heads/{b}")));
+        let mut args = vec!["push".to_owned(), "--quiet".into(), "--atomic".into()];
+        args.extend(branches.iter().filter_map(|(b, at)| {
+            let at = at.as_ref()?;
+            Some(format!("--force-with-lease=refs/heads/{b}:{at}"))
+        }));
+        args.push(self.fetch_url());
+        args.extend(branches.iter().map(|(b, _)| format!(":refs/heads/{b}")));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.git(&args)?;
         Ok(())
@@ -413,6 +414,95 @@ impl Repo {
             .collect())
     }
 
+    /// The commits that a branch had at `old` and lost when it was rewritten
+    /// to `new`, newest first, without those on `trunk`. None when `old`
+    /// isn't in this clone anymore.
+    pub fn removed_commits(&self, old: &str, new: &str, trunk: &str) -> Result<Vec<String>> {
+        if !self.has_commit(old) {
+            return Ok(Vec::new());
+        }
+        let out = self.git(&["rev-list", old, &format!("^{new}"), &format!("^{trunk}")])?;
+        Ok(out.lines().map(str::to_owned).collect())
+    }
+
+    /// The `removed_commits` that `tip` still has, so that pushing it would
+    /// bring them back.
+    pub fn restored_commits(
+        &self,
+        old: &str,
+        new: &str,
+        tip: &str,
+        trunk: &str,
+    ) -> Result<Vec<String>> {
+        let mut removed = self.removed_commits(old, new, trunk)?;
+        if !removed.is_empty() {
+            let has = self.removed_commits(tip, new, trunk)?;
+            let has: BTreeSet<&String> = has.iter().collect();
+            removed.retain(|sha| has.contains(sha));
+        }
+        Ok(removed)
+    }
+
+    /// Whether all that `new` has beyond `old` and `trunk` are copies of
+    /// `old`'s commits, as after a rebase. A merge commit isn't one, since
+    /// it may hold changes of its own. Neither is a commit that differs only
+    /// in whitespace, which `git cherry` would take for a copy, or only in
+    /// its message.
+    pub fn only_replays(&self, old: &str, new: &str, trunk: &str) -> bool {
+        self.unseen_commits(old, new, trunk)
+            .is_ok_and(|unseen| !unseen)
+    }
+
+    /// Whether `new` has commits beyond `old` and `trunk` that aren't copies
+    /// of `old`'s.
+    fn unseen_commits(&self, old: &str, new: &str, trunk: &str) -> Result<bool> {
+        let (old_, new_, trunk_) = (format!("^{old}"), format!("^{new}"), format!("^{trunk}"));
+        if !self
+            .git(&["rev-list", "--merges", new, &old_, &trunk_])?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        // The SHA, patch-id and message of each commit.
+        let commits = |tip: &str, without: &str| -> Result<Vec<(String, Option<String>, String)>> {
+            self.git(&["rev-list", "--no-merges", tip, without, &trunk_])?
+                .lines()
+                .map(|sha| {
+                    let patch = self.diff_patch_id(&format!("{sha}^"), sha)?;
+                    // Plumbing, so the user's log settings don't apply.
+                    let args = ["rev-list", "-1", "--no-commit-header", "--format=%B", sha];
+                    let message = self.git(&args)?;
+                    Ok((sha.to_owned(), patch, message))
+                })
+                .collect()
+        };
+        let added = commits(new, &old_)?;
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let seen = commits(old, &new_)?;
+        Ok(added.iter().any(|(sha, patch, message)| {
+            !seen.iter().any(|(old, old_patch, old_message)| {
+                message == old_message && (patch == old_patch || self.replays(old, sha))
+            })
+        }))
+    }
+
+    /// Whether replaying the commit `old` onto the parent of `new` gives
+    /// exactly `new`'s files. Their patch-ids differ even so when the lines
+    /// around the change aren't the same in both places. `false` when git
+    /// can't tell, e.g. one older than 2.40, which has no `--merge-base`.
+    fn replays(&self, old: &str, new: &str) -> bool {
+        let base = format!("--merge-base={old}^");
+        let onto = format!("{new}^");
+        // Fails on a conflict.
+        let Ok(replayed) = self.git(&["merge-tree", "--write-tree", &base, &onto, old]) else {
+            return false;
+        };
+        self.git(&["rev-parse", &format!("{new}^{{tree}}")])
+            .is_ok_and(|tree| tree.trim() == replayed.trim())
+    }
+
     /// Runs git in the worktree at `path` and returns its stdout.
     fn git_in(&self, path: &Path, args: &[&str]) -> Result<String> {
         let path = path.to_str().context("the worktree path isn't UTF-8")?;
@@ -424,6 +514,13 @@ impl Repo {
     /// The commit checked out in the worktree at `path`.
     pub fn worktree_head(&self, path: &Path) -> Result<String> {
         Ok(self.git_in(path, &["rev-parse", "HEAD"])?.trim().to_owned())
+    }
+
+    /// The full SHA of the commit that `rev` names in the worktree at `path`.
+    pub fn worktree_commit(&self, path: &Path, rev: &str) -> Result<String> {
+        let rev = format!("{rev}^{{commit}}");
+        let args = ["rev-parse", "--verify", "--end-of-options", &rev];
+        Ok(self.git_in(path, &args)?.trim().to_owned())
     }
 
     /// Why the worktree at `path` isn't ready to land, e.g. the files with

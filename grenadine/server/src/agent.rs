@@ -42,9 +42,6 @@ pub(crate) const TRUNK_REF: &str = "refs/grenadine/agent/trunk";
 /// commits are pushed. One ref per repository is enough because pushing
 /// holds the repository's git lock.
 const TARGET_REF: &str = "refs/grenadine/agent/target";
-/// Where the head branch of each PR a session took over is fetched, under
-/// the PR's number, before the session's commits first replace it.
-const LEASE_REF: &str = "refs/grenadine/agent/lease";
 /// Where `manage_prs` puts the heads of the PRs a session takes over,
 /// under each PR's number, for the agent to rebase or cherry-pick.
 pub(crate) const STACK_REF: &str = "refs/grenadine/agent/stack";
@@ -1724,6 +1721,14 @@ async fn ensure_worktree(state: &Arc<State>, session: &AgentSession) -> Result<(
     })
     .await??;
     state.db.set_agent_base(&session.id, &base)?;
+    // With a stack taken over, the worktree starts at another PR's head.
+    if let Some(number) = pr
+        && landed_prs(session).is_empty()
+    {
+        state
+            .db
+            .record_seen(&session.id, &session.repo, &[(number, base)])?;
+    }
     state.send(ServerEvent::AgentsChanged);
     Ok(())
 }
@@ -2956,8 +2961,8 @@ pub fn begin_landing(state: &Arc<State>, id: &str) -> Result<Landing> {
         }
         if l.landing {
             bail!(
-                "another update_prs or land_on_checkout call is landing this session's work \
-                 already; wait for it to finish"
+                "another update_prs, push_prs or land_on_checkout call is landing this session's \
+                 work already; wait for it to finish"
             );
         }
         l.landing = true;
@@ -3062,7 +3067,10 @@ async fn land(
     if target == WrapUpTarget::PullRequest {
         managed_elsewhere_check(state, &session, prs.as_deref())?;
     }
-    let mut adopt = Adopt::default();
+    let mut adopt = Adopt {
+        source: None,
+        known: KnownHeads::load(state, &session)?,
+    };
     let mut source = None;
     let pr_branch = match (target, session.pr) {
         (WrapUpTarget::PullRequest, Some(number)) => {
@@ -3078,10 +3086,15 @@ async fn land(
                 true => {
                     match landed_prs(&session).iter().find(|p| p.number == number) {
                         // The first time, the PR's branch may only be
-                        // replaced where the last sync saw it.
+                        // replaced where the session saw it, or else the
+                        // last sync.
                         None => {
                             source_stack_check(&session, &pr)?;
-                            source = Some(taken_pr(&pr)?);
+                            let mut taken = taken_pr(&pr)?;
+                            if let Some(seen) = adopt.known.seen.get(&number) {
+                                taken.lease = Some(seen.clone());
+                            }
+                            source = Some(taken);
                         }
                         // Taken over but not pushed to yet: others may have
                         // stacked on it since.
@@ -3140,18 +3153,6 @@ async fn land(
                 }
             }
         }
-        // The first push to each PR the session took over is leased
-        // against where the last sync saw its branch.
-        adopt.leases = open
-            .iter()
-            .filter_map(|pr| {
-                Some(Lease {
-                    number: pr.number,
-                    head_ref: pr.branch.clone(),
-                    expect: pr.lease.clone()?,
-                })
-            })
-            .collect();
     }
     let heads: BTreeMap<u64, String> = statuses
         .iter()
@@ -3189,6 +3190,13 @@ async fn land(
     else {
         return Ok(step);
     };
+    // Recorded before anything else can fail, so that the next push knows
+    // these commits as the session's own.
+    let pushed: Vec<(u64, String)> = planned
+        .iter()
+        .filter_map(|p| Some((p.pr.as_ref()?.number, p.sha.clone())))
+        .collect();
+    state.db.record_push(id, &session.repo, &pushed)?;
     // The push updated the PRs already open; each commit without one
     // gets a PR into the branch of the commit below it.
     let mut prs: Vec<LandedPr> = Vec::new();
@@ -3219,6 +3227,8 @@ async fn land(
                 {
                     Ok((number, url)) => {
                         opened += 1;
+                        let pushed = [(number, p.sha.clone())];
+                        state.db.record_push(id, &session.repo, &pushed)?;
                         prs.push(LandedPr {
                             number,
                             url,
@@ -3285,7 +3295,10 @@ async fn land(
     if !dropped.is_empty() {
         let _guard = cloned.git_lock.lock().await;
         let repo = cloned.repo.clone();
-        let branches: Vec<String> = dropped.iter().map(|pr| pr.branch.clone()).collect();
+        let branches: Vec<(String, Option<String>)> = dropped
+            .iter()
+            .map(|pr| (pr.branch.clone(), pr.lease.clone()))
+            .collect();
         let result = tokio::task::spawn_blocking(move || repo.delete_branches(&branches)).await?;
         if let Err(e) = result {
             record_landed(state, id, &Landed::from_prs(prs))?;
@@ -3527,27 +3540,80 @@ pub(crate) fn landed_prs(session: &AgentSession) -> Vec<LandedPr> {
         .collect()
 }
 
-/// The PRs a session took over from others: the one it started from,
-/// when the session's commits replace that PR's own commits instead of
-/// stacking on them, e.g. after rebasing or amending it, and the ones
-/// stacked on it that the session manages.
-#[derive(Clone, Debug, Default)]
+/// What a session's push may replace besides the PRs it opened itself.
 pub(crate) struct Adopt {
-    /// The PR the session started from, when it replaces its commits.
+    /// The PR the session started from, when the session's commits replace
+    /// that PR's own instead of stacking on them, e.g. after rebasing or
+    /// amending it.
     pub source: Option<u64>,
-    /// The taken PRs the session hasn't pushed to yet.
-    pub leases: Vec<Lease>,
+    /// The heads the session knows its PRs' branches had.
+    pub known: KnownHeads,
 }
 
-/// A PR the session took over and hasn't pushed to yet: its branch is
-/// only replaced while it's still at `expect`.
-#[derive(Clone, Debug)]
-pub(crate) struct Lease {
-    pub number: u64,
-    /// The PR's head branch.
-    pub head_ref: String,
-    /// Where the last sync saw the branch.
-    pub expect: String,
+/// The heads a session knows that PRs' branches had on GitHub.
+#[derive(Clone)]
+pub(crate) struct KnownHeads {
+    state: Arc<State>,
+    id: String,
+    repo: String,
+    /// The commit the session last saw each PR at.
+    pub seen: BTreeMap<u64, String>,
+    /// The heads that checks came across since, oldest first. A refusal may
+    /// have told the session to merge them, but they don't count as seen.
+    named: BTreeMap<u64, Vec<String>>,
+}
+
+impl KnownHeads {
+    pub fn load(state: &Arc<State>, session: &AgentSession) -> Result<KnownHeads> {
+        let (id, repo) = (session.id.clone(), session.repo.clone());
+        Ok(KnownHeads {
+            seen: state.db.seen_heads(&id, &repo)?,
+            named: state.db.named_heads(&id, &repo)?,
+            state: state.clone(),
+            id,
+            repo,
+        })
+    }
+
+    /// Remembers `heads` for the session's next calls, before a refusal
+    /// names them.
+    pub fn note(&self, heads: &[(u64, String)]) -> Result<()> {
+        self.state.db.record_named(&self.id, &self.repo, heads)
+    }
+
+    /// The commits that moving PR `number`'s branch from `now` to `tip`
+    /// would bring back: ones it had at `seen` or at a head named since,
+    /// that someone removed. Comes with the head that had them; `None` when
+    /// there are none. `trunk` gives the default branch, whose commits may
+    /// leave a branch without anyone having removed them, e.g. in a rebase.
+    pub fn restored(
+        &self,
+        repo: &Repo,
+        number: u64,
+        seen: Option<&String>,
+        (now, tip): (&str, &str),
+        trunk: impl Fn() -> Result<String>,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if tip == now {
+            return Ok(None);
+        }
+        let mut fetched = None;
+        let named = self.named.get(&number).into_iter().flatten().rev();
+        for old in named.chain(seen) {
+            if repo.is_ancestor(old, now) {
+                continue;
+            }
+            let trunk = match &fetched {
+                Some(trunk) => trunk,
+                None => fetched.insert(trunk()?),
+            };
+            let restored = repo.restored_commits(old, now, tip, trunk)?;
+            if !restored.is_empty() {
+                return Ok(Some((old.clone(), restored)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// `pr` as a PR the session takes over, leased against its head as the
@@ -3587,10 +3653,9 @@ fn managed_elsewhere_check(
         numbers.extend(
             state
                 .db
-                .agent_pr_list(&session.id)?
+                .open_own_prs(&session.id, &session.repo)?
                 .into_iter()
-                .filter(|p| p.state == "OPEN" && Some(p.key.number) != session.pr)
-                .map(|p| p.key.number),
+                .filter(|n| Some(*n) != session.pr),
         );
     }
     numbers.retain(|n| !ours.contains(n));
@@ -3718,8 +3783,19 @@ fn tips_prompt(commits: &[(String, String)], open: &[LandedPr]) -> String {
     )
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+/// The abbreviated `shas` for a message, which names only the first few.
+pub(crate) fn short_list(shas: &[String]) -> String {
+    const NAMED: usize = 10;
+    let named: Vec<&str> = shas.iter().take(NAMED).map(|sha| short(sha)).collect();
+    let mut list = named.join(", ");
+    if shas.len() > NAMED {
+        list += &format!(" and {} more", shas.len() - NAMED);
+    }
+    list
 }
 
 /// Where a session's own commits start in the worktree's history.
@@ -3836,9 +3912,8 @@ fn land_on_checkout(repo: &Repo, session: &AgentSession) -> Result<Step> {
 /// `name_branches`, a plan with a new pull request isn't pushed: the
 /// agent picks the new pull requests' branches first. With `adopt`'s
 /// source, the session's commits replace the source PR's own, which
-/// `pr_branch`, its target, doesn't have either; the first push to each
-/// of its leased PRs only goes through while its branch is still where
-/// the last sync saw it.
+/// `pr_branch`, its target, doesn't have either. No PR loses commits the
+/// session hasn't seen, see `check_heads`.
 #[allow(clippy::too_many_arguments)]
 fn push_stack(
     repo: &Repo,
@@ -4021,7 +4096,7 @@ fn push_stack(
             });
         }
     }
-    let (planned, dropped) = plan_prs(
+    let (planned, mut dropped) = plan_prs(
         &session.branch,
         &commits,
         open,
@@ -4029,7 +4104,11 @@ fn push_stack(
         closed,
         specs.as_deref(),
     )?;
-    let leased: Vec<u64> = adopt.leases.iter().map(|l| l.number).collect();
+    let leased: Vec<u64> = open
+        .iter()
+        .filter(|pr| pr.lease.is_some())
+        .map(|pr| pr.number)
+        .collect();
     check_source(&planned, &dropped, adopt.source, &leased)?;
     let new: Vec<&Planned> = planned.iter().filter(|p| p.pr.is_none()).collect();
     let branches: Vec<String> = new.iter().map(|p| p.branch.clone()).collect();
@@ -4064,29 +4143,19 @@ fn push_stack(
         .iter()
         .map(|p| (p.sha.clone(), p.branch.clone()))
         .collect();
-    // The first time a taken PR's branch is replaced, it has to be where
-    // the last sync saw it: otherwise someone pushed to it since, or it's
-    // a branch of a fork with the same name.
-    let mut leases = Vec::new();
-    for Lease {
-        number,
-        head_ref,
-        expect,
-    } in &adopt.leases
-    {
-        let tip = repo
-            .fetch_branch(head_ref, &format!("{LEASE_REF}/{number}"))
-            .with_context(|| format!("can't fetch #{number}'s branch {head_ref}"))?;
-        if tip != *expect {
-            bail!(
-                "#{number}'s branch {head_ref} is at {} in this repository, not at {} as \
-                 Grenadine last synced it; it may have been pushed to since, or come from a \
-                 fork. Check the pull request before trying again",
-                short(&tip),
-                short(expect)
-            );
-        }
-        leases.push((head_ref.clone(), tip));
+    let at = check_heads(repo, &planned, &dropped, heads, &adopt.known, &target)?;
+    let leases: Vec<(String, String)> = planned
+        .iter()
+        .filter(|p| p.pr.is_some())
+        .map(|p| {
+            // An empty one only goes through while there's no such branch.
+            let at = at.get(&p.branch).cloned().unwrap_or_default();
+            (p.branch.clone(), at)
+        })
+        .collect();
+    // Their branches are deleted later, and only where they are now.
+    for pr in &mut dropped {
+        pr.lease = at.get(&pr.branch).cloned();
     }
     repo.push_commits(&refs, &leases)?;
     Ok(Step::Pushed {
@@ -4095,6 +4164,123 @@ fn push_stack(
         dropped,
         rebased,
     })
+}
+
+/// Where GitHub has the branches of the open PRs that a push updates or
+/// closes, by branch. Refuses when that would lose commits the session
+/// hasn't seen: each branch must be where the session took it over or last
+/// saw it, unless the PR's new tip contains what's there or it was only
+/// rebased onto `trunk`, as GitHub does to a stack whose bottom PR
+/// merged. Nor may it undo that someone removed commits from a branch, by
+/// setting it back to an older commit or by rewriting it, which a tip that
+/// contains the branch's head can do too, also with commits from a head
+/// that a refusal named. A session from before heads were recorded isn't
+/// held to that. `heads` are the PRs' heads as GitHub's API has them.
+fn check_heads(
+    repo: &Repo,
+    planned: &[Planned],
+    dropped: &[LandedPr],
+    heads: &BTreeMap<u64, String>,
+    known_heads: &KnownHeads,
+    trunk: &str,
+) -> Result<BTreeMap<String, String>> {
+    let prs: Vec<(&LandedPr, Option<&String>)> = planned
+        .iter()
+        .filter_map(|p| Some((p.pr.as_ref()?, Some(&p.sha))))
+        .chain(dropped.iter().map(|pr| (pr, None)))
+        .collect();
+    let branches: Vec<String> = prs.iter().map(|(pr, _)| pr.branch.clone()).collect();
+    let at = repo.remote_heads(&branches)?;
+    repo.fetch_commits(&at.values().cloned().collect::<Vec<_>>());
+    let mut moved = Vec::new();
+    for (pr, tip) in prs {
+        let now = at.get(&pr.branch);
+        let Some(expect) = pr.lease.as_ref().or(known_heads.seen.get(&pr.number)) else {
+            continue;
+        };
+        // A taken PR may come from a fork, whose branch can have the name
+        // of an unrelated one here, so GitHub has to confirm that it's the
+        // PR's.
+        let known = pr.lease.is_none() || (now.is_some() && heads.get(&pr.number) == now);
+        if let Some(now) = now.filter(|_| known) {
+            known_heads.note(&[(pr.number, now.clone())])?;
+        }
+        // A tip that is what's there already brings nothing back.
+        let set_back = now.filter(|now| {
+            known && tip != Some(*now) && now != &expect && repo.is_ancestor(now, expect)
+        });
+        let safe = now.is_none_or(|now| {
+            tip.is_some_and(|tip| repo.is_ancestor(now, tip))
+                || repo.only_replays(expect, now, trunk)
+        });
+        // Only for a branch that didn't move or a tip that contains its
+        // head: another tip may have the old commits of a branch that was
+        // only rebased.
+        let restored = match (now, tip) {
+            (Some(now), Some(tip)) if known && (now == expect || repo.is_ancestor(now, tip)) => {
+                let trunk = || Ok(trunk.to_owned());
+                known_heads
+                    .restored(repo, pr.number, Some(expect), (now, tip), trunk)?
+                    .map(|(_, commits)| commits)
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let unmoved = now == Some(expect);
+        if restored.is_empty() && (unmoved || (known && safe && set_back.is_none())) {
+            continue;
+        }
+        let mut removed = match now {
+            Some(now) if known => repo.removed_commits(expect, now, trunk)?,
+            _ => Vec::new(),
+        };
+        for sha in restored {
+            if !removed.contains(&sha) {
+                removed.push(sha);
+            }
+        }
+        if let Some(now) = set_back {
+            moved.push(format!(
+                "- #{}'s branch {} was set back to {now}, without later commits up to {} that \
+                 this session saw there",
+                pr.number,
+                pr.branch,
+                short(expect)
+            ));
+        } else if let (Some(now), false) = (now, removed.is_empty()) {
+            moved.push(format!(
+                "- #{}'s branch {} is at {now} and was rewritten: it no longer has {}, which \
+                 this session saw there",
+                pr.number,
+                pr.branch,
+                short_list(&removed)
+            ));
+        } else {
+            moved.push(format!(
+                "- #{}'s branch {} is at {} in this repository, not at {} as this session last \
+                 saw it",
+                pr.number,
+                pr.branch,
+                now.map_or("no commit", String::as_str),
+                short(expect)
+            ));
+        }
+    }
+    if !moved.is_empty() {
+        bail!(
+            "Nothing was pushed or closed, since that could lose commits or bring back removed \
+             ones:\n{}\nA branch may have been pushed to since, e.g. by another session, or \
+             come from a fork. Look at the new commits, which are fetched, merge them into the \
+             pull request's own with `git merge <commit>`, and push the result with push_prs. \
+             After that, update_prs can replace the pull request's commits or close it again. \
+             Don't merge a branch that was set back or rewritten into commits that still have \
+             the removed ones: put only this session's own new commits on top of its head, \
+             leave out the commits that were removed on purpose, and name that head in push_prs \
+             before calling update_prs again.",
+            moved.join("\n")
+        );
+    }
+    Ok(at)
 }
 
 /// What Claude is told about the session's work that wrapping up already
@@ -4139,8 +4325,9 @@ fn prs_note(session: &AgentSession) -> Option<String> {
     Some(
         "Grenadine, the app running this session, keeps track of this session's pull \
          requests. To open them or update them, call the grenadine MCP server's update_prs \
-         tool; to land this session's commits on the user's checkout of the repository, call \
-         its land_on_checkout tool. When opening new pull requests, pass `prs` and give each \
+         tool; to only add commits to open pull requests, whichever session manages them, \
+         call its push_prs tool; to land this session's commits on the user's checkout of the \
+         repository, call its land_on_checkout tool. When opening new pull requests, pass `prs` and give each \
          new one a `branch` that follows this repository's branch naming conventions. Don't \
          `git push` or open pull requests any other way. To change an open pull request's \
          title or description, call its edit_pr tool, not `gh pr edit`."
@@ -4537,7 +4724,9 @@ fn pr_note(pr: &SessionPr, managed: &[LandedPr]) -> String {
              `git merge-base @{u} HEAD` gives the PR's base. The grenadine MCP server's \
              session_pr tool gives these details and the PR's stack.";
     note += &format!(
-        " New commits go into pull requests stacked on #{n}. To change #{n}'s own commits \
+        " With update_prs, new commits go into pull requests stacked on #{n}. To add commits \
+         to #{n} itself, commit on top of its head and call the grenadine MCP server's push_prs \
+         tool with `\"pr\": {n}`; other sessions may push to it too. To change #{n}'s own commits \
          instead, e.g. to rebase or amend them, rewrite them and call update_prs with `prs` \
          whose first entry names the top rewritten commit with `\"pr\": {n}`; Grenadine then \
          pushes them to `{}`.",
@@ -4630,7 +4819,8 @@ fn stack_note(pr: &SessionPr, stack: &[LandedPr]) -> String {
          request, bottom first, each naming the pull request's top commit and its `\"pr\"` \
          ({numbers}). Grenadine pushes each to its own branch; the first push to each only \
          goes through while its branch is still where Grenadine last synced it. New commits \
-         go into new pull requests stacked on the top one. The grenadine MCP server's \
+         go into new pull requests stacked on the top one. To only add commits to some of \
+         these pull requests, call its push_prs tool instead. The grenadine MCP server's \
          session_pr tool gives these details and the PRs' stack.",
         pr.number
     )
@@ -6164,7 +6354,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Hi there"
             second.contains(
                 " --allowedTools mcp__grenadine__list_terminals mcp__grenadine__read_terminal \
                  mcp__grenadine__wait_for_terminal mcp__grenadine__show_image \
-                 mcp__grenadine__update_prs mcp__grenadine__land_on_checkout \
+                 mcp__grenadine__update_prs mcp__grenadine__push_prs \
+                 mcp__grenadine__land_on_checkout \
                  mcp__grenadine__session_pr mcp__grenadine__manage_prs mcp__grenadine__edit_pr mcp__grenadine__handoff \
                  --mcp-config "
             ),
@@ -9555,7 +9746,34 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         .await
         .unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("last synced"), "{text}");
+        assert!(text.contains("last saw it"), "{text}");
+        assert_eq!(upstream_tip(&fx, "pr-branch"), theirs);
+    }
+
+    /// Nor is it when a sync saw it move: the session itself last saw it
+    /// where it started, whatever was pushed since (AGENT-STACK-LEASE-3).
+    #[tokio::test]
+    async fn update_prs_keeps_a_source_pr_branch_that_moved_since_the_start() {
+        use crate::git::tests::{commit, run};
+        let fx = crate::git::tests::fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, _, _) = rebased_source_pr(&fx, dir.path(), 1).await;
+        let id = &session.id;
+        run(&fx.upstream, &["checkout", "-q", "pr-branch"]);
+        let theirs = commit(&fx.upstream, "q", "2\n");
+        run(&fx.upstream, &["checkout", "-q", "main"]);
+        store_pr(&state, &fx, 5, "pr-branch", &theirs);
+
+        let specs = vec![PrSpec {
+            commit: run(Path::new(&session.worktree), &["rev-parse", "HEAD"]),
+            pr: Some(5),
+            branch: None,
+        }];
+        let landing = begin_landing(&state, id).unwrap();
+        let err = land_now(&state, id, WrapUpTarget::PullRequest, Some(specs), &landing)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(&theirs), "{err:#}");
         assert_eq!(upstream_tip(&fx, "pr-branch"), theirs);
     }
 
@@ -9951,7 +10169,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         .unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("#41's branch pr-b"), "{text}");
-        assert!(text.contains("last synced"), "{text}");
+        assert!(text.contains("last saw it"), "{text}");
         assert_eq!(upstream_tip(&fx, "pr-a"), heads[&40]);
         assert_eq!(upstream_tip(&fx, "pr-b"), pushed);
         assert_eq!(upstream_tip(&fx, "pr-c"), heads[&42]);

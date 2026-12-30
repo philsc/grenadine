@@ -24,6 +24,7 @@ mod inboxes;
 mod mcp;
 mod needs_input;
 mod pr_plan;
+mod push_prs;
 mod ratelimit;
 mod reflow;
 mod slash_commands;

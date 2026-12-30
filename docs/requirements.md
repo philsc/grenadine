@@ -816,7 +816,9 @@ it starts from a stacked one.
 
 **AGENT-STACK-LEASE-1.** The first push of each PR a session took over
 must only go through while the PR's branch is still at the head
-Grenadine last synced. Each taken PR keeps its own head branch.
+Grenadine last synced, or, for the PR the session started from, at the
+head it started from, or as AGENT-STACK-LEASE-3 allows. Each taken PR
+keeps its own head branch.
 _Why:_ someone may have pushed to the branch since, and force-pushing
 over it would lose their commits.
 
@@ -824,6 +826,69 @@ over it would lose their commits.
 hasn't pushed to yet, and must keep the PR it started from at the bottom.
 _Why:_ dropping a PR closes it and deletes its branch, which isn't the
 session's to do with someone else's PR.
+
+**AGENT-STACK-LEASE-3.** `update_prs` must refuse to replace a PR's
+commits, or to close a PR, whose branch isn't at the head the session last
+saw: where it started from the PR or took it over, or what it last pushed
+there. A push whose tip contains the branch's current head is fine, and so
+is a branch that was only rebased, whose new commits all are copies of
+ones the session saw, down to the whitespace and the messages. A copy may
+have other lines around its changes, as the new base has them. Neither
+holds for a branch that was set back to an ancestor of the head the
+session last saw, unless the push leaves it there. A tip that contains the
+branch's current head must also be refused when it still has commits that
+the session saw on the branch, or that were at a head a refusal named, and
+that someone removed since. A refusal must change nothing on GitHub, fetch
+the new heads, name them, and not count them as seen. A session from
+before heads were recorded isn't held to this until its next push.
+_Why:_ any session can add commits to a PR with `push_prs`, and
+force-pushing over them would lose them. Counting a refused head as seen
+would let the retry do just that. GitHub rebases the rest of a stack
+itself when its bottom PR merges. Someone who sets a branch back or
+rewrites it removed commits on purpose, and a push that still has them
+would undo that.
+
+**AGENT-PUSH-1.** Agents must be able to add commits to any open PR of the
+session's repository with `push_prs`, whichever session manages it. Each
+new tip must contain the PR's current head on GitHub and, for a PR stacked
+on another listed one, that one's new tip. PRs that aren't listed must be
+left alone, and the tool must never open, close, retarget or rewrite a PR.
+Naming a PR's current head must push nothing and count it as seen, also
+for a PR that is new to the session. Any other tip must be refused, before
+the user is asked, for a PR whose branch
+was set back to an ancestor of the head the session last saw. For a branch
+that was rewritten in another way, a tip that still has commits the session
+saw there must be refused, unless they are on the default branch, and the
+refusal must say that they were removed instead of advising a merge. The
+same goes for commits at a head that an earlier refusal named, however they
+were removed, until the session pushes to the PR or names its head. PRs
+that are closed or merged or come from a fork must be refused.
+_Why:_ several sessions can work on one PR as long as nobody's commits are
+replaced. Someone who sets a branch back or rewrites it removed commits on
+purpose, and a session that still has them would bring them back without
+noticing.
+
+**AGENT-PUSH-2.** `push_prs` must push all of its PRs or none, in one
+atomic push that only goes through while every PR's branch is still at the
+head that was checked. A refusal must fetch the PRs' new heads and say
+which PRs moved and to which commit.
+_Why:_ the agent can then merge them and try again, and a PR that moves
+between the check and the push is still safe, also when its branch is set
+back to an older commit, which a push without a lease would undo.
+
+**AGENT-PUSH-3.** `push_prs` must ask the user, following the "Approve PR
+pushes" setting, before it pushes to a PR the session doesn't manage, one
+it took over and hasn't pushed to yet, or the one it started from. "Ask
+unless my PR" must only skip the question when the viewer wrote all of
+these PRs. One request must cover the call, list these PRs with the
+commits it adds, and only show once the checks passed. A push that would
+add other commits by the time the user answers, since a branch was
+rewritten, must be refused. Unattended reviews must be refused.
+_Why:_ nobody should approve a push that is then refused, or push commits
+they weren't shown.
+
+**AGENT-PUSH-4.** A PR a session added commits to must join the PRs it
+shows, without making the session its manager.
 
 # Agent handoffs
 

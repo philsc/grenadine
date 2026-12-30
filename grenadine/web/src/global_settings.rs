@@ -211,7 +211,8 @@ fn PrPushesField() -> impl IntoView {
         </label>
         <p class="hint muted">
             "When a session started from a PR opens or updates PRs on it, e.g. stacks onto it \
-             or replaces its commits."
+             or replaces its commits, and when a session adds commits to a PR it doesn't \
+             manage or started from."
         </p>
         {move || match (error.get(), loaded.get()) {
             (Some(e), _) | (None, Some(Err(e))) => Some(view! { <p class="error">{e}</p> }),
