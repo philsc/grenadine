@@ -308,24 +308,6 @@ impl Repo {
         Ok(())
     }
 
-    /// Pushes each of `refs`, a commit and a branch, like `push_commits`,
-    /// but only if every branch's tip is contained in its new commit.
-    pub fn add_commits(&self, refs: &[(String, String)]) -> Result<()> {
-        let mut args = vec![
-            "push".to_owned(),
-            "--quiet".into(),
-            "--atomic".into(),
-            self.fetch_url(),
-        ];
-        args.extend(
-            refs.iter()
-                .map(|(sha, branch)| format!("{sha}:refs/heads/{branch}")),
-        );
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.git(&args)?;
-        Ok(())
-    }
-
     /// Which of `branches` exist on the GitHub repository.
     pub fn remote_branches(&self, branches: &[String]) -> Result<BTreeSet<String>> {
         let mut found = BTreeSet::new();
@@ -452,7 +434,8 @@ impl Repo {
         {
             return Ok(true);
         }
-        let patches = |tip: &str, without: &str| -> Result<Vec<(Option<String>, String)>> {
+        // The SHA, patch-id and message of each commit.
+        let commits = |tip: &str, without: &str| -> Result<Vec<(String, Option<String>, String)>> {
             self.git(&["rev-list", "--no-merges", tip, without, &trunk_])?
                 .lines()
                 .map(|sha| {
@@ -460,16 +443,35 @@ impl Repo {
                     // Plumbing, so the user's log settings don't apply.
                     let args = ["rev-list", "-1", "--no-commit-header", "--format=%B", sha];
                     let message = self.git(&args)?;
-                    Ok((patch, message))
+                    Ok((sha.to_owned(), patch, message))
                 })
                 .collect()
         };
-        let added = patches(new, &old_)?;
+        let added = commits(new, &old_)?;
         if added.is_empty() {
             return Ok(false);
         }
-        let seen = patches(old, &new_)?;
-        Ok(added.iter().any(|patch| !seen.contains(patch)))
+        let seen = commits(old, &new_)?;
+        Ok(added.iter().any(|(sha, patch, message)| {
+            !seen.iter().any(|(old, old_patch, old_message)| {
+                message == old_message && (patch == old_patch || self.replays(old, sha))
+            })
+        }))
+    }
+
+    /// Whether replaying the commit `old` onto the parent of `new` gives
+    /// exactly `new`'s files. Their patch-ids differ even so when the lines
+    /// around the change aren't the same in both places. `false` when git
+    /// can't tell, e.g. one older than 2.40, which has no `--merge-base`.
+    fn replays(&self, old: &str, new: &str) -> bool {
+        let base = format!("--merge-base={old}^");
+        let onto = format!("{new}^");
+        // Fails on a conflict.
+        let Ok(replayed) = self.git(&["merge-tree", "--write-tree", &base, &onto, old]) else {
+            return false;
+        };
+        self.git(&["rev-parse", &format!("{new}^{{tree}}")])
+            .is_ok_and(|tree| tree.trim() == replayed.trim())
     }
 
     /// Runs git in the worktree at `path` and returns its stdout.

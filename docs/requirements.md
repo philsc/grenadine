@@ -832,7 +832,8 @@ commits, or to close a PR, whose branch isn't at the head the session last
 saw: where it started from the PR or took it over, or what it last pushed
 there. A push whose tip contains the branch's current head is fine, and so
 is a branch that was only rebased, whose new commits all are copies of
-ones the session saw, down to the whitespace and the messages. Neither
+ones the session saw, down to the whitespace and the messages. A copy may
+have other lines around its changes, as the new base has them. Neither
 holds for a branch that was set back to an ancestor of the head the
 session last saw, unless the push leaves it there.
 A refusal must change nothing on GitHub, fetch the new heads, name them,
@@ -849,7 +850,8 @@ session's repository with `push_prs`, whichever session manages it. Each
 new tip must contain the PR's current head on GitHub and, for a PR stacked
 on another listed one, that one's new tip. PRs that aren't listed must be
 left alone, and the tool must never open, close, retarget or rewrite a PR.
-Naming a PR's current head must push nothing and count it as seen. Any
+Naming a PR's current head must push nothing and count it as seen, also
+for a PR that is new to the session. Any
 other tip must be refused, before the user is asked, for a PR whose branch
 was set back to an ancestor of the head the session last saw. PRs that are
 closed or merged or come from a fork must be refused.
@@ -858,10 +860,12 @@ replaced. Someone who sets a branch back removed commits on purpose, and a
 session that still has them would bring them back without noticing.
 
 **AGENT-PUSH-2.** `push_prs` must push all of its PRs or none, in one
-atomic push without force. A refusal must fetch the PRs' new heads and say
+atomic push that only goes through while every PR's branch is still at the
+head that was checked. A refusal must fetch the PRs' new heads and say
 which PRs moved and to which commit.
 _Why:_ the agent can then merge them and try again, and a PR that moves
-between the check and the push is still safe.
+between the check and the push is still safe, also when its branch is set
+back to an older commit, which a push without a lease would undo.
 
 **AGENT-PUSH-3.** `push_prs` must ask the user, following the "Approve PR
 pushes" setting, before it pushes to a PR the session doesn't manage, one

@@ -1,8 +1,8 @@
 //! `push_prs`, the MCP tool that adds commits to open pull requests,
 //! whichever session manages them. It never rewrites, opens, closes or
 //! retargets one: every new tip has to contain what GitHub has on the
-//! pull request's branch, and a plain push enforces that even when the
-//! branch moves between the check and the push.
+//! pull request's branch, and the push only goes through while the branch
+//! is still where that was checked.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -205,6 +205,9 @@ async fn check(
         .get(&session.repo)
         .context("This session isn't in a configured repository.")?
         .clone();
+    // Taken before the lookup: waiting for it can take long, and a pull
+    // request may merge or close meanwhile.
+    let _guard = cloned.git_lock.lock().await;
     let mut targets = Vec::new();
     for Spec { pr: number, commit } in specs {
         let key = PrKey {
@@ -245,7 +248,6 @@ async fn check(
             .into_iter()
             .filter_map(|pr| Some((pr.number, pr.lease?))),
     );
-    let _guard = cloned.git_lock.lock().await;
     let repo = cloned.repo.clone();
     tokio::task::spawn_blocking(move || {
         for t in &mut targets {
@@ -261,8 +263,8 @@ async fn check(
             check_approved(&repo, &targets, approved)?;
         }
         check_set_back(&repo, &targets, &seen)?;
-        if push.is_some() {
-            push_tips(&repo, &mut targets)?;
+        if let Some(approved) = &push {
+            push_tips(&repo, &mut targets, approved)?;
         }
         Ok(targets)
     })
@@ -325,14 +327,23 @@ fn check_set_back(repo: &Repo, targets: &[Target], seen: &BTreeMap<u64, String>)
     Ok(())
 }
 
-/// Pushes the checked `targets`. When one moved since the check, the
-/// error says so like the check's.
-fn push_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
+/// Pushes the checked `targets`, each only while its branch is still at the
+/// head that was checked: a tip that contains that head would otherwise
+/// also go onto an older commit that the branch was set back to since. As
+/// the tips contain the heads, this never drops commits. A target that is
+/// at its tip already is included, since it changes nothing but fails the
+/// push if its branch moved. When one moved since the check, the error says
+/// so like the check's.
+fn push_tips(repo: &Repo, targets: &mut [Target], approved: &BTreeMap<u64, String>) -> Result<()> {
     let refs: Vec<(String, String)> = targets
         .iter()
         .map(|t| (t.tip.clone(), t.branch.clone()))
         .collect();
-    let Err(e) = repo.add_commits(&refs) else {
+    let leases: Vec<(String, String)> = targets
+        .iter()
+        .map(|t| (t.branch.clone(), t.head.clone()))
+        .collect();
+    let Err(e) = repo.push_commits(&refs, &leases) else {
         return Ok(());
     };
     // A push that timed out may have gone through all the same.
@@ -340,7 +351,11 @@ fn push_tips(repo: &Repo, targets: &mut [Target]) -> Result<()> {
     if targets.iter().all(|t| heads.get(&t.branch) == Some(&t.tip)) {
         return Ok(());
     }
+    let checked: BTreeMap<u64, String> =
+        targets.iter().map(|t| (t.number, t.head.clone())).collect();
     check_tips(repo, targets)?;
+    check_approved(repo, targets, approved)?;
+    check_set_back(repo, targets, &checked)?;
     Err(e)
 }
 
@@ -830,7 +845,7 @@ mod tests {
         check_tips(&s.fx.clone, &mut targets).unwrap();
         let theirs = s.commit_on(B, &six, "b");
         s.push(B, &[(6, &theirs)]).await.unwrap();
-        let err = push_tips(&s.fx.clone, &mut targets).unwrap_err();
+        let err = push_tips(&s.fx.clone, &mut targets, &BTreeMap::new()).unwrap_err();
         assert!(format!("{err:#}").contains(&theirs), "{err:#}");
         assert_eq!((s.tip("five"), s.tip("six")), (five, theirs));
     }
@@ -1133,6 +1148,137 @@ mod tests {
         run(&s.worktree(A), &["checkout", "-q", "--detach", &old]);
         s.update(A, &[(5, &old)]).await.unwrap();
         assert_eq!(s.tip("five"), old);
+    }
+
+    /// The push itself only goes through while each branch is where it was
+    /// checked: one that was set back or deleted since doesn't get the
+    /// removed commits back, not even through a PR listed at its own head or
+    /// one stacked on it (AGENT-PUSH-2).
+    #[tokio::test]
+    async fn the_push_is_leased_on_the_checked_heads() {
+        let s = Setup::new().await;
+        let up = &s.fx.upstream;
+        let (old, six) = (s.tip("five"), s.tip("six"));
+        let dropped = s.commit_on(B, &old, "dropped");
+        s.push(B, &[(5, &dropped)]).await.unwrap();
+        let next = s.commit_on(B, &dropped, "next");
+        s.commit_on(B, &six, "high");
+        let high = s.merge(B, &dropped);
+        let target = |number, branch: &str, base: &str, tip: &str| Target {
+            number,
+            title: String::new(),
+            author: None,
+            branch: branch.into(),
+            base: base.into(),
+            head: String::new(),
+            tip: tip.into(),
+            added: Vec::new(),
+        };
+        let repo = &s.fx.clone;
+        let none = BTreeMap::new();
+        for named in [false, true] {
+            let checked = || {
+                run(up, &["branch", "-qf", "five", &dropped]);
+                let mut targets = match named {
+                    false => vec![target(5, "five", "main", &next)],
+                    true => vec![
+                        target(5, "five", "main", &dropped),
+                        target(6, "six", "five", &high),
+                    ],
+                };
+                check_tips(repo, &mut targets).unwrap();
+                targets
+            };
+
+            let mut targets = checked();
+            run(up, &["branch", "-qf", "five", &old]);
+            let err = push_tips(repo, &mut targets, &none).expect_err("pushed");
+            let err = format!("{err:#}");
+            assert!(err.contains(&format!("set back to {old}")), "{err}");
+            assert_eq!((s.tip("five"), s.tip("six")), (old.clone(), six.clone()));
+
+            let mut targets = checked();
+            run(up, &["branch", "-qD", "five"]);
+            let err = push_tips(repo, &mut targets, &none).expect_err("pushed");
+            let err = format!("{err:#}");
+            assert!(err.contains("isn't on GitHub anymore"), "{err}");
+            assert_eq!(run(up, &["branch", "--list", "five"]), "");
+            assert_eq!(s.tip("six"), six);
+        }
+    }
+
+    /// A PR that merges while the call waits for the git lock gets no push
+    /// (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn refuses_a_pr_that_merges_during_the_wait_for_the_lock() {
+        let s = Setup::new().await;
+        let five = s.tip("five");
+        // The manager isn't asked, so its call checks the PR only once.
+        let next = s.commit_on(A, &five, "next");
+        let cloned = s.state.repos["owner/name"].clone();
+        let guard = cloned.git_lock.lock().await;
+        let prs = [(5, next.as_str())];
+        let push = s.push(A, &prs);
+        tokio::pin!(push);
+        let wait = tokio::time::timeout(Duration::from_millis(300), &mut push);
+        assert!(wait.await.is_err(), "didn't wait for the lock");
+        s.nodes.lock().unwrap().get_mut(&5).unwrap()["state"] = "MERGED".into();
+        drop(guard);
+        let err = format!("{:#}", push.await.expect_err("pushed"));
+        assert!(err.contains("#5 is merged"), "{err}");
+        assert_eq!(s.tip("five"), five);
+    }
+
+    /// Naming the head of a PR that is new to the session counts it as
+    /// seen, so a later rewind isn't undone, though the PR doesn't join the
+    /// session's (AGENT-PUSH-1).
+    #[tokio::test]
+    async fn remembers_the_named_head_of_a_new_pr() {
+        let s = Setup::new().await;
+        let old = s.tip("five");
+        let dropped = s.commit_on(A, &old, "dropped");
+        s.push(A, &[(5, &dropped)]).await.unwrap();
+
+        s.push(B, &[(5, &dropped)]).await.unwrap();
+        assert!(s.state.db.agent_pr_list(B).unwrap().is_empty());
+        run(&s.fx.upstream, &["branch", "-qf", "five", &old]);
+        let next = s.commit_on(B, &dropped, "next");
+        s.refused(B, &[(5, &next)], &format!("set back to {old}"))
+            .await;
+    }
+
+    /// GitHub's rebase of a commit is still a copy when the lines around its
+    /// change are different now, which changes the patch-id. An amend on top
+    /// of that isn't (AGENT-STACK-LEASE-3).
+    #[tokio::test]
+    async fn a_rebase_next_to_changed_lines_is_only_a_rebase() {
+        let s = Setup::new().await;
+        let up = &s.fx.upstream;
+        let lines = |changed: &[(usize, &str)]| -> String {
+            (1..=30)
+                .map(|n| match changed.iter().find(|(at, _)| *at == n) {
+                    Some((_, text)) => format!("{text}\n"),
+                    None => format!("line {n}\n"),
+                })
+                .collect()
+        };
+        let base = commit(up, "file", &lines(&[]));
+        let old = commit(up, "file", &lines(&[(17, "ours")]));
+        run(up, &["checkout", "-q", "--detach", &base]);
+        let trunk = commit(up, "file", &lines(&[(19, "theirs")]));
+        run(up, &["cherry-pick", &old]);
+        let new = head(up);
+        std::fs::write(up.join("file"), lines(&[(17, " ours"), (19, "theirs")])).unwrap();
+        run(up, &["commit", "-qa", "--amend", "--no-edit"]);
+        let amended = head(up);
+
+        let repo = &s.fx.clone;
+        let shas = [old.clone(), trunk.clone(), new.clone(), amended.clone()];
+        assert!(repo.fetch_commits(&shas).is_empty());
+        let patch = |sha: &str| repo.diff_patch_id(&format!("{sha}^"), sha).unwrap();
+        assert_ne!(patch(&old), patch(&new));
+        assert!(repo.only_replays(&old, &new, &trunk));
+        assert!(!repo.only_replays(&old, &amended, &trunk));
     }
 
     /// GitHub rebases a stack whose bottom PR merged, which doesn't keep the

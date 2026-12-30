@@ -622,6 +622,25 @@ const MIGRATIONS: &[Migration] = &[
     ALTER TABLE agent_prs ADD COLUMN pushed_only INTEGER NOT NULL DEFAULT 0;
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- The commit each session last saw at the head of a PR's branch: where
+    -- it started, what it last pushed there, or what it named as the head.
+    -- On its own rather than in agent_prs, since a session may have seen a
+    -- PR that isn't among the ones it shows.
+    CREATE TABLE agent_seen_heads (
+        agent_id TEXT NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        sha TEXT NOT NULL,
+        PRIMARY KEY (agent_id, repo, number)
+    );
+    INSERT INTO agent_seen_heads (agent_id, repo, number, sha)
+        SELECT agent_id, repo, number, seen_head FROM agent_prs
+        WHERE seen_head IS NOT NULL;
+    ALTER TABLE agent_prs DROP COLUMN seen_head;
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -803,6 +822,18 @@ pub struct SyncMark {
     /// Whether the PR was in a merge queue at the last sync; `None` for
     /// rows synced before it was recorded.
     pub queued: Option<bool>,
+}
+
+/// Records the commits session `id` last saw PRs of `repo` at.
+fn set_seen_heads(conn: &Connection, id: &str, repo: &str, heads: &[(u64, String)]) -> Result<()> {
+    for (number, sha) in heads {
+        conn.execute(
+            "INSERT INTO agent_seen_heads (agent_id, repo, number, sha) VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET sha = excluded.sha",
+            params![id, repo, number, sha],
+        )?;
+    }
+    Ok(())
 }
 
 /// Gives the PRs of `heads` that session `id` took over and hasn't pushed to
@@ -2197,43 +2228,37 @@ impl Db {
     pub fn record_push(&self, id: &str, repo: &str, pushed: &[(u64, String)]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for (number, sha) in pushed {
+        for (number, _) in pushed {
             tx.execute(
-                "INSERT INTO agent_prs (agent_id, repo, number, state, seen_head, pushed_only)
-                 VALUES (?, ?, ?, 'OPEN', ?, 1)
-                 ON CONFLICT DO UPDATE SET seen_head = excluded.seen_head",
-                params![id, repo, number, sha],
+                "INSERT INTO agent_prs (agent_id, repo, number, state, pushed_only)
+                 VALUES (?, ?, ?, 'OPEN', 1)
+                 ON CONFLICT DO NOTHING",
+                params![id, repo, number],
             )?;
         }
+        set_seen_heads(&tx, id, repo, pushed)?;
         set_leases(&tx, id, pushed, |_| None)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Records that the session has seen those of its PRs of `repo` that
-    /// are in `seen` at these commits, without having pushed them.
+    /// Records that the session has seen the PRs of `repo` in `seen` at
+    /// these commits, without having pushed them. Ones that aren't among
+    /// the session's PRs don't join them.
     pub fn record_seen(&self, id: &str, repo: &str, seen: &[(u64, String)]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for (number, sha) in seen {
-            tx.execute(
-                "UPDATE agent_prs SET seen_head = ?
-                 WHERE agent_id = ? AND repo = ? AND number = ?",
-                params![sha, id, repo, number],
-            )?;
-        }
+        set_seen_heads(&tx, id, repo, seen)?;
         set_leases(&tx, id, seen, |sha| Some(sha.to_owned()))?;
         tx.commit()?;
         Ok(())
     }
 
-    /// The commits the session last saw its PRs of `repo` at, by PR.
+    /// The commits the session last saw PRs of `repo` at, by PR.
     pub fn seen_heads(&self, id: &str, repo: &str) -> Result<BTreeMap<u64, String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT number, seen_head FROM agent_prs
-             WHERE agent_id = ? AND repo = ? AND seen_head IS NOT NULL",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT number, sha FROM agent_seen_heads WHERE agent_id = ? AND repo = ?")?;
         let rows = stmt.query_map([id, repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -4807,6 +4832,36 @@ mod tests {
                 ("o/other".into(), "foo".into(), 1, Some(20)),
             ]
         );
+    }
+
+    /// The heads recorded in agent_prs move to the table of their own.
+    #[test]
+    fn moves_the_seen_heads() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let table = MIGRATIONS
+            .iter()
+            .position(
+                |m| matches!(m, Migration::Sql(s) if s.contains("CREATE TABLE agent_seen_heads")),
+            )
+            .unwrap();
+        migrate(&mut conn, table).unwrap();
+        conn.execute_batch(
+            "INSERT INTO agents (id, repo, title, branch, worktree, base_sha, status, created_at)
+                 VALUES ('a', 'o/n', 't', 'b', '/w', 's', 'idle', 0);
+             INSERT INTO agent_prs (agent_id, repo, number, state, seen_head)
+                 VALUES ('a', 'o/n', 1, 'OPEN', 'one'), ('a', 'o/n', 2, 'OPEN', NULL);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS.len()).unwrap();
+        let heads: Vec<(u64, String)> = conn
+            .prepare("SELECT number, sha FROM agent_seen_heads")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(heads, [(1, "one".into())]);
     }
 
     /// Sessions from before the column get it from their transcript.
