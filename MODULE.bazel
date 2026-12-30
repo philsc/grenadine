@@ -151,6 +151,13 @@ register_toolchains("@llvm_toolchains//:all")
 
 # rules_rs brings its own patched rules_rust, whose rust_test supports sharding.
 rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+
+# The sharding script ignores errors from listing a test's cases, so a test
+# that can't start would pass in every shard. The patch makes it fail.
+rules_rust.patch(
+    patches = ["//third_party/rules_rust:0001-Fail-a-shard-that-can-t-list-its-tests.patch"],
+    strip = 1,
+)
 use_repo(rules_rust, "rules_rust")
 
 rules_rust_wasm_bindgen = use_extension("@rules_rs//rs:rules_rust_wasm_bindgen.bzl", "rules_rust_wasm_bindgen")
