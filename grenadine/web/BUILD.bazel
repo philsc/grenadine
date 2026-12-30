@@ -1,4 +1,4 @@
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@crates//grenadine_web:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_shared_library", "rust_test")
 load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen")
 load("//tools/opt:opt.bzl", "opt_files")
@@ -12,7 +12,7 @@ rust_binary(
     name = "syntax_dump",
     srcs = ["syntax_dump.rs"],
     compile_data = glob(["src/syntaxes/*.sublime-syntax"]),
-    deps = ["@crates//:syntect"],
+    deps = ["@crates//syntect"],
 )
 
 genrule(
@@ -30,10 +30,9 @@ rust_shared_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = [":syntaxes_dump"],
     crate_name = "grenadine_web",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = SYNTAXES_ENV,
     target_compatible_with = ["@platforms//cpu:wasm32"],
-    deps = all_crate_deps(normal = True) + ["//grenadine/core"],
+    deps = all_crate_deps(normal = True),
 )
 
 # The UI's logic, tested on the host.
@@ -46,9 +45,8 @@ rust_test(
         ":syntaxes_dump",
     ],
     crate_name = "grenadine_web",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = SYNTAXES_ENV,
-    deps = all_crate_deps(normal = True) + ["//grenadine/core"],
+    deps = all_crate_deps(normal = True),
 )
 
 rust_wasm_bindgen(

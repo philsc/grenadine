@@ -1,4 +1,4 @@
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@crates//grenadine_server:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
@@ -32,10 +32,7 @@ rust_library(
         ],
     ),
     crate_name = "grenadine_server",
-    deps = all_crate_deps(normal = True) + [
-        "//grenadine/core",
-        "//grenadine/server/whisper",
-    ],
+    deps = all_crate_deps(normal = True) + ["//grenadine/server/whisper"],
 )
 
 # The server with the web UI's files embedded.
@@ -49,9 +46,9 @@ rust_binary(
     visibility = ["//grenadine/testing:__pkg__"],
     deps = [
         ":server_lib",
-        "@crates//:anyhow",
-        "@crates//:libc",
-        "@crates//:tokio",
+        "@crates//anyhow",
+        "@crates//libc",
+        "@crates//tokio",
     ],
 )
 
@@ -83,7 +80,7 @@ rust_binary(
         "src/ratelimit.rs",
     ],
     crate_root = "src/bin/validate_inboxes.rs",
-    deps = all_crate_deps(normal = True) + ["//grenadine/core"],
+    deps = all_crate_deps(normal = True),
 )
 
 rust_test(

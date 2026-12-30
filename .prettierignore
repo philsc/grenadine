@@ -1,5 +1,4 @@
 # Generated lockfiles.
-cargo-bazel-lock.json
 pnpm-lock.yaml
 
 # Claude Code's configuration and helpers.
