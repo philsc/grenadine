@@ -837,10 +837,10 @@ have other lines around its changes, as the new base has them. Neither
 holds for a branch that was set back to an ancestor of the head the
 session last saw, unless the push leaves it there. A tip that contains the
 branch's current head must also be refused when it still has commits that
-the session saw on the branch and that a rewrite removed since.
-A refusal must change nothing on GitHub, fetch the new heads, name them,
-and not count them as seen. A session from before heads were recorded
-isn't held to this until its next push.
+the session saw on the branch, or that were at a head a refusal named, and
+that someone removed since. A refusal must change nothing on GitHub, fetch
+the new heads, name them, and not count them as seen. A session from
+before heads were recorded isn't held to this until its next push.
 _Why:_ any session can add commits to a PR with `push_prs`, and
 force-pushing over them would lose them. Counting a refused head as seen
 would let the retry do just that. GitHub rebases the rest of a stack
@@ -859,7 +859,9 @@ the user is asked, for a PR whose branch
 was set back to an ancestor of the head the session last saw. For a branch
 that was rewritten in another way, a tip that still has commits the session
 saw there must be refused, unless they are on the default branch, and the
-refusal must say that they were removed instead of advising a merge. PRs
+refusal must say that they were removed instead of advising a merge. The
+same goes for commits at a head that an earlier refusal named, however they
+were removed, until the session pushes to the PR or names its head. PRs
 that are closed or merged or come from a fork must be refused.
 _Why:_ several sessions can work on one PR as long as nobody's commits are
 replaced. Someone who sets a branch back or rewrites it removed commits on

@@ -3069,7 +3069,7 @@ async fn land(
     }
     let mut adopt = Adopt {
         source: None,
-        seen: state.db.seen_heads(id, &session.repo)?,
+        known: KnownHeads::load(state, &session)?,
     };
     let mut source = None;
     let pr_branch = match (target, session.pr) {
@@ -3091,7 +3091,7 @@ async fn land(
                         None => {
                             source_stack_check(&session, &pr)?;
                             let mut taken = taken_pr(&pr)?;
-                            if let Some(seen) = adopt.seen.get(&number) {
+                            if let Some(seen) = adopt.known.seen.get(&number) {
                                 taken.lease = Some(seen.clone());
                             }
                             source = Some(taken);
@@ -3541,14 +3541,79 @@ pub(crate) fn landed_prs(session: &AgentSession) -> Vec<LandedPr> {
 }
 
 /// What a session's push may replace besides the PRs it opened itself.
-#[derive(Clone, Debug, Default)]
 pub(crate) struct Adopt {
     /// The PR the session started from, when the session's commits replace
     /// that PR's own instead of stacking on them, e.g. after rebasing or
     /// amending it.
     pub source: Option<u64>,
-    /// The commits the session last saw its PRs at, by PR.
+    /// The heads the session knows its PRs' branches had.
+    pub known: KnownHeads,
+}
+
+/// The heads a session knows that PRs' branches had on GitHub.
+#[derive(Clone)]
+pub(crate) struct KnownHeads {
+    state: Arc<State>,
+    id: String,
+    repo: String,
+    /// The commit the session last saw each PR at.
     pub seen: BTreeMap<u64, String>,
+    /// The heads that checks came across since, oldest first. A refusal may
+    /// have told the session to merge them, but they don't count as seen.
+    named: BTreeMap<u64, Vec<String>>,
+}
+
+impl KnownHeads {
+    pub fn load(state: &Arc<State>, session: &AgentSession) -> Result<KnownHeads> {
+        let (id, repo) = (session.id.clone(), session.repo.clone());
+        Ok(KnownHeads {
+            seen: state.db.seen_heads(&id, &repo)?,
+            named: state.db.named_heads(&id, &repo)?,
+            state: state.clone(),
+            id,
+            repo,
+        })
+    }
+
+    /// Remembers `heads` for the session's next calls, before a refusal
+    /// names them.
+    pub fn note(&self, heads: &[(u64, String)]) -> Result<()> {
+        self.state.db.record_named(&self.id, &self.repo, heads)
+    }
+
+    /// The commits that moving PR `number`'s branch from `now` to `tip`
+    /// would bring back: ones it had at `seen` or at a head named since,
+    /// that someone removed. Comes with the head that had them; `None` when
+    /// there are none. `trunk` gives the default branch, whose commits may
+    /// leave a branch without anyone having removed them, e.g. in a rebase.
+    pub fn restored(
+        &self,
+        repo: &Repo,
+        number: u64,
+        seen: Option<&String>,
+        (now, tip): (&str, &str),
+        trunk: impl Fn() -> Result<String>,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        if tip == now {
+            return Ok(None);
+        }
+        let mut fetched = None;
+        let named = self.named.get(&number).into_iter().flatten().rev();
+        for old in named.chain(seen) {
+            if repo.is_ancestor(old, now) {
+                continue;
+            }
+            let trunk = match &fetched {
+                Some(trunk) => trunk,
+                None => fetched.insert(trunk()?),
+            };
+            let restored = repo.restored_commits(old, now, tip, trunk)?;
+            if !restored.is_empty() {
+                return Ok(Some((old.clone(), restored)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// `pr` as a PR the session takes over, leased against its head as the
@@ -4078,7 +4143,7 @@ fn push_stack(
         .iter()
         .map(|p| (p.sha.clone(), p.branch.clone()))
         .collect();
-    let at = check_heads(repo, &planned, &dropped, heads, &adopt.seen, &target)?;
+    let at = check_heads(repo, &planned, &dropped, heads, &adopt.known, &target)?;
     let leases: Vec<(String, String)> = planned
         .iter()
         .filter(|p| p.pr.is_some())
@@ -4104,19 +4169,19 @@ fn push_stack(
 /// Where GitHub has the branches of the open PRs that a push updates or
 /// closes, by branch. Refuses when that would lose commits the session
 /// hasn't seen: each branch must be where the session took it over or last
-/// saw it (`seen`), unless the PR's new tip contains what's there or it was
-/// only rebased onto `trunk`, as GitHub does to a stack whose bottom PR
+/// saw it, unless the PR's new tip contains what's there or it was only
+/// rebased onto `trunk`, as GitHub does to a stack whose bottom PR
 /// merged. Nor may it undo that someone removed commits from a branch, by
 /// setting it back to an older commit or by rewriting it, which a tip that
-/// contains the branch's head can do too. A session
-/// from before heads were recorded isn't held to that. `heads` are the PRs'
-/// heads as GitHub's API has them.
+/// contains the branch's head can do too, also with commits from a head
+/// that a refusal named. A session from before heads were recorded isn't
+/// held to that. `heads` are the PRs' heads as GitHub's API has them.
 fn check_heads(
     repo: &Repo,
     planned: &[Planned],
     dropped: &[LandedPr],
     heads: &BTreeMap<u64, String>,
-    seen: &BTreeMap<u64, String>,
+    known_heads: &KnownHeads,
     trunk: &str,
 ) -> Result<BTreeMap<String, String>> {
     let prs: Vec<(&LandedPr, Option<&String>)> = planned
@@ -4130,13 +4195,16 @@ fn check_heads(
     let mut moved = Vec::new();
     for (pr, tip) in prs {
         let now = at.get(&pr.branch);
-        let Some(expect) = pr.lease.as_ref().or(seen.get(&pr.number)) else {
+        let Some(expect) = pr.lease.as_ref().or(known_heads.seen.get(&pr.number)) else {
             continue;
         };
         // A taken PR may come from a fork, whose branch can have the name
         // of an unrelated one here, so GitHub has to confirm that it's the
         // PR's.
         let known = pr.lease.is_none() || (now.is_some() && heads.get(&pr.number) == now);
+        if let Some(now) = now.filter(|_| known) {
+            known_heads.note(&[(pr.number, now.clone())])?;
+        }
         // A tip that is what's there already brings nothing back.
         let set_back = now.filter(|now| {
             known && tip != Some(*now) && now != &expect && repo.is_ancestor(now, expect)
@@ -4145,21 +4213,32 @@ fn check_heads(
             tip.is_some_and(|tip| repo.is_ancestor(now, tip))
                 || repo.only_replays(expect, now, trunk)
         });
-        // Only for a tip that contains the head: another one may have the
-        // old commits of a branch that was only rebased.
-        let restores = match (now, tip) {
-            (Some(now), Some(tip)) if known && now != expect && repo.is_ancestor(now, tip) => {
-                !repo.restored_commits(expect, now, tip, trunk)?.is_empty()
+        // Only for a branch that didn't move or a tip that contains its
+        // head: another tip may have the old commits of a branch that was
+        // only rebased.
+        let restored = match (now, tip) {
+            (Some(now), Some(tip)) if known && (now == expect || repo.is_ancestor(now, tip)) => {
+                let trunk = || Ok(trunk.to_owned());
+                known_heads
+                    .restored(repo, pr.number, Some(expect), (now, tip), trunk)?
+                    .map(|(_, commits)| commits)
+                    .unwrap_or_default()
             }
-            _ => false,
+            _ => Vec::new(),
         };
-        if now == Some(expect) || (known && safe && set_back.is_none() && !restores) {
+        let unmoved = now == Some(expect);
+        if restored.is_empty() && (unmoved || (known && safe && set_back.is_none())) {
             continue;
         }
-        let removed = match now {
+        let mut removed = match now {
             Some(now) if known => repo.removed_commits(expect, now, trunk)?,
             _ => Vec::new(),
         };
+        for sha in restored {
+            if !removed.contains(&sha) {
+                removed.push(sha);
+            }
+        }
         if let Some(now) = set_back {
             moved.push(format!(
                 "- #{}'s branch {} was set back to {now}, without later commits up to {} that \
