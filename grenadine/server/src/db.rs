@@ -1910,26 +1910,26 @@ impl Db {
     /// The last block of text the agent wrote since the session's last
     /// prompt or delivered hint, if it wrote any. A text from before a
     /// hint isn't the last message: the hint may have answered it.
-    pub fn last_agent_text(&self, id: &str) -> Result<Option<String>> {
+    pub fn last_agent_text(&self, id: &str) -> Result<Option<(u64, String)>> {
         let conn = self.conn();
         // Only the last text, prompt or delivered hint decides, so only
         // that row is read and parsed. Events are stored with their kind
         // as the only key.
-        let event: Option<String> = conn
+        let event: Option<(u64, String)> = conn
             .query_row(
-                r#"SELECT event FROM agent_events WHERE agent_id = ?
+                r#"SELECT seq, event FROM agent_events WHERE agent_id = ?
                  AND (event LIKE '{"text":%' OR event LIKE '{"prompt":%'
                       OR event LIKE '{"hint_delivered":%')
                  ORDER BY seq DESC LIMIT 1"#,
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(event) = event else {
+        let Some((seq, event)) = event else {
             return Ok(None);
         };
         Ok(match serde_json::from_str(&event)? {
-            AgentEventKind::Text(text) => Some(text),
+            AgentEventKind::Text(text) => Some((seq, text)),
             _ => None,
         })
     }
@@ -4154,7 +4154,7 @@ mod tests {
         add(AgentEventKind::Text("First".into()));
         add(AgentEventKind::Text("Second".into()));
         add(AgentEventKind::Thinking("Hm".into()));
-        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Second"));
+        assert_eq!(db.last_agent_text("a").unwrap(), Some((3, "Second".into())));
         // A turn that wrote nothing has no last message.
         add(AgentEventKind::Prompt("again".into()));
         assert_eq!(db.last_agent_text("a").unwrap(), None);
@@ -4162,11 +4162,11 @@ mod tests {
         // dropped hint never reached the agent.
         add(AgentEventKind::Text("Third".into()));
         add(AgentEventKind::HintDropped { id: "h1".into() });
-        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Third"));
+        assert_eq!(db.last_agent_text("a").unwrap(), Some((6, "Third".into())));
         add(AgentEventKind::HintDelivered { id: "h2".into() });
         assert_eq!(db.last_agent_text("a").unwrap(), None);
         add(AgentEventKind::Text("Fourth".into()));
-        assert_eq!(db.last_agent_text("a").unwrap().as_deref(), Some("Fourth"));
+        assert_eq!(db.last_agent_text("a").unwrap(), Some((9, "Fourth".into())));
     }
 
     #[test]

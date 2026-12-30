@@ -195,6 +195,18 @@ fn linked_markdown(
     move || refs.with(|r| markdown::to_html_with_sessions(&text, &repo, r))
 }
 
+/// Like `linked_markdown`, with the words of `quotes` marked.
+fn quoted_markdown(
+    text: &str,
+    repo: &str,
+    known: Memo<Vec<SessionRef>>,
+    quotes: Memo<Vec<String>>,
+) -> impl Fn() -> String + Clone + Send + Sync + 'static + use<> {
+    let refs = refs_in(text, known);
+    let (text, repo) = (text.to_owned(), repo.to_owned());
+    move || refs.with(|r| quotes.with(|q| markdown::to_html_with_quotes(&text, &repo, r, q)))
+}
+
 /// Plain text of a transcript as HTML, with the sessions it refers to
 /// linked.
 fn linked_text(
@@ -3243,6 +3255,7 @@ pub fn AgentView(
                                             view! { <ReviewActions session=session /> }.into_any()
                                         } else {
                                             view! {
+                                                <ShowQuestion session=session events=events />
                                                 <QueuedPrompts id=session.with_untracked(|s| s.id.clone()) follow_ups=follow_ups.into() />
                                                 <Composer session=session usage=usage active_model=active_model mode=mode model=model writing_handoff=writing_handoff.into() follow_ups=follow_ups.into() />
                                                 <AgentActions session=session mode=mode model=model show_thinking=show_thinking compact=compact writing_handoff=writing_handoff.into() />
@@ -3780,6 +3793,150 @@ fn shown(events: &[Arc<AgentEvent>]) -> Vec<Arc<AgentEvent>> {
         .partition(|e| matches!(e.kind, AgentEventKind::Hint { .. }));
     shown.extend(pending);
     shown
+}
+
+/// The words that ask the user something in the messages of `events`, by
+/// the message's `seq`.
+fn asked_quotes(events: &[Arc<AgentEvent>]) -> HashMap<u64, Vec<String>> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            AgentEventKind::Asks { text, quotes } => Some((*text, quotes.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `seq` of the message that asked the user something last, unless
+/// something came after it that settles that, or that the session needs
+/// input for instead.
+fn last_asking(events: &[Arc<AgentEvent>]) -> Option<u64> {
+    events.iter().rev().find_map(|e| match &e.kind {
+        AgentEventKind::Asks { text, .. } => Some(Some(*text)),
+        AgentEventKind::Prompt(_)
+        | AgentEventKind::HintDelivered { .. }
+        | AgentEventKind::Landed(_)
+        | AgentEventKind::WrapUpFailed(_) => Some(None),
+        _ => None,
+    })?
+}
+
+/// The `seq` of the message whose question still waits for the user.
+fn open_question(
+    session: Signal<AgentSession>,
+    events: RwSignal<Vec<Arc<AgentEvent>>>,
+) -> Memo<Option<u64>> {
+    Memo::new(move |_| {
+        session
+            .with(needs_input)
+            .then(|| events.with(|e| last_asking(e)))
+            .flatten()
+    })
+}
+
+/// How far below the top of the pane "Show question" puts the question.
+const QUESTION_MARGIN: f64 = 80.0;
+
+/// A button in the footer that scrolls to the question that waits for the
+/// user, while there is one and none of it is in view.
+#[component]
+fn ShowQuestion(
+    session: Signal<AgentSession>,
+    events: RwSignal<Vec<Arc<AgentEvent>>>,
+) -> impl IntoView {
+    let open = open_question(session, events);
+    let place = NodeRef::<leptos::html::Div>::new();
+    let away = RwSignal::new(false);
+    let main = StoredValue::new_local(None::<web_sys::Element>);
+    // The marked words of the open question. None if its quotes weren't
+    // found in the message.
+    let marks = move || -> Vec<web_sys::Element> {
+        let found = main
+            .try_get_value()
+            .flatten()
+            .and_then(|m| m.query_selector_all(".turn-text.asks mark.asked").ok());
+        let Some(found) = found else {
+            return Vec::new();
+        };
+        (0..found.length())
+            .filter_map(|i| found.item(i)?.dyn_into().ok())
+            .collect()
+    };
+    let check = move || {
+        let Some(Some(pane)) = main.try_get_value() else {
+            return;
+        };
+        let marks = marks();
+        // The footer covers the end of the pane.
+        let top = pane.get_bounding_client_rect().top();
+        let bottom = place
+            .try_get_untracked()
+            .flatten()
+            .and_then(|p| p.closest(".agent-footer").ok().flatten())
+            .map_or(f64::INFINITY, |f| f.get_bounding_client_rect().top());
+        let hidden = !marks.is_empty()
+            && !marks.iter().any(|m| {
+                let r = m.get_bounding_client_rect();
+                r.top() >= top && r.bottom() <= bottom
+            });
+        if away.try_get_untracked().is_some_and(|a| a != hidden) {
+            away.set(hidden);
+        }
+    };
+    let on_scroll = StoredValue::new_local(Closure::<dyn FnMut()>::new(check));
+    let sizes = StoredValue::new_local(None::<(web_sys::ResizeObserver, Closure<dyn FnMut()>)>);
+    Effect::new(move |_| {
+        open.track();
+        let Some(el) = place.get() else { return };
+        if main.with_value(Option::is_none) {
+            let Some(pane) = el.closest(".main").ok().flatten() else {
+                return;
+            };
+            on_scroll.with_value(|f| {
+                let _ = pane.add_event_listener_with_callback("scroll", f.as_ref().unchecked_ref());
+            });
+            let on_size = Closure::<dyn FnMut()>::new(check);
+            if let Ok(observer) = web_sys::ResizeObserver::new(on_size.as_ref().unchecked_ref()) {
+                observer.observe(&pane);
+                for part in [".transcript", ".agent-footer"] {
+                    if let Ok(Some(part)) = pane.query_selector(part) {
+                        observer.observe(&part);
+                    }
+                }
+                sizes.set_value(Some((observer, on_size)));
+            }
+            main.set_value(Some(pane));
+        }
+        // Once the transcript shows the change too.
+        request_animation_frame(check);
+    });
+    on_cleanup(move || {
+        sizes.try_with_value(|s| {
+            if let Some((observer, _)) = s {
+                observer.disconnect();
+            }
+        });
+        if let Some(Some(pane)) = main.try_get_value() {
+            on_scroll.try_with_value(|f| {
+                let _ =
+                    pane.remove_event_listener_with_callback("scroll", f.as_ref().unchecked_ref());
+            });
+        }
+    });
+    let show = move |_| {
+        let (Some(pane), Some(first)) = (main.get_value(), marks().into_iter().next()) else {
+            return;
+        };
+        let below = first.get_bounding_client_rect().top() - pane.get_bounding_client_rect().top();
+        pane.set_scroll_top(pane.scroll_top() + (below - QUESTION_MARGIN) as i32);
+    };
+    view! {
+        <div class="show-question" node_ref=place>
+            <Show when=move || open.get().is_some() && away.get()>
+                <button on:click=show title="Scroll to what the agent asks you">"↑ Show question"</button>
+            </Show>
+        </div>
+    }
 }
 
 /// The hints in `events`, by id.
@@ -4433,6 +4590,8 @@ fn Transcript(
     // The calls whose tasks outlived their results.
     let tasks = Memo::new(move |_| events.with(|e| background_tasks(e)));
     let hints_by_id = Memo::new(move |_| events.with(|e| hints(e)));
+    let quotes = Memo::new(move |_| events.with(|e| asked_quotes(e)));
+    let open_question = open_question(session, events);
     // Calls from before the current turn that have no result belong to
     // interrupted turns, so they don't get a running timer.
     let turn_start = Signal::derive(move || turn.get().and_then(|e| e.seq));
@@ -4649,12 +4808,23 @@ fn Transcript(
                                 {move || turn_time(at.filter(|_| !seq.is_some_and(|s| more_follows.with(|set| set.contains(&s)))))}
                             </div>
                         }.into_any(),
-                        AgentEventKind::Text(t) => view! {
-                            <div class="turn-msg turn-msg-agent">
-                                <div class="turn-text markdown" inner_html=linked_markdown(t, &repo, known)></div>
-                                {turn_time(at)}
-                            </div>
-                        }.into_any(),
+                        AgentEventKind::Text(t) => {
+                            let quotes = Memo::new(move |_| {
+                                seq.and_then(|s| quotes.with(|q| q.get(&s).cloned()))
+                                    .unwrap_or_default()
+                            });
+                            let asks = move || seq.is_some() && open_question.get() == seq;
+                            view! {
+                                <div class="turn-msg turn-msg-agent">
+                                    <div
+                                        class="turn-text markdown"
+                                        class:asks=asks
+                                        inner_html=quoted_markdown(t, &repo, known, quotes)
+                                    ></div>
+                                    {turn_time(at)}
+                                </div>
+                            }.into_any()
+                        }
                         AgentEventKind::Thinking(t) => {
                             let html = linked_markdown(t, &repo, known);
                             view! {
@@ -5085,6 +5255,7 @@ fn Transcript(
                         | AgentEventKind::ThinkingDelta(_)
                         | AgentEventKind::Usage { .. }
                         | AgentEventKind::Model(_)
+                        | AgentEventKind::Asks { .. }
                         | AgentEventKind::FollowUps(_) => ().into_any(),
                     }
                 }
@@ -6176,6 +6347,41 @@ mod tests {
         let seqs: Vec<_> = shown(&events).iter().filter_map(|e| e.seq).collect();
         assert_eq!(seqs, [1, 5, 6, 7, 8, 3]);
         assert_eq!(hints(&events).len(), 3);
+    }
+
+    /// A message's question is open until something settles it.
+    #[test]
+    fn the_last_question_is_open_until_settled() {
+        let asks = |text, quote: &str| AgentEventKind::Asks {
+            text,
+            quotes: vec![quote.into()],
+        };
+        let ended = AgentEventKind::TurnEnded {
+            error: None,
+            cost: None,
+        };
+        let mut events = Vec::new();
+        let mut open_after = |kind| {
+            events.push(Arc::new(AgentEvent {
+                seq: Some(events.len() as u64 + 1),
+                at: None,
+                kind,
+            }));
+            last_asking(&events)
+        };
+        assert_eq!(open_after(AgentEventKind::Text("Which?".into())), None);
+        assert_eq!(open_after(ended.clone()), None);
+        assert_eq!(open_after(asks(1, "Which?")), Some(1));
+        assert_eq!(open_after(AgentEventKind::Prompt("a".into())), None);
+        assert_eq!(open_after(AgentEventKind::Text("Why?".into())), None);
+        assert_eq!(open_after(ended), None);
+        assert_eq!(open_after(asks(5, "Why?")), Some(5));
+        // What failed is what the session needs input for now.
+        assert_eq!(open_after(AgentEventKind::WrapUpFailed("x".into())), None);
+        assert_eq!(
+            asked_quotes(&events),
+            HashMap::from([(1, vec!["Which?".into()]), (5, vec!["Why?".into()])])
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Renders PR descriptions and comments as GitHub-flavored Markdown.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use linkify::{LinkFinder, LinkKind};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
@@ -675,9 +676,246 @@ pub fn to_html_with_sessions(markdown: &str, repo: &str, sessions: &[SessionRef]
         .to_string()
 }
 
+/// Like `to_html_with_sessions`, with the last place where the text has
+/// each of `quotes`, themselves Markdown, in a `<mark class="asked">`. A
+/// quote that the text doesn't have marks nothing.
+pub fn to_html_with_quotes(
+    markdown: &str,
+    repo: &str,
+    sessions: &[SessionRef],
+    quotes: &[String],
+) -> String {
+    let html = to_html_with_sessions(markdown, repo, sessions);
+    if quotes.is_empty() {
+        return html;
+    }
+    let text = visible(&html);
+    let ranges: Vec<Range<usize>> = quotes
+        .iter()
+        .filter_map(|quote| {
+            // A quote shows as the text does, unless it was cut in the
+            // middle of some markup or lost it, which leaves its
+            // characters on one side only.
+            let quote = visible(&to_html_with_sessions(quote, repo, sessions));
+            find_last(&text, &quote)
+                .or_else(|| find_last(&without_markup(&text), &without_markup(&quote)))
+        })
+        .collect();
+    mark_ranges(&html, &ranges)
+}
+
+/// `text` without the characters that inline markup is made of.
+fn without_markup(text: &[Shown]) -> Vec<Shown> {
+    text.iter()
+        .filter(|s| !"*_`~\\".contains(s.char))
+        .cloned()
+        .collect()
+}
+
+/// A character that HTML shows, and the bytes of the HTML it's in.
+#[derive(Clone)]
+struct Shown {
+    char: char,
+    at: Range<usize>,
+}
+
+/// Splits HTML into its tags and the texts between them, with whether each
+/// is a tag, and where it starts.
+fn pieces(html: &str) -> Vec<(bool, usize, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        let tag = rest.starts_with('<');
+        let len = if tag {
+            // An attribute's value may have a `>`.
+            let mut quoted = false;
+            rest.find(|c| {
+                quoted ^= c == '"';
+                c == '>' && !quoted
+            })
+            .map_or(rest.len(), |n| n + 1)
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        out.push((tag, i, &rest[..len]));
+        i += len;
+    }
+    out
+}
+
+/// The characters that sanitized HTML shows, without whitespace and with
+/// typographic quotes and dashes as their plain ones, for `find_last`. A
+/// code block is a single `\0`, which no text matches: its content is
+/// replaced once it's highlighted.
+fn visible(html: &str) -> Vec<Shown> {
+    let mut out = Vec::new();
+    let mut in_pre = false;
+    for (tag, start, piece) in pieces(html) {
+        if tag {
+            if piece.starts_with("<pre") {
+                in_pre = true;
+                out.push(Shown {
+                    char: '\0',
+                    at: start..start,
+                });
+            } else if piece.starts_with("</pre") {
+                in_pre = false;
+            }
+            continue;
+        }
+        if in_pre {
+            continue;
+        }
+        let mut i = 0;
+        while let Some(c) = piece[i..].chars().next() {
+            let (char, len) = [
+                ("&amp;", '&'),
+                ("&lt;", '<'),
+                ("&gt;", '>'),
+                ("&quot;", '"'),
+                ("&nbsp;", ' '),
+            ]
+            .into_iter()
+            .find(|(entity, _)| piece[i..].starts_with(entity))
+            .map_or((c, c.len_utf8()), |(entity, c)| (c, entity.len()));
+            let char = match char {
+                '\u{2018}' | '\u{2019}' => '\'',
+                '\u{201c}' | '\u{201d}' => '"',
+                '\u{2013}' | '\u{2014}' => '-',
+                c => c,
+            };
+            if !char.is_whitespace() {
+                out.push(Shown {
+                    char,
+                    at: start + i..start + i + len,
+                });
+            }
+            i += len;
+        }
+    }
+    out
+}
+
+/// The bytes of `text`'s HTML from the start to the end of the last place
+/// that shows `quote`.
+fn find_last(text: &[Shown], quote: &[Shown]) -> Option<Range<usize>> {
+    if quote.is_empty() || quote.iter().any(|q| q.char == '\0') {
+        return None;
+    }
+    text.windows(quote.len())
+        .rfind(|w| w.iter().zip(quote).all(|(t, q)| t.char == q.char))
+        .map(|w| w[0].at.start..w[w.len() - 1].at.end)
+}
+
+/// Wraps the texts of `html` that are in one of `ranges` in marks. Each
+/// text gets its own, so that none crosses a tag.
+fn mark_ranges(html: &str, ranges: &[Range<usize>]) -> String {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_by_key(|r| r.start);
+    let mut out = String::with_capacity(html.len() + 64);
+    for (tag, start, piece) in pieces(html) {
+        let end = start + piece.len();
+        let mut done = start;
+        for r in ranges.iter().filter(|_| !tag) {
+            // Ranges may overlap.
+            let (from, to) = (r.start.max(done), r.end.min(end));
+            // Whitespace between blocks isn't text that shows.
+            if from >= to || html[from..to].trim().is_empty() {
+                continue;
+            }
+            out += &html[done..from];
+            out += "<mark class=\"asked\">";
+            out += &html[from..to];
+            out += "</mark>";
+            done = to;
+        }
+        out += &html[done..end];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `markdown` as HTML with `quotes` marked, the marks as `[` and `]`.
+    fn quoted(markdown: &str, quotes: &[&str]) -> String {
+        let quotes: Vec<String> = quotes.iter().map(|q| (*q).to_owned()).collect();
+        to_html_with_quotes(markdown, "o/r", &[], &quotes)
+            .replace("<mark class=\"asked\">", "[")
+            .replace("</mark>", "]")
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn marks_quotes() {
+        for (markdown, quotes, html) in [
+            (
+                "Two ways. Which one? Or none.",
+                &["Which one?"][..],
+                "<p>Two ways. [Which one?] Or none.</p>",
+            ),
+            // Several, in any order, and overlapping.
+            ("A? b. C?", &["C?", "A?"], "<p>[A?] b. [C?]</p>"),
+            (
+                "One two three",
+                &["One two", "two three"],
+                "<p>[One two][ three]</p>",
+            ),
+            // The last place counts.
+            ("Go? No. Go?", &["Go?"], "<p>Go? No. [Go?]</p>"),
+            // Characters that HTML escapes, and typographic ones.
+            (
+                "Is a<b & c>d?",
+                &["Is a<b & c>d?"],
+                "<p>[Is a&lt;b &amp; c&gt;d?]</p>",
+            ),
+            (
+                "Don\u{2019}t I \u{2014} ever?",
+                &["Don't I - ever?"],
+                "<p>[Don\u{2019}t I \u{2014} ever?]</p>",
+            ),
+            // Nothing to find.
+            ("Which one?", &["Which two?", "", " "], "<p>Which one?</p>"),
+        ] {
+            assert_eq!(quoted(markdown, quotes), html);
+        }
+    }
+
+    #[test]
+    fn marks_quotes_across_markup() {
+        // With the message's markup, without it, and cut inside it.
+        for quote in ["Use `a_b` or **c**?", "Use a_b or c?", "Use `a_b` or **c"] {
+            let h = quoted("So: Use `a_b` or **c**?", &[quote]);
+            assert!(
+                h.contains("[Use ]<code>[a_b]</code>[ or ]<strong>[c]"),
+                "{h}"
+            );
+        }
+        assert_eq!(
+            quoted("1. Yes?\n2. No?", &["2. No?"]),
+            "<ol>\n<li>Yes?</li>\n<li>[No?]</li>\n</ol>"
+        );
+        // Across blocks, only the texts are marked.
+        assert_eq!(
+            quoted("- a\n- b", &["- a\n- b"]),
+            "<ul>\n<li>[a]</li>\n<li>[b]</li>\n</ul>"
+        );
+        let h = quoted("Merge #12\nnow?", &["Merge #12 now?"]);
+        assert!(h.starts_with("<p>[Merge ]<a href=\"#/o/r/12\""), "{h}");
+        assert!(h.contains(">[#12]</a>"), "{h}");
+        assert!(h.ends_with("now?]</p>"), "{h}");
+    }
+
+    #[test]
+    fn marks_nothing_in_code_blocks() {
+        let h = quoted("Go?\n\n```\nGo?\n```", &["Go?"]);
+        assert!(h.starts_with("<p>[Go?]</p>"), "{h}");
+        assert_eq!(h.matches('[').count(), 1, "{h}");
+        assert!(!quoted("a\n\n```\nx\n```\n\nb", &["a b"]).contains('['));
+    }
 
     fn html(markdown: &str) -> String {
         to_html(markdown, "o/r")
