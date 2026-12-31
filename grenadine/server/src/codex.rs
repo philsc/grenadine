@@ -826,8 +826,8 @@ struct Active {
     /// Whether the turn was stopped, maybe before the app-server ran it.
     stopped: bool,
     /// The messages sent into the running turn that Codex hasn't taken
-    /// yet, by their requests' ids.
-    steers: HashMap<u64, Steer>,
+    /// yet, by their requests' ids, which are in the order they were sent.
+    steers: BTreeMap<u64, Steer>,
 }
 
 /// A message for the agent while its turn runs.
@@ -1044,11 +1044,8 @@ impl TurnCtx<'_, '_> {
         if let Ok(answered) = answered {
             answered?;
         }
-        let left: Vec<_> = {
-            let mut active = link.active.lock().unwrap();
-            active.steers.drain().map(|(_, steer)| steer).collect()
-        };
-        for steer in left {
+        let left = std::mem::take(&mut link.active.lock().unwrap().steers);
+        for steer in left.into_values() {
             self.queue(steer);
         }
         for id in std::mem::take(&mut self.shown) {
@@ -1522,11 +1519,13 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
         // While a plan waits for them they're queued.
         let mut hints = state.agents.open_hints(id);
         let mut result = follow_turn(rpc, ctx, &mut hints).await;
-        close_hints(&state, id, &mut hints);
         link.running(None);
         // Also after an error, or the page would show hints as on their
         // way.
         result = result.and(ctx.settle(rpc, &link).await);
+        // Only now, since the hints that haven't been sent are newer than
+        // the ones `settle` queues.
+        close_hints(&state, id, &mut hints);
         result?;
         let ended = ctx.updates.ended.take().unwrap_or(Ended::Interrupted);
         // A plan ends the app-server's turn. It's the user's to answer, and
@@ -2911,6 +2910,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Hints that miss the end of the turn run in the order the user sent
+    /// them, whether Codex got them or not.
+    #[tokio::test]
+    async fn late_hints_keep_their_order() {
+        let scenario = json!({
+            "ignore_steer": true,
+            "turns": [{"match": "start it", "steps": [
+                {"request": "item/tool/requestUserInput", "params": {
+                    "itemId": "q", "questions": [],
+                }},
+                {"end": "completed"},
+            ]}],
+        });
+        let f = Fixture::start(scenario, "auto", "start it").await;
+        wait_for_hints(&f).await;
+        let mut hints: Vec<_> = (1..=5).map(|i| format!("hint {i}")).collect();
+        for hint in &hints {
+            f.steer(hint);
+        }
+        for _ in 0..1500 {
+            if f.sent("turn/steer").len() == hints.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(f.sent("turn/steer").len(), hints.len());
+        f.answer(1, allow()).await;
+        // Long enough for the turn to end, but not for `STEER_WAIT`, so
+        // that this one comes while the others are unanswered.
+        tokio::time::sleep(STEER_WAIT / 4).await;
+        f.steer("the last one");
+        hints.push("the last one".into());
+        f.turns(1 + hints.len()).await;
+        assert_eq!(f.sent("turn/steer").len(), hints.len() - 1);
+        let prompts: Vec<_> = f
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEventKind::Prompt(p) if p != "start it" => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, hints);
     }
 
     /// While a plan waits for the user, the app-server runs no turn, so a
