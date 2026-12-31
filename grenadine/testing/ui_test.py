@@ -1119,6 +1119,15 @@ def expect_tab_count(count: Locator, n: int) -> None:
         expect(count).to_have_count(0)
 
 
+def init_clone(clone: Path, slug: str, env: dict[str, str]) -> None:
+    """Makes an empty repository whose origin is GitHub's `slug`."""
+    subprocess.run(["git", "init", "--quiet", clone], env=env, check=True)
+    url = f"https://github.com/{slug}"
+    subprocess.run(
+        ["git", "-C", clone, "remote", "add", "origin", url], env=env, check=True
+    )
+
+
 class ServerTestCase(unittest.TestCase):
     """Runs the server and a browser for the class's tests."""
 
@@ -1200,20 +1209,7 @@ class ServerTestCase(unittest.TestCase):
         for slug in cls.REPOS:
             clone = tmp / "clones" / slug
             cls.clones[slug] = clone
-            subprocess.run(["git", "init", "--quiet", clone], env=env, check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    clone,
-                    "remote",
-                    "add",
-                    "origin",
-                    f"https://github.com/{slug}",
-                ],
-                env=env,
-                check=True,
-            )
+            init_clone(clone, slug, env)
             repo_flags.append(f"--repo={clone}")
 
         cls.prepare(tmp, bin_dir, env)
@@ -12323,6 +12319,125 @@ class DictationTest(ServerTestCase):
         expect(box).to_have_js_property("readOnly", False)
         self.page.keyboard.press("Escape")
         expect(popup).to_be_hidden()
+
+
+class ReposTest(ServerTestCase):
+    """Adding and removing repositories while the server runs."""
+
+    OTHER_REPO = "test/other"
+
+    @classmethod
+    def load(cls, gh: FakeGitHub) -> None:
+        for slug in (scenarios.REPO, cls.OTHER_REPO):
+            repo = gh.repo(slug)
+            repo.commit("Seed", {"README": "hello\n"})
+            repo.push("main")
+            repo.checkout("case/pr", "main")
+            repo.commit("Change", {"README": "changed\n"})
+            repo.push("case/pr")
+            repo.open_pr(f"PR in {slug}", head="case/pr")
+
+    @classmethod
+    def prepare(cls, tmp: Path, bin_dir: Path, env: dict[str, str]) -> None:
+        cls.other = tmp / "clones" / cls.OTHER_REPO
+        init_clone(cls.other, cls.OTHER_REPO, env)
+
+    def settings(self) -> Locator:
+        self.page.get_by_role("button", name="Settings", exact=True).click()
+        dialog = self.page.get_by_role("dialog", name="Settings")
+        return dialog.get_by_role("region", name="Repositories")
+
+    def close_settings(self) -> None:
+        dialog = self.page.get_by_role("dialog", name="Settings")
+        dialog.get_by_role("button", name="Close").click()
+
+    def add(self, repos: Locator, path: object) -> None:
+        repos.get_by_label("Path of a clone").fill(str(path))
+        repos.get_by_role("button", name="Add", exact=True).click()
+
+    def remove(self, repos: Locator, slug: str) -> None:
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        repos.get_by_role("button", name=f"Remove {slug}").click()
+
+    def pr(self, slug: str) -> Locator:
+        return self.page.locator(".pr-title", has_text=f"PR in {slug}").first
+
+    def test_adds_and_removes_a_repository(self) -> None:
+        self.page.goto(self.url)
+        expect(self.pr(scenarios.REPO)).to_be_visible()
+        expect(self.pr(self.OTHER_REPO)).to_have_count(0)
+        # Another tab hears of the changes too.
+        sidebar = self.browser.new_page()
+        self.addCleanup(sidebar.close)
+        sidebar.goto(self.url + "#/agents")
+        names = sidebar.locator(".agent-repo-name span")
+        expect(names).to_have_text([scenarios.REPO, "General"])
+
+        repos = self.settings()
+        expect(repos.locator("li")).to_have_count(1)
+        self.add(repos, self.other)
+        expect(repos.locator("li")).to_have_count(2)
+        expect(repos.get_by_label("Path of a clone")).to_have_value("")
+        expect(repos.locator("li").first).to_contain_text(str(self.other))
+        self.close_settings()
+        expect(self.pr(self.OTHER_REPO)).to_be_visible()
+        expect(names).to_have_text([self.OTHER_REPO, scenarios.REPO, "General"])
+
+        # The list is saved: the flags only name the first repository.
+        self.stop_server()
+        self.start_server()
+        self.page.reload()
+        repos = self.settings()
+        expect(repos.locator("li")).to_have_count(2)
+
+        self.remove(repos, self.OTHER_REPO)
+        expect(repos.locator("li")).to_have_count(1)
+        self.close_settings()
+        expect(self.pr(self.OTHER_REPO)).to_have_count(0)
+        expect(self.pr(scenarios.REPO)).to_be_visible()
+        expect(names).to_have_text([scenarios.REPO, "General"])
+
+    def test_says_why_a_repository_cant_be_added_or_removed(self) -> None:
+        self.page.goto(self.url)
+        repos = self.settings()
+        error = repos.get_by_role("alert")
+        self.add(repos, "/nonexistent")
+        expect(error).to_contain_text("no such directory")
+        self.add(repos, self.clones[scenarios.REPO])
+        expect(error).to_contain_text("already in the list")
+        expect(repos.locator("li")).to_have_count(1)
+        self.close_settings()
+
+        # A busy session keeps its repository.
+        self.page.goto(self.url + f"#/agents/new/{scenarios.REPO}")
+        self.page.get_by_label("Prompt").fill("sleep 600")
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        repos = self.settings()
+        self.remove(repos, scenarios.REPO)
+        expect(repos.get_by_role("alert")).to_contain_text("is busy")
+        expect(repos.locator("li")).to_have_count(1)
+        self.close_settings()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.page.locator(".agent-actions").get_by_role("button", name="Delete").click()
+        expect(self.page).to_have_url(re.compile(DRAFT_URL))
+
+    def test_runs_without_repositories(self) -> None:
+        self.page.goto(self.url)
+        expect(self.pr(scenarios.REPO)).to_be_visible()
+        repos = self.settings()
+        self.remove(repos, scenarios.REPO)
+        expect(repos.locator("li")).to_have_count(0)
+        self.close_settings()
+        expect(self.page.locator(".no-repos")).to_be_visible()
+        expect(self.pr(scenarios.REPO)).to_have_count(0)
+
+        repos = self.settings()
+        self.add(repos, self.clones[scenarios.REPO])
+        expect(repos.locator("li")).to_have_count(1)
+        self.close_settings()
+        expect(self.page.locator(".no-repos")).to_have_count(0)
+        expect(self.pr(scenarios.REPO)).to_be_visible()
 
 
 class UpdateTest(ServerTestCase):

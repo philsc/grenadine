@@ -1589,7 +1589,7 @@ pub fn check_start(state: &State, repo: &str, pr: Option<u64>) -> Result<()> {
         }
         return Ok(());
     }
-    if !state.repos.contains_key(repo) {
+    if !state.repos.contains(repo) {
         bail!("{repo} is not a configured repository");
     }
     pr_head(state, repo, pr)?;
@@ -1695,8 +1695,7 @@ async fn ensure_worktree(state: &Arc<State>, session: &AgentSession) -> Result<(
     let cloned = state
         .repos
         .get(&session.repo)
-        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?
-        .clone();
+        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?;
     let base = start_head(state, session)?;
     let _guard = cloned.git_lock.lock().await;
     // A delete that won the race for the lock shouldn't leave the
@@ -2441,10 +2440,10 @@ pub async fn delete(state: &Arc<State>, id: &str) -> Result<bool> {
     // Without its clone the worktree and branch would stay behind with
     // nothing left to find them by.
     let general = session.repo == GENERAL;
-    let cloned = state.repos.get(&session.repo).cloned();
+    let cloned = state.repos.get(&session.repo);
     if !general && cloned.is_none() && Path::new(&session.worktree).exists() {
         bail!(
-            "{repo} isn't configured; restart the server with --repo for {repo} to delete this session",
+            "{repo} isn't configured; add its clone in Settings to delete this session",
             repo = session.repo
         );
     }
@@ -2820,6 +2819,21 @@ pub fn set_turn_mode(state: &State, id: &str, mode: &PermissionMode) {
 /// Bazel output bases are removed, or scanned for what they left behind,
 /// or with a command running in a terminal.
 pub fn busy_sessions(state: &State) -> Vec<BusySession> {
+    busy_with_repos(state).into_iter().map(|(_, s)| s).collect()
+}
+
+/// Those of `busy_sessions` that are in `repo`. Ones whose row is gone
+/// already don't count: what's left to do for them needs no clone.
+pub fn busy_sessions_in(state: &State, repo: &str) -> Vec<BusySession> {
+    busy_with_repos(state)
+        .into_iter()
+        .filter(|(r, _)| r.as_deref() == Some(repo))
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// The `busy_sessions` with their repositories, where they're known.
+fn busy_with_repos(state: &State) -> Vec<(Option<String>, BusySession)> {
     let terminals = state.agents.terminals.busy();
     let mut ids: std::collections::BTreeSet<String> = {
         let live = state.agents.live.lock().unwrap();
@@ -2856,11 +2870,14 @@ pub fn busy_sessions(state: &State) -> Vec<BusySession> {
                     Some(id) => {
                         ids.insert(id);
                     }
-                    None => starting.push(BusySession {
-                        id: String::new(),
-                        title: format!("Review #{}: {}", r.key.number, r.title),
-                        terminals: 0,
-                    }),
+                    None => starting.push((
+                        Some(r.key.repo),
+                        BusySession {
+                            id: String::new(),
+                            title: format!("Review #{}: {}", r.key.number, r.title),
+                            terminals: 0,
+                        },
+                    )),
                 }
             }
         }
@@ -2868,9 +2885,11 @@ pub fn busy_sessions(state: &State) -> Vec<BusySession> {
     }
     ids.into_iter()
         .map(|id| {
-            let title = match state.db.agent(&id) {
-                Ok(Some(s)) => s.summary.unwrap_or(s.title),
-                _ => match scanning.get(&id) {
+            let session = state.db.agent(&id).ok().flatten();
+            let repo = session.as_ref().map(|s| s.repo.clone());
+            let title = match session {
+                Some(s) => s.summary.unwrap_or(s.title),
+                None => match scanning.get(&id) {
                     Some(title) => format!("Cleanup scan: {title}"),
                     None => match deleting.get(&id) {
                         Some(title) => format!("Deleting: {title}"),
@@ -2879,11 +2898,12 @@ pub fn busy_sessions(state: &State) -> Vec<BusySession> {
                 },
             };
             let terminals = terminals.get(&id).copied().unwrap_or(0);
-            BusySession {
+            let busy = BusySession {
                 id,
                 title,
                 terminals,
-            }
+            };
+            (repo, busy)
         })
         .chain(starting)
         .collect()
@@ -3070,8 +3090,7 @@ async fn land(
     let cloned = state
         .repos
         .get(&session.repo)
-        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?
-        .clone();
+        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?;
     // A session that started from a PR proposes its work to that PR's
     // branch, or, when its commits replace the PR's own, to the PR's
     // target branch.
@@ -4583,8 +4602,7 @@ pub(crate) async fn take_over(
     let cloned = state
         .repos
         .get(&session.repo)
-        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?
-        .clone();
+        .ok_or_else(|| anyhow!("{} is not a configured repository", session.repo))?;
     // Each managed PR's head, where it's known, and the commit its own
     // commits start after.
     let heads: Vec<Option<String>> = plan.prs.iter().map(|p| p.lease.clone()).collect();
@@ -5626,7 +5644,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
-        let cloned = state.repos["owner/name"].clone();
+        let cloned = state.repos.get("owner/name").unwrap();
         let _held = cloned.git_lock.lock().await;
         let session = create(&state, new_repo_session()).await.unwrap();
         assert_eq!(session.status, AgentStatus::Creating);
@@ -5647,7 +5665,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
-        let cloned = state.repos["owner/name"].clone();
+        let cloned = state.repos.get("owner/name").unwrap();
         let held = cloned.git_lock.lock().await;
         let session = create(&state, new_repo_session()).await.unwrap();
         let worktree = session.worktree.clone();
@@ -5782,7 +5800,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         let fx = crate::git::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
         let state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
-        let cloned = state.repos["owner/name"].clone();
+        let cloned = state.repos.get("owner/name").unwrap();
         let held = cloned.git_lock.lock().await;
         let session = create(&state, new_repo_session()).await.unwrap();
         // The queued prompt dies with the server, as does `Creating`.
@@ -6210,7 +6228,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         let mut state = state_with_claude(&fx, dir.path(), CLAUDE_OK);
         Arc::get_mut(&mut state).unwrap().agents.terminals =
             crate::terminal::Terminals::new("/bin/sh".into());
-        let cloned = state.repos["owner/name"].clone();
+        let cloned = state.repos.get("owner/name").unwrap();
         let held = cloned.git_lock.lock().await;
         let session = create(
             &state,
@@ -12217,7 +12235,7 @@ esac
             gate.display()
         );
         let (_fx, state, session) = tests::scanned_session(dir.path(), &scan).await;
-        let cloned = state.repos["owner/name"].clone();
+        let cloned = state.repos.get("owner/name").unwrap();
         let until = async |done: &dyn Fn() -> bool| {
             for _ in 0..1500 {
                 if done() {

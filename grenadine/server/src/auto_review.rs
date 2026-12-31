@@ -429,9 +429,9 @@ pub fn start_watching<'a>(
 /// The viewer's open PRs in the repositories that review them.
 pub async fn search(state: &State) -> Result<Vec<Hit>> {
     let mut repos = Vec::new();
-    for repo in state.repos.keys() {
-        if state.db.repo_settings(repo)?.auto_review != AutoReview::Off {
-            repos.push(repo.clone());
+    for repo in state.repos.slugs() {
+        if state.db.repo_settings(&repo)?.auto_review != AutoReview::Off {
+            repos.push(repo);
         }
     }
     if repos.is_empty() {
@@ -709,6 +709,10 @@ pub async fn start_due(state: &Arc<State>, hits: &[Candidate]) {
     let mut settings = BTreeMap::new();
     for hit in hits {
         let key = &hit.key;
+        // Removed since the search.
+        if !state.repos.contains(&key.repo) {
+            continue;
+        }
         let checked = (|| -> Result<Option<(RepoSettings, PrDetail, Vec<AutoReviewEntry>)>> {
             let s = match settings.get(&key.repo) {
                 Some(s) => s,
@@ -787,8 +791,8 @@ pub async fn start_due_synced(state: &Arc<State>) {
 /// starts empty then too, and fills as the PRs sync, e.g. after a push.
 async fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
     let mut repos = Vec::new();
-    for repo in state.repos.keys() {
-        if state.db.repo_settings(repo)?.auto_review != AutoReview::Off {
+    for repo in state.repos.slugs() {
+        if state.db.repo_settings(&repo)?.auto_review != AutoReview::Off {
             repos.push(repo);
         }
     }
@@ -799,7 +803,7 @@ async fn synced_candidates(state: &State) -> Result<Vec<Candidate>> {
     let fresh = state.fresh.lock().unwrap().clone();
     let mut candidates = Vec::new();
     for repo in repos {
-        for (number, is_draft, head_oid) in state.db.open_prs_by(repo, &viewer)? {
+        for (number, is_draft, head_oid) in state.db.open_prs_by(&repo, &viewer)? {
             let key = PrKey {
                 repo: repo.clone(),
                 number,
@@ -937,6 +941,10 @@ async fn start_queued_locked(state: &Arc<State>) -> Result<()> {
             break;
         }
         let key = &review.key;
+        // Its clone can't be used; the review waits until it can.
+        if !state.repos.contains(&key.repo) {
+            continue;
+        }
         let Some(detail) = state.db.pr(key)? else {
             continue;
         };

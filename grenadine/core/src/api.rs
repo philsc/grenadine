@@ -77,6 +77,29 @@ pub fn with_skill(prompt: &str, skill: Option<&str>) -> String {
     }
 }
 
+/// A repository in the saved list, as `GET /api/clones` lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneInfo {
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    /// The local clone.
+    pub path: String,
+    /// The clone's remote that points at GitHub.
+    pub remote: String,
+    /// Why the clone can't be used, if it can't. The repository doesn't
+    /// count as configured then.
+    pub error: Option<String>,
+    /// How many agent sessions the repository has.
+    pub sessions: usize,
+}
+
+/// The body of `POST /api/clones`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewClone {
+    /// `PATH[:REMOTE]`, where the path is absolute or starts with `~/`.
+    pub spec: String,
+}
+
 /// The settings that apply to every repository and are kept on the
 /// server. Every field has a default, so settings saved before a field
 /// existed still load.
@@ -679,7 +702,7 @@ pub struct EditPr {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrMissing {
-    /// The repository isn't one of the server's `--repo`s.
+    /// The repository isn't one of the server's configured ones.
     NotConfigured,
     /// Configured, but not synced yet. An on-demand sync was kicked off
     /// for PRs no inbox covers.
@@ -1380,6 +1403,8 @@ pub enum ServerEvent {
     RepoSettingsChanged(String),
     /// The global settings changed.
     GlobalSettingsChanged,
+    /// A repository was added or removed.
+    ReposChanged,
     /// A review of the viewer's PRs started, finished or went away.
     AutoReviewsChanged,
     /// The server's update to a newer version started, went on or ended.

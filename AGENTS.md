@@ -32,7 +32,7 @@ When a bug was found through a private repository, describe it in generic terms 
 | Run the non-UI tests     | `bazel test -- //... -//grenadine/testing:ui_test`                                                  |
 | Run one test             | `bazel test //grenadine/core:core_test`                                                             |
 | Run some UI tests        | `bazel test //grenadine/testing:ui_test --test_filter='test_a or test_b'`                           |
-| Run the server           | `bazel run //grenadine/server -- --repo=PATH[:REMOTE]`                                              |
+| Run the server           | `bazel run //grenadine/server -- [--repo=PATH[:REMOTE]]`                                            |
 | Validate default inboxes | `bazel run //grenadine/server:validate_inboxes -- --repo=OWNER/NAME [--repo=...]`                   |
 | Rebuild the test repo    | `bazel run //grenadine/testing:create_test_repo -- --other-user=NAME --clone-dir=PATH [--recreate]` |
 | Lint                     | `bazel build --config=lint //...`                                                                   |

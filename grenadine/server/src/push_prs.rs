@@ -203,8 +203,7 @@ async fn check(
     let cloned = state
         .repos
         .get(&session.repo)
-        .context("This session isn't in a configured repository.")?
-        .clone();
+        .context("This session isn't in a configured repository.")?;
     // Taken before the lookup: waiting for it can take long, and a pull
     // request may merge or close meanwhile.
     let _guard = cloned.git_lock.lock().await;
@@ -1489,7 +1488,7 @@ mod tests {
         let five = s.tip("five");
         // The manager isn't asked, so its call checks the PR only once.
         let next = s.commit_on(A, &five, "next");
-        let cloned = s.state.repos["owner/name"].clone();
+        let cloned = s.state.repos.get("owner/name").unwrap();
         let guard = cloned.git_lock.lock().await;
         let prs = [(5, next.as_str())];
         let push = s.push(A, &prs);

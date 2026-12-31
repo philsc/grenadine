@@ -15,6 +15,8 @@ use grenadine_core::api::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::repos::SavedRepo;
+
 enum Migration {
     Sql(&'static str),
     /// Replaces every inbox with the defaults.
@@ -655,6 +657,19 @@ const MIGRATIONS: &[Migration] = &[
     );
 "#,
     ),
+    Migration::Sql(
+        r#"
+    -- The configured repositories. Those given as --repo are added at
+    -- startup, the others in the Settings dialog.
+    CREATE TABLE repos (
+        -- owner/name on GitHub.
+        slug TEXT PRIMARY KEY,
+        -- The local clone, and its remote that names the repository.
+        path TEXT NOT NULL,
+        remote TEXT NOT NULL
+    );
+"#,
+    ),
 ];
 
 /// Applies migrations up to `target` (a schema version); each runs in
@@ -1044,6 +1059,61 @@ impl Db {
                 sync_in_background: r.get(5)?,
             })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The configured repositories, sorted by `owner/name`.
+    pub fn saved_repos(&self) -> Result<Vec<SavedRepo>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT slug, path, remote FROM repos ORDER BY slug")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SavedRepo {
+                slug: r.get(0)?,
+                path: r.get(1)?,
+                remote: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds the repository to the configured ones, or replaces its clone.
+    pub fn save_repo(&self, repo: &SavedRepo) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO repos (slug, path, remote) VALUES (?, ?, ?)
+             ON CONFLICT (slug) DO UPDATE SET path = excluded.path, remote = excluded.remote",
+            params![repo.slug, repo.path, repo.remote],
+        )?;
+        Ok(())
+    }
+
+    /// Takes the repository off the configured ones, its PRs out of the
+    /// inboxes and its reviews out of the queue. Those asked for are
+    /// cancelled; the due ones are dropped, so that their PRs are due
+    /// again if the repository comes back.
+    pub fn remove_repo(&self, slug: &str, now: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM repos WHERE slug = ?", [slug])?;
+        tx.execute("DELETE FROM inbox_prs WHERE repo = ?", [slug])?;
+        tx.execute(
+            "DELETE FROM auto_reviews WHERE repo = ? AND state = 'queued' AND manual = 0",
+            [slug],
+        )?;
+        tx.execute(
+            "UPDATE auto_reviews SET state = 'cancelled', finished_at = ?,
+                error = 'The repository was removed before its review started.'
+             WHERE repo = ? AND state = 'queued'",
+            params![now, slug],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// How many sessions each repository that has any has.
+    pub fn sessions_by_repo(&self) -> Result<BTreeMap<String, usize>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT repo, COUNT(*) FROM agents GROUP BY repo")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -4801,6 +4871,38 @@ mod tests {
         assert!(db.set_agent_pr_state(&key, &status(true)).unwrap());
         assert!(!db.set_agent_pr_state(&key, &status(true)).unwrap());
         assert!(db.agent_pr_list("a").unwrap()[0].queued);
+    }
+
+    #[test]
+    fn removing_a_repo_empties_its_inboxes_and_queue() {
+        let db = Db::in_memory();
+        let key = |repo: &str, number| PrKey {
+            repo: repo.into(),
+            number,
+        };
+        let hits = [hit(&key("o/n", 7)), hit(&key("o/other", 7))];
+        db.set_inbox_results(1, Ok(&hits), None).unwrap();
+        let queue = |key: &PrKey, manual| {
+            let id = if manual {
+                db.queue_auto_review(key, "h", "t", "u", 1)
+            } else {
+                db.queue_due_auto_review(key, "h", "t", "u", 1)
+            };
+            id.unwrap().unwrap()
+        };
+        let asked = queue(&key("o/n", 1), true);
+        let due = queue(&key("o/n", 2), false);
+        let other = queue(&key("o/other", 3), false);
+
+        db.remove_repo("o/n", 5).unwrap();
+        let left = db.inbox_prs(1).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key.repo, "o/other");
+        let asked = db.auto_review(asked).unwrap().unwrap();
+        assert_eq!(asked.state, AutoReviewState::Cancelled);
+        assert!(db.auto_review(due).unwrap().is_none());
+        let other = db.auto_review(other).unwrap().unwrap();
+        assert_eq!(other.state, AutoReviewState::Queued);
     }
 
     #[test]

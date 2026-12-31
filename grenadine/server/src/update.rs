@@ -572,8 +572,8 @@ async fn with_clone<T: Send + 'static>(
             .as_ref()
             .context("the server wasn't started with bazel run")?;
         let dir = git_dir(&build.repo)?;
-        let _shared: Vec<_> = state
-            .repos
+        let clones = state.repos.all();
+        let _shared: Vec<_> = clones
             .values()
             .filter(|c| git_dir(&c.repo).is_ok_and(|d| d == dir))
             .map(|c| c.git_lock.blocking_lock())

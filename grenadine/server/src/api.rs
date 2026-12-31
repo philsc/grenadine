@@ -11,17 +11,17 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State as AxState};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use futures::Stream;
 use grenadine_core::api::{
     AgentBackendInfo, AgentEvent, AgentEventKind, AgentMessage, AgentSession, AgentStatus,
     AnswerHandoff, Approval, AutoMerge, AutoReviewDetail, AutoReviewEntry, BlobsRequest,
-    BlobsResponse, Changes, CleanupState, DictationInfo, EditPr, Enqueue, GENERAL, GlobalSettings,
-    InboxEdit, InboxWithPrs, MERGE_POLL_LIMIT, MergeMethod, MergeProgress, MergeRequest,
-    MergeStatus, Merged, NewAgent, NewCleanupSession, NewComment, NewReply, NewThread, PING,
-    PermissionMode, PrAgentDots, PrDetail, PrKey, PrMissing, RepoSettings, ReviewerCandidates,
-    ReviewerChange, ServerEvent, Side, SubmitReview, WorktreeChanges, WrapUp, WriteHandoff,
-    submit_blocker,
+    BlobsResponse, Changes, CleanupState, CloneInfo, DictationInfo, EditPr, Enqueue, GENERAL,
+    GlobalSettings, InboxEdit, InboxWithPrs, MERGE_POLL_LIMIT, MergeMethod, MergeProgress,
+    MergeRequest, MergeStatus, Merged, NewAgent, NewCleanupSession, NewClone, NewComment, NewReply,
+    NewThread, PING, PermissionMode, PrAgentDots, PrDetail, PrKey, PrMissing, RepoSettings,
+    ReviewerCandidates, ReviewerChange, ServerEvent, Side, SubmitReview, WorktreeChanges, WrapUp,
+    WriteHandoff, submit_blocker,
 };
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -31,6 +31,7 @@ use crate::agent::{self, Decision};
 use crate::attachments;
 use crate::github::{MergeAsync, ReviewItem};
 use crate::reflow::{COMMIT_WIDTH, reflow};
+use crate::repos::Removed;
 use crate::sync::State;
 use crate::{assets, auto_review, cleanup, handoff, mcp, terminal};
 
@@ -149,6 +150,8 @@ fn api_routes() -> Router<Arc<State>> {
         .route("/api/update/force", post(force_update))
         .route("/api/update/cancel", post(cancel_update))
         .route("/api/repos", get(repos))
+        .route("/api/clones", get(clones).post(add_clone))
+        .route("/api/clones/{owner}/{name}", delete(remove_clone))
         .route(
             "/api/repos/{owner}/{name}/settings",
             get(repo_settings).put(set_repo_settings),
@@ -318,7 +321,7 @@ async fn pr(
         repo: format!("{owner}/{name}"),
         number,
     };
-    if !state.repos.contains_key(&key.repo) {
+    if !state.repos.contains(&key.repo) {
         return Ok(missing(PrMissing::NotConfigured));
     }
     // A watched PR's resyncs come from the watch, so a request only
@@ -344,7 +347,7 @@ fn writable(owner: String, name: String, number: u64, state: &State) -> ApiResul
         repo: format!("{owner}/{name}"),
         number,
     };
-    if !state.repos.contains_key(&key.repo) {
+    if !state.repos.contains(&key.repo) {
         return Err(refuse(
             StatusCode::NOT_FOUND,
             format!("{} is not a configured repository", key.repo),
@@ -1240,7 +1243,7 @@ fn watch_keys(state: &State, query: &[(String, String)]) -> Vec<PrKey> {
                 repo: repo.to_owned(),
                 number: number.parse().ok()?,
             };
-            state.repos.contains_key(&key.repo).then_some(key)
+            state.repos.contains(&key.repo).then_some(key)
         })
         .collect()
 }
@@ -1285,7 +1288,37 @@ async fn events(
 
 /// The configured repositories, for the page's repository pickers.
 async fn repos(AxState(state): St) -> Json<Vec<String>> {
-    Json(state.repos.keys().cloned().collect())
+    Json(state.repos.slugs())
+}
+
+/// The saved list of repositories, for the settings: also the ones whose
+/// clone can't be used.
+async fn clones(AxState(state): St) -> ApiResult<Json<Vec<CloneInfo>>> {
+    Ok(Json(crate::repos::list(&state)?))
+}
+
+/// Adds a clone to the list and returns its `owner/name`.
+async fn add_clone(AxState(state): St, Json(new): Json<NewClone>) -> ApiResult<Json<String>> {
+    match crate::repos::add(&state, &new.spec).await {
+        Ok(slug) => Ok(Json(slug)),
+        Err(e) => Err(refuse(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
+async fn remove_clone(
+    AxState(state): St,
+    Path((owner, name)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let slug = format!("{owner}/{name}");
+    let removed = tokio::task::spawn_blocking(move || crate::repos::remove(&state, &slug));
+    match removed.await.map_err(anyhow::Error::from)?? {
+        Removed::Yes => Ok(StatusCode::NO_CONTENT),
+        Removed::NotListed => Err(refuse(
+            StatusCode::NOT_FOUND,
+            "the repository isn't in the list".into(),
+        )),
+        Removed::Busy(why) => Err(refuse(StatusCode::CONFLICT, why)),
+    }
 }
 
 /// The settings for every repository.
@@ -1307,7 +1340,7 @@ async fn repo_settings(
     Path((owner, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let repo = format!("{owner}/{name}");
-    if !state.repos.contains_key(&repo) {
+    if !state.repos.contains(&repo) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     Ok(Json(state.db.repo_settings(&repo)?).into_response())
@@ -1319,7 +1352,7 @@ async fn set_repo_settings(
     Json(settings): Json<RepoSettings>,
 ) -> ApiResult<Response> {
     let repo = format!("{owner}/{name}");
-    if !state.repos.contains_key(&repo) {
+    if !state.repos.contains(&repo) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let old = state.db.repo_settings(&repo)?;
@@ -1479,7 +1512,7 @@ async fn agent_slash_commands(AxState(state): St, Path(id): Path<String>) -> Api
 /// Whether sessions can start in `repo`: a configured repository, or
 /// none for a general session.
 fn can_start_in(state: &State, repo: &str) -> bool {
-    repo == GENERAL || state.repos.contains_key(repo)
+    repo == GENERAL || state.repos.contains(repo)
 }
 
 async fn create_agent(AxState(state): St, Json(req): Json<NewAgent>) -> ApiResult<Response> {
