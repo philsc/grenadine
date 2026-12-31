@@ -755,8 +755,9 @@ which only works for a single chain.
 of open PRs stacked on it must manage that PR and every PR of the chain,
 without asking. Its worktree must start at the top PR's head. The PRs
 below the one it started from must stay its base.
-_Why:_ changing a PR's commits leaves the PRs stacked on it with the old
-ones unless they're updated too.
+_Why:_ rewriting a PR's commits leaves the PRs stacked on it with the old
+ones unless they're updated too, and a new PR on top needs the whole chain
+below it.
 
 **AGENT-STACK-CHAIN-3.** Naming PRs below the session's in `manage_prs`
 must move the PR the session counts as started from down to the chain's
@@ -767,6 +768,44 @@ fork, i.e. some PR of the chain has two open children, the session must
 not manage any of them. Its start note must say why and tell the agent to
 call `manage_prs` with the chain it wants.
 _Why:_ there's no telling which branch of the fork the user means.
+
+**AGENT-STACK-ADD-1.** Agents must be told to change a PR that is on GitHub
+by adding commits, to merge a changed PR into the one stacked on it, and
+so on up the stack, and to push with `push_prs`. They must be told to
+amend, rebase, reorder or drop what was pushed only when the user asks.
+_Why:_ several sessions can work on one PR as long as nobody rewrites it.
+
+**AGENT-STACK-MERGES-1.** `update_prs` must work when the session's history
+has merge commits. The `prs` argument alone must say what goes where: each
+entry's tip must contain the one of the entry below it, and the last one
+must be HEAD. A PR's commits are those that its tip has and that neither
+the tip below, the target branch nor a merged PR of the session has. A new
+PR must be based on the entry below it and be titled from its first commit
+that isn't a merge. Without `prs`, a history with merges must be refused,
+with a suggestion.
+_Example:_ PR 5 has a. A session has new work b on it when c is added to
+PR 5, and merges c into b as m. With the tips c for PR 5 and m for a new
+PR, the new one has b and m, and its title is b's.
+_Why:_ git can't tell which commits are the session's own once sessions
+merge each other's work, so nothing is guessed.
+
+**AGENT-STACK-MERGES-2.** `update_prs` must list the commits of each new PR
+that has more than one.
+_Why:_ the agent can then notice commits that don't belong there, e.g. from
+an unrelated branch it merged.
+
+**AGENT-STACK-MERGES-3.** Once a PR of the session merged, `update_prs` must
+ask for the trunk's tip to be merged into the lowest PR that is still open
+and up the stack, or into the session's commits when none is, not for a
+rebase.
+_Why:_ a rebase rewrites the PRs that are still open, and drops merges with
+the conflicts resolved in them.
+
+**AGENT-CHECKOUT-1.** When the checkout moved on and the session's commits
+include merges, `land_on_checkout` must not rebase them itself. It must ask
+the agent to, and to check that nothing from the merges got lost.
+_Why:_ a rebase drops merges, and without a word what was changed only in
+them.
 
 **AGENT-STACK-XFER-1.** Taking over a PR another session manages must move
 it: it leaves the other session's managed PRs and joins the new

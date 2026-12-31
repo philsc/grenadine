@@ -28,7 +28,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::claude;
 use crate::devin;
-use crate::git::{REF_PREFIX, Repo};
+use crate::git::{Commit, REF_PREFIX, Repo};
 use crate::github::StackLookup;
 use crate::pr_plan::{
     Above, Planned, PrSpec, StackOp, chain, chain_above, check_source, plan_prs, plan_stack,
@@ -3211,6 +3211,7 @@ async fn land(
     // The push updated the PRs already open; each commit without one
     // gets a PR into the branch of the commit below it.
     let mut prs: Vec<LandedPr> = Vec::new();
+    let mut notes = Vec::new();
     let mut opened = 0;
     let mut below = trunk.clone();
     // Each entry's base: the branch of the one below it, or the trunk.
@@ -3240,6 +3241,7 @@ async fn land(
                         opened += 1;
                         let pushed = [(number, p.sha.clone())];
                         state.db.record_push(id, &session.repo, &pushed)?;
+                        notes.extend(commits_note(number, &p.commits));
                         prs.push(LandedPr {
                             number,
                             url,
@@ -3264,7 +3266,6 @@ async fn land(
             }
         }
     }
-    let mut notes = Vec::new();
     // The kept PRs whose base moves, which GitHub may refuse inside a
     // stack.
     let retargeted: Vec<u64> = planned
@@ -3333,6 +3334,24 @@ async fn land(
     Ok(Step::Landed {
         landed: Landed::from_prs(prs),
         notes,
+    })
+}
+
+/// Lists the commits of the new PR `number`, so that the agent notices ones
+/// that don't belong there, e.g. from a branch it merged. A lone commit
+/// goes without saying.
+fn commits_note(number: u64, commits: &[String]) -> Option<String> {
+    const LISTED: usize = 20;
+    let hidden = commits.len().saturating_sub(LISTED);
+    let more = match hidden {
+        0 => String::new(),
+        n => format!("\n- and {n} older ones"),
+    };
+    (commits.len() > 1).then(|| {
+        format!(
+            "#{number} has these commits; tell the user if some don't belong there:\n- {}{more}",
+            commits[hidden..].join("\n- ")
+        )
     })
 }
 
@@ -3749,29 +3768,62 @@ fn source_stack_check(session: &AgentSession, pr: &PrDetail) -> Result<()> {
 }
 
 /// How the agent maps `commits` (bottom first) to PRs in `update_prs`'s
-/// `prs`, with the mapping by position onto `open` as the suggestion, to
-/// follow "call the update_prs tool with".
-fn tips_prompt(commits: &[(String, String)], open: &[LandedPr]) -> String {
-    let json = serde_json::to_string(
-        &commits
+/// `prs`, to follow "call the update_prs tool with". The suggestion keeps
+/// the `open` PRs at the heads they were last `seen` at, or, when `commits`
+/// don't have those, maps them by position. With merges there are no
+/// positions, so the agent fills in the tips that aren't known, and what's
+/// above the open PRs is suggested as one.
+fn tips_prompt(commits: &[Commit], open: &[LandedPr], seen: &BTreeMap<u64, String>) -> String {
+    let merges = commits.iter().any(Commit::is_merge);
+    let known: Vec<Option<usize>> = open
+        .iter()
+        .map(|pr| {
+            let head = seen.get(&pr.number)?;
+            commits.iter().position(|c| c.sha == *head)
+        })
+        .collect();
+    let mut entries = Vec::new();
+    let mut above = 0;
+    if merges || (known.is_sorted() && known.iter().all(Option::is_some)) {
+        for (pr, at) in open.iter().zip(&known) {
+            let tip = match at {
+                Some(i) => commits[*i].sha.clone(),
+                None => format!("<the tip of #{}>", pr.number),
+            };
+            entries.push(serde_json::json!({"commit": tip, "pr": pr.number}));
+            above = above.max(at.map_or(0, |i| i + 1));
+        }
+        if merges {
+            above = above.max(commits.len() - 1);
+        }
+    } else {
+        for (pr, c) in open.iter().zip(commits) {
+            entries.push(serde_json::json!({"commit": c.sha, "pr": pr.number}));
+        }
+        above = entries.len();
+    }
+    entries.extend(
+        commits
             .iter()
-            .enumerate()
-            .map(|(i, (sha, _))| match open.get(i) {
-                Some(pr) => serde_json::json!({"commit": sha, "pr": pr.number}),
-                None => serde_json::json!({"commit": sha}),
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_default();
+            .skip(above)
+            .map(|c| serde_json::json!({"commit": c.sha})),
+    );
+    let json = serde_json::to_string(&entries).unwrap_or_default();
+    let suggestion = match merges {
+        true => {
+            "The commits include merges, so check that suggestion: each entry's commit must \
+             contain the one of the entry below it, and the last one must be HEAD. If the top \
+             commits belong to an open pull request, name HEAD as that one's tip instead of \
+             opening a new one."
+        }
+        false => {
+            "That suggestion gives each new commit its own pull request; to put several commits \
+             into one pull request, leave out the entries of all but its top commit."
+        }
+    };
     let list = commits
         .iter()
-        .map(|(sha, message)| {
-            format!(
-                "- {} {}",
-                short(sha),
-                message.lines().next().unwrap_or_default()
-            )
-        })
+        .map(|c| format!("- {}", c.summary()))
         .collect::<Vec<_>>()
         .join("\n");
     let prs = match open.is_empty() {
@@ -3787,9 +3839,8 @@ fn tips_prompt(commits: &[(String, String)], open: &[LandedPr]) -> String {
     format!(
         "`prs` set to `{json}`, giving each new pull request a `branch` that follows this \
          repository's branch naming conventions. Each entry names a pull request's tip \
-         commit, bottom first: the pull request takes the commits after the tip below it up \
-         to its own. That suggestion gives each commit its own pull request; to put several \
-         commits into one pull request, leave out the entries of all but its top commit.{prs} \
+         commit, bottom first: the pull request takes the commits that its tip has and the \
+         tip below it hasn't. {suggestion}{prs} \
          The commits, bottom first, are:\n{list}"
     )
 }
@@ -3887,6 +3938,26 @@ fn land_on_checkout(repo: &Repo, session: &AgentSession) -> Result<Step> {
                     });
                 }
             };
+            // Rebasing drops merges, and without a word what was changed only
+            // in them.
+            let own = repo.own_commits(&head, &[upstream.clone(), onto.clone()])?;
+            if own.iter().any(Commit::is_merge) {
+                return Ok(Step::Ask {
+                    reason: format!(
+                        "the checkout moved on to {}, and the commits include merges, which a \
+                         rebase drops",
+                        short(&onto)
+                    ),
+                    prompt: format!(
+                        "Wrap up: rebase your commits onto {onto} with `git rebase --onto {onto} \
+                         {upstream}` and resolve the conflicts. The rebase drops merge commits, \
+                         so compare the result with {head}, where you started, and restore what \
+                         was only changed in a merge. Check that the result still builds and \
+                         passes the relevant tests. Finish the rebase and leave nothing \
+                         uncommitted."
+                    ),
+                });
+            }
             if !repo.worktree_rebase(worktree, &onto, &upstream)? {
                 return Ok(Step::Ask {
                     reason: format!("the commits conflict with the checkout at {}", short(&onto)),
@@ -3958,8 +4029,8 @@ fn push_stack(
         .fetch_branch(&trunk, TARGET_REF)
         .with_context(|| format!("can't fetch the trunk branch {trunk}"))?;
     // Merged PRs are frozen: the work lands after them, on the trunk's
-    // tip. Their commits still in the worktree have to be rebased away
-    // first.
+    // tip, which has to be merged in first. Rebasing would rewrite the PRs
+    // that are still open.
     let mut lower = session.base_sha.clone();
     // The source PR's commits are the session's own when it replaces
     // them: they start where the PR forked off its target.
@@ -3969,33 +4040,39 @@ fn push_stack(
         lower = fork;
     }
     let mut rebased = None;
+    let merge_trunk = || {
+        let numbers = merged
+            .iter()
+            .map(|pr| format!("#{}", pr.number))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let place = match open.first() {
+            Some(pr) => format!(
+                " into #{}, the lowest pull request that is still open, with `git merge \
+                 {target}` on top of its commits. Then merge each pull request into the one \
+                 above it, and the top one into any commits above that, so that HEAD has it all",
+                pr.number
+            ),
+            None => format!(
+                " into your commits with `git merge {target}`, so that the lowest new pull \
+                 request has it"
+            ),
+        };
+        Step::Ask {
+            reason: format!("{numbers} merged into {trunk}"),
+            prompt: format!(
+                "Wrap up: merge {target}, {trunk}'s tip,{place}. Don't rebase. {target} has the \
+                 changes of {numbers} already, maybe squashed into one commit, so where a \
+                 conflict is only about those, keep your side with what came later. Check that \
+                 the result still builds and passes the relevant tests, and leave nothing \
+                 uncommitted."
+            ),
+        }
+    };
     if !merged.is_empty() {
         let tip = &target;
         if !repo.is_ancestor(tip, &head) {
-            let numbers = merged
-                .iter()
-                .map(|pr| format!("#{}", pr.number))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let top = merged.last().and_then(|pr| heads.get(&pr.number));
-            let prompt = match top.filter(|oid| repo.is_ancestor(oid, &head)) {
-                Some(upstream) => format!(
-                    "Wrap up: rebase your remaining commits onto {tip} with `git rebase --onto \
-                     {tip} {upstream}`, resolve the conflicts, and check that the result still \
-                     builds and passes the relevant tests. Finish the rebase and leave nothing \
-                     uncommitted."
-                ),
-                None => format!(
-                    "Wrap up: drop the commits {numbers} merged from your history, and rebase \
-                     your remaining commits onto {tip} with `git rebase --onto {tip} {}`, \
-                     resolving any conflicts. Finish the rebase and leave nothing uncommitted.",
-                    session.base_sha
-                ),
-            };
-            return Ok(Step::Ask {
-                reason: format!("{numbers} merged into {trunk}"),
-                prompt,
-            });
+            return Ok(merge_trunk());
         }
         lower = tip.clone();
         rebased = Some(tip.clone());
@@ -4049,8 +4126,29 @@ fn push_stack(
             });
         }
     };
-    let commits = repo.commits(&from, &head)?;
-    if commits.is_empty() {
+    // Nor are a merged PR's commits the session's to push anymore. HEAD
+    // still has them once the trunk was merged in after a squash merge.
+    // GitHub may have rebased the PR before it merged, so HEAD may have
+    // either of its heads.
+    let landed = merged
+        .iter()
+        .flat_map(|pr| [heads.get(&pr.number), adopt.known.seen.get(&pr.number)])
+        .flatten()
+        .filter(|sha| repo.has_commit(sha));
+    let without: Vec<String> = [&from, &target]
+        .into_iter()
+        .chain(landed)
+        .cloned()
+        .collect();
+    let commits = repo.own_commits(&head, &without)?;
+    let merges = commits.iter().any(Commit::is_merge);
+    // Merging the trunk in is nothing to open a PR for.
+    let nothing = || -> Result<bool> {
+        Ok(open.is_empty()
+            && commits.iter().all(Commit::is_merge)
+            && repo.diff_patch_id(&target, &head)?.is_none())
+    };
+    if commits.is_empty() || nothing()? {
         bail!("there are no commits to push");
     }
     // A commit the target already has a patch-equivalent of isn't
@@ -4061,14 +4159,8 @@ fn push_stack(
         let applied: std::collections::BTreeSet<&String> = applied.iter().collect();
         let list = commits
             .iter()
-            .filter(|(sha, _)| applied.contains(sha))
-            .map(|(sha, message)| {
-                format!(
-                    "{} {}",
-                    short(sha),
-                    message.lines().next().unwrap_or_default()
-                )
-            })
+            .filter(|c| applied.contains(&c.sha))
+            .map(Commit::summary)
             .collect::<Vec<_>>()
             .join(", ");
         return Ok(Step::Ask {
@@ -4083,12 +4175,14 @@ fn push_stack(
     }
     // Without `prs` the commits only map one per PR onto the open PRs, or
     // a lone commit onto a new one; any other shape takes the agent
-    // naming each PR's tip commit, since a PR may hold several commits.
+    // naming each PR's tip commit, since a PR may hold several commits, and
+    // merges leave no order to go by.
     if specs.is_none() {
-        let one_to_one = closed.is_empty() && commits.len() == open.len();
-        let lone_new = closed.is_empty() && open.is_empty() && commits.len() == 1;
+        let linear = closed.is_empty() && !merges;
+        let one_to_one = linear && commits.len() == open.len();
+        let lone_new = linear && open.is_empty() && commits.len() == 1;
         if !one_to_one && (name_branches || !lone_new) {
-            let prompt = tips_prompt(&commits, open);
+            let prompt = tips_prompt(&commits, open, &adopt.known.seen);
             return Ok(match name_branches {
                 true => Step::NameBranches {
                     prompt: format!(
@@ -4115,6 +4209,11 @@ fn push_stack(
         closed,
         specs.as_deref(),
     )?;
+    // The bottom PR goes into the trunk now, so without the trunk's tip it
+    // would show the merged PRs' changes again.
+    if !merged.is_empty() && !repo.is_ancestor(&target, &planned[0].sha) {
+        return Ok(merge_trunk());
+    }
     let leased: Vec<u64> = open
         .iter()
         .filter(|pr| pr.lease.is_some())
@@ -4316,9 +4415,11 @@ fn landed_note(session: &AgentSession) -> Option<String> {
                 "The user had Grenadine, the app running this session, open these pull requests \
                  from this session's commits, each stacked on the one before it:\n{prs}\nThese \
                  are this session's PRs. Don't open other PRs for this work or push it to other \
-                 branches. To update them or open PRs for new commits, call the grenadine MCP \
-                 server's update_prs tool; pass `prs`, naming each PR's tip commit, to drop, \
-                 reorder or merge PRs. \
+                 branches. To change them, add commits, merge each changed PR into the one above \
+                 it, and call the grenadine MCP server's push_prs tool. To open PRs for new \
+                 commits, call its update_prs tool with `prs` naming the tip commit of each of \
+                 these PRs and of the new ones. Only when the user asks to drop, reorder, \
+                 combine or rewrite PRs, use update_prs for that too. \
                  Grenadine keeps the PRs in a GitHub stack."
             )
         }
@@ -4335,10 +4436,13 @@ fn prs_note(session: &AgentSession) -> Option<String> {
     }
     Some(
         "Grenadine, the app running this session, keeps track of this session's pull \
-         requests. To open them or update them, call the grenadine MCP server's update_prs \
-         tool; to only add commits to open pull requests, whichever session manages them, \
-         call its push_prs tool; to land this session's commits on the user's checkout of the \
-         repository, call its land_on_checkout tool. When opening new pull requests, pass `prs` and give each \
+         requests. To open new ones, call the grenadine MCP server's update_prs tool; to change \
+         open ones, whichever session manages them, add commits to them and call its push_prs \
+         tool; to land this session's commits on the user's checkout of the repository, call \
+         its land_on_checkout tool. Don't amend, squash or rebase commits that a pull request \
+         has on GitHub unless the user asks for that. Instead of rebasing the pull requests \
+         stacked on a changed one, merge it into the one above it, and so on up the stack. \
+         Commits that were never pushed may be amended. When opening new pull requests, pass `prs` and give each \
          new one a `branch` that follows this repository's branch naming conventions. Don't \
          `git push` or open pull requests any other way. To change an open pull request's \
          title or description, call its edit_pr tool, not `gh pr edit`."
@@ -4688,16 +4792,23 @@ pub(crate) async fn take_over(
     };
     Ok(format!(
         "This session now manages {numbers}, bottom first, each stacked on the one before \
-         it.{taken} HEAD wasn't changed. The pull requests:\n{}\nBring the commits that aren't \
-         in HEAD yet onto HEAD, in order and keeping each pull request's commits together, \
-         e.g. with `git cherry-pick <from>..<head>` for each, or by rebasing them. Then call \
-         update_prs with `prs` holding one entry per pull request, bottom first, each naming \
-         the pull request's top commit and its `\"pr\"`. Grenadine pushes each to its own \
+         it.{taken} HEAD wasn't changed. The pull requests:\n{}\nTo change one, add commits on \
+         top of its head, merge it into the one above it, and so on up the stack, and call \
+         push_prs. For update_prs, HEAD must have them all: merge the heads that aren't in \
+         HEAD yet into it with `git merge <head>`, bottom first. Then call update_prs with \
+         `prs` holding one entry per pull request, bottom first, each naming the pull \
+         request's top commit and its `\"pr\"`. Grenadine pushes each to its own \
          branch; the first push to each taken pull request only goes through while its branch \
          is still where Grenadine last synced it.",
         lines.join("\n")
     ))
 }
+
+/// How a changed PR gets into the ones stacked on it that the session
+/// doesn't manage.
+const MERGE_UP: &str = "After adding commits to a pull request, fetch the branches of the ones \
+     stacked on it, merge it into the one above it, and so on up the stack, and name them all in \
+     one push_prs call.";
 
 /// What a session started from a pull request is told about it: which
 /// commits are the PR's versus the session's own, that `@{u}` is the
@@ -4735,12 +4846,12 @@ fn pr_note(pr: &SessionPr, managed: &[LandedPr]) -> String {
              `git merge-base @{u} HEAD` gives the PR's base. The grenadine MCP server's \
              session_pr tool gives these details and the PR's stack.";
     note += &format!(
-        " With update_prs, new commits go into pull requests stacked on #{n}. To add commits \
-         to #{n} itself, commit on top of its head and call the grenadine MCP server's push_prs \
-         tool with `\"pr\": {n}`; other sessions may push to it too. To change #{n}'s own commits \
-         instead, e.g. to rebase or amend them, rewrite them and call update_prs with `prs` \
-         whose first entry names the top rewritten commit with `\"pr\": {n}`; Grenadine then \
-         pushes them to `{}`.",
+        " With update_prs, new commits go into pull requests stacked on #{n}. To change #{n} \
+         itself, commit on top of its head and call the grenadine MCP server's push_prs \
+         tool with `\"pr\": {n}`; other sessions may push to it too. Only when the user asks to \
+         rewrite #{n}'s own commits, e.g. to rebase or amend them, do that and call update_prs \
+         with `prs` whose first entry names the top rewritten commit with `\"pr\": {n}`; \
+         Grenadine then pushes them to `{}`.",
         detail.head_ref,
         n = pr.number
     );
@@ -4768,9 +4879,9 @@ fn pr_note(pr: &SessionPr, managed: &[LandedPr]) -> String {
             note += &format!(
                 " Open pull requests are stacked on #{n}, but the stack forks: {} are all \
                  stacked on #{at}. So this session doesn't manage any of them, and #{n}'s \
-                 commits can't be replaced while they're stacked on it. To change #{n}'s \
-                 commits and update the pull requests above it too, call the grenadine MCP \
-                 server's manage_prs tool with the one chain of them this session should \
+                 commits can't be replaced while they're stacked on it. {MERGE_UP} To rewrite \
+                 #{n}'s commits, or to open pull requests on top of a chain, call the grenadine \
+                 MCP server's manage_prs tool with the one chain of them this session should \
                  manage.",
                 list(&children),
                 n = pr.number
@@ -4780,8 +4891,8 @@ fn pr_note(pr: &SessionPr, managed: &[LandedPr]) -> String {
             note += &format!(
                 " The open pull requests {} are stacked on #{n}, and this session doesn't \
                  manage them, so #{n}'s commits can't be replaced while they're stacked on \
-                 it. To change #{n}'s commits and update them too, call the grenadine MCP \
-                 server's manage_prs tool with them first.",
+                 it. {MERGE_UP} To rewrite #{n}'s commits and update them too, call the \
+                 grenadine MCP server's manage_prs tool with them first.",
                 list(&above),
                 n = pr.number
             );
@@ -4824,14 +4935,16 @@ fn stack_note(pr: &SessionPr, stack: &[LandedPr]) -> String {
     format!(
         " Open pull requests are stacked on it, and this session manages it and them, bottom \
          first, each on its own branch:\n{lines}\n{started} When the user says \"this \
-         PR\", they mean #{}'s commits. To change any of these pull requests, rewrite their \
-         commits in place, keeping each pull request's commits together and in order, and call \
-         the grenadine MCP server's update_prs tool with `prs` holding one entry per pull \
-         request, bottom first, each naming the pull request's top commit and its `\"pr\"` \
-         ({numbers}). Grenadine pushes each to its own branch; the first push to each only \
-         goes through while its branch is still where Grenadine last synced it. New commits \
-         go into new pull requests stacked on the top one. To only add commits to some of \
-         these pull requests, call its push_prs tool instead. The grenadine MCP server's \
+         PR\", they mean #{}'s commits. To change any of these pull requests, check out its \
+         head with `git checkout --detach`, commit on top of it, then check out the head of the \
+         one above it, merge the changed one into it, and so on up to the top one, where HEAD \
+         stays. Then call the grenadine MCP server's push_prs tool with all the changed ones. To \
+         open new pull requests stacked on the top one, commit on top of it and call the \
+         update_prs tool with `prs` holding one entry per pull request, bottom first, each \
+         naming the pull request's top commit and its `\"pr\"` ({numbers}), and then the new \
+         ones. Only when the user asks to rewrite, reorder or drop some of them, do that with \
+         update_prs too. Its first push to each only goes through while its branch is still \
+         where Grenadine last synced it. The grenadine MCP server's \
          session_pr tool gives these details and the PRs' stack.",
         pr.number
     )

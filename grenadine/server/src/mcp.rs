@@ -268,22 +268,26 @@ pub async fn handle(
                 },
             }, {
                 "name": "update_prs",
-                "description": "Pushes this session's commits to their PRs' branches, \
-                    updates this session's open pull requests and opens the new ones, each \
+                "description": "Opens pull requests for this session's new commits, each \
                     stacked on the one before it, titled and described from the commit \
-                    messages. To change a pull request, amend its commits and call this \
-                    again. `prs` names each pull request's tip commit, bottom first; a pull \
-                    request takes the commits after the tip below it up to its own, so one \
-                    entry per commit gives each commit its own pull request, and the last \
-                    entry must be the top commit. Open pull requests left out are closed and \
+                    messages, and pushes this session's commits to its open ones. To only \
+                    change open pull requests, whoever manages them, add commits and use \
+                    push_prs instead. Don't amend or rebase commits that were pushed, or drop \
+                    or reorder pull requests, unless the user asks for that; this tool does \
+                    it then. `prs` names each pull request's tip commit, bottom first; a pull \
+                    request takes the commits that its tip has and the tip below it hasn't, \
+                    so one entry per commit gives each commit its own pull request. Merge \
+                    commits are fine, but each tip must contain the one below it, and the last \
+                    entry must be HEAD. Open pull requests left out are closed and \
                     their branches deleted. Without `prs`, the commits map onto the open pull \
                     requests one per commit when there are as many of each, and a lone \
-                    commit opens a pull request; otherwise the call asks for `prs`. New pull requests should be given a `branch` in \
+                    commit opens a pull request; otherwise, and with merge commits, the call \
+                    asks for `prs`. New pull requests should be given a `branch` in \
                     `prs`, named following this repository's branch naming conventions. The \
                     pull requests are kept as a GitHub stack where the repository has them \
                     turned on. A session that started from a pull request stacks its pull \
                     requests on it; naming that pull request in the first entry of `prs` \
-                    replaces its commits instead, e.g. after rebasing it. The pull requests \
+                    updates it too, or replaces its commits if they were rewritten. The pull requests \
                     this session manages include any it took over, with manage_prs or by \
                     starting from a pull request with others stacked on it: each keeps its \
                     own branch and needs its own entry in `prs`. Pull requests another \
@@ -291,8 +295,7 @@ pub async fn handle(
                     The titles and descriptions of pull requests that are already open are \
                     left alone; change those with edit_pr. A call that would replace or \
                     close a pull request with commits this session hasn't seen, e.g. another \
-                    session's, is refused as a whole and names them. To only add commits to \
-                    open pull requests, whoever manages them, use push_prs.",
+                    session's, is refused as a whole and names them.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -325,7 +328,9 @@ pub async fn handle(
             }, {
                 "name": "push_prs",
                 "description": "Adds commits to open pull requests of this session's \
-                    repository, whether this session, another one or nobody manages them. It \
+                    repository, whether this session, another one or nobody manages them. This \
+                    is how to change a pull request: commit on top of its head, merge it into \
+                    the one stacked on it, and so on up the stack, and name them all here. It \
                     only adds: each `commit` must contain its pull request's current head on \
                     GitHub, and that of a pull request stacked on another one listed must \
                     contain that one's `commit` too; merge commits are fine. All of them are \
@@ -362,7 +367,9 @@ pub async fn handle(
             }, {
                 "name": "land_on_checkout",
                 "description": "Rebases this session's commits onto the user's checkout \
-                    of the repository and fast-forwards the checkout to them.",
+                    of the repository and fast-forwards the checkout to them. When the \
+                    checkout moved on and the commits include merges, it asks for the rebase \
+                    instead.",
                 "inputSchema": {"type": "object", "properties": {}},
             }, {
                 "name": "session_pr",
@@ -377,8 +384,10 @@ pub async fn handle(
             }, {
                 "name": "manage_prs",
                 "description": "Takes over pull requests this session didn't open, so \
-                    that update_prs updates them too, e.g. to change the commits of the pull \
-                    request this session started from while others are stacked on it. A \
+                    that update_prs updates them too, e.g. to open pull requests on top of \
+                    them, or to rewrite the commits of the pull request this session started \
+                    from while others are stacked on it. Adding commits with push_prs doesn't \
+                    need this. A \
                     session manages one linear stack: the pull requests named, the one this \
                     session started from and this session's open ones must make one \
                     contiguous chain, each stacked on the one before it. Naming pull \
@@ -386,7 +395,7 @@ pub async fn handle(
                     started from down to the chain's bottom. Pull requests another session \
                     manages are taken from it once the user agrees. Their heads are fetched \
                     as refs and HEAD is left alone: the result lists each pull request's \
-                    commits to bring onto HEAD before calling update_prs with one `prs` \
+                    commits to merge into HEAD before calling update_prs with one `prs` \
                     entry per pull request.",
                 "inputSchema": {
                     "type": "object",

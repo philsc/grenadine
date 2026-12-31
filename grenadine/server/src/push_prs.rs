@@ -530,7 +530,7 @@ mod tests {
         state: Arc<State>,
         /// The PRs as GitHub's API describes them, by number.
         nodes: Arc<Mutex<BTreeMap<u64, Value>>>,
-        /// The mutations GitHub got.
+        /// The mutations GitHub got, and the PRs it opened, as JSON.
         mutations: Arc<Mutex<Vec<String>>>,
     }
 
@@ -686,6 +686,36 @@ mod tests {
             Ok(())
         }
 
+        /// `update_prs` with `prs`, where #0 stands for a new PR, which gets
+        /// the number 7 and the branch `new`. Returns what it opened, as
+        /// title and base, and its notes.
+        async fn open(&self, id: &str, prs: &[(u64, &str)]) -> Result<(Vec<String>, String)> {
+            let spec = |(pr, commit): &(u64, &str)| PrSpec {
+                commit: (*commit).into(),
+                pr: (*pr != 0).then_some(*pr),
+                branch: (*pr == 0).then(|| "new".into()),
+            };
+            let specs = (!prs.is_empty()).then(|| prs.iter().map(spec).collect());
+            let landing = agent::begin_landing(&self.state, id)?;
+            let target = WrapUpTarget::PullRequest;
+            let (_, notes) = agent::land_now(&self.state, id, target, specs, &landing).await?;
+            let mutations = self.mutations.lock().unwrap();
+            let opened = mutations.iter().filter(|m| m.starts_with("opened "));
+            Ok((opened.cloned().collect(), notes.join("\n")))
+        }
+
+        /// Squash-merges #5 into main, on GitHub. Returns main's new tip.
+        fn squash_five(&self) -> String {
+            let up = &self.fx.upstream;
+            run(up, &["checkout", "-q", "main"]);
+            run(up, &["merge", "-q", "--squash", "five"]);
+            run(up, &["commit", "-qm", "Squashed five"]);
+            self.nodes.lock().unwrap().get_mut(&5).unwrap()["state"] = "MERGED".into();
+            let main = self.tip("main");
+            self.fx.clone.fetch_commits(std::slice::from_ref(&main));
+            main
+        }
+
         /// The inputs of the requests in the session's transcript.
         fn requests(&self, id: &str) -> Vec<(String, String)> {
             let events = self.state.db.agent_events(id).unwrap();
@@ -745,6 +775,13 @@ mod tests {
         mutations: Arc<Mutex<Vec<String>>>,
     ) -> String {
         let upstream = fx.upstream.clone();
+        let opened = mutations.clone();
+        let open = move |axum::Json(pr): axum::Json<Value>| {
+            let text = |field: &str| pr[field].as_str().unwrap().to_owned();
+            let line = format!("opened {} on {}", text("title"), text("base"));
+            opened.lock().unwrap().push(line);
+            async { axum::Json(json!({"number": 7, "html_url": "u"})) }
+        };
         let answer = move |axum::Json(request): axum::Json<Value>| {
             let query = request["query"].as_str().unwrap().to_owned();
             let node = |number: &Value| {
@@ -764,11 +801,173 @@ mod tests {
             }
             async move { axum::Json(json!({ "data": data })) }
         };
-        let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+        let app = axum::Router::new()
+            .route("/graphql", axum::routing::post(answer))
+            .route("/repos/owner/name/pulls", axum::routing::post(open));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         api
+    }
+
+    /// A new PR on a stack that another session's commit was merged into, or
+    /// that was merged up, has only its own commits.
+    #[tokio::test]
+    async fn opens_a_pr_on_a_merged_stack() {
+        let s = Setup::new().await;
+        let (five, six) = (s.tip("five"), s.tip("six"));
+        // B adds to #6 while A has new work on it.
+        let added = s.commit_on(B, &six, "added");
+        s.push(B, &[(6, &added)]).await.unwrap();
+        let work = s.commit_on(A, &six, "work");
+        let top = s.merge(A, &added);
+        // Without `prs` there's no telling what goes where.
+        let text = format!("{:#}", s.open(A, &[]).await.unwrap_err());
+        assert!(text.contains("include merges"), "{text}");
+        assert!(
+            text.contains(&format!("{{\"commit\":\"{top}\"}}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{{\"commit\":\"{six}\",\"pr\":6}}")),
+            "{text}"
+        );
+        let prs = [(5, &*five), (6, &*added), (0, &*top)];
+        let (opened, notes) = s.open(A, &prs).await.unwrap();
+        let subject = run(&s.worktree(A), &["log", "-1", "--format=%s", &work]);
+        assert_eq!(opened, [format!("opened {subject} on six")]);
+        assert!(notes.contains(short(&work)), "{notes}");
+        assert!(!notes.contains(&format!("- {}", short(&added))), "{notes}");
+        assert_eq!(
+            (s.tip("five"), s.tip("six"), s.tip("new")),
+            (five, added, top)
+        );
+    }
+
+    #[tokio::test]
+    async fn opens_a_pr_after_merging_up_the_stack() {
+        let s = Setup::new().await;
+        let (five, six) = (s.tip("five"), s.tip("six"));
+        let fix = s.commit_on(A, &five, "fix");
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
+        let merged = s.merge(A, &fix);
+        s.push(A, &[(5, &fix), (6, &merged)]).await.unwrap();
+        let work = s.commit_on(A, &merged, "work");
+        let prs = [(5, &*fix), (6, &*merged), (0, &*work)];
+        let (opened, notes) = s.open(A, &prs).await.unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].ends_with(" on six"), "{opened:?}");
+        // A lone commit isn't listed.
+        assert!(!notes.contains("has these commits"), "{notes}");
+        assert_eq!(
+            (s.tip("five"), s.tip("six"), s.tip("new")),
+            (fix, merged, work)
+        );
+    }
+
+    /// After #5 was squash-merged the agent merges the trunk into #6, also
+    /// when GitHub rebased #6 itself.
+    #[tokio::test]
+    async fn merges_the_trunk_in_after_a_merged_pr() {
+        for rebased in [false, true] {
+            let s = Setup::new().await;
+            let six = s.tip("six");
+            let main = s.squash_five();
+            let up = &s.fx.upstream;
+            if rebased {
+                run(up, &["checkout", "-q", "six"]);
+                run(up, &["rebase", "-q", "--onto", "main", "five"]);
+                run(up, &["checkout", "-q", "main"]);
+            }
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
+            let text = format!("{:#}", s.update(A, &[(6, &six)]).await.unwrap_err());
+            assert!(text.contains("#5 merged into main"), "{text}");
+            assert!(text.contains(&format!("git merge {main}")), "{text}");
+            assert!(!text.contains("git rebase"), "{text}");
+            // The trunk has to be in #6 itself, not only in what's above.
+            s.commit_on(A, &six, "above");
+            let above = s.merge(A, &main);
+            let text = s.open(A, &[(6, &six), (0, &above)]).await.unwrap_err();
+            assert!(
+                format!("{text:#}").contains("into #6, the lowest"),
+                "{text:#}"
+            );
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
+            let top = s.merge(A, &main);
+            let work = s.commit_on(A, &top, "work");
+            let (opened, _) = s.open(A, &[(6, &top), (0, &work)]).await.unwrap();
+            assert_eq!(opened.len(), 1);
+            assert_eq!((s.tip("six"), s.tip("new")), (top, work));
+            assert_eq!(run(up, &["diff", "--name-only", "main", "six"]), "six");
+        }
+    }
+
+    /// With no PR left open, a new one has the merged PR's old commits in its
+    /// history, but isn't titled from them. Nothing but the merge of the
+    /// trunk is nothing to open a PR for.
+    #[tokio::test]
+    async fn opens_a_pr_after_everything_merged() {
+        let s = Setup::new().await;
+        let five = s.tip("five");
+        s.manage(A, &[(5, "five", false)]);
+        let main = s.squash_five();
+        run(&s.worktree(A), &["checkout", "-q", "--detach", &five]);
+        s.merge(A, &main);
+        let text = format!("{:#}", s.open(A, &[]).await.unwrap_err());
+        assert!(text.contains("no commits to push"), "{text}");
+        let work = s.commit_on(A, &five, "work");
+        let top = s.merge(A, &main);
+        let (opened, notes) = s.open(A, &[(0, &top)]).await.unwrap();
+        let subject = run(&s.worktree(A), &["log", "-1", "--format=%s", &work]);
+        assert_eq!(opened, [format!("opened {subject} on main")]);
+        assert!(!notes.contains(short(&five)), "{notes}");
+        assert_eq!(s.tip("new"), top);
+    }
+
+    /// The same after GitHub rebased #6 and that merged too, while the
+    /// worktree still has #6's old commits.
+    #[tokio::test]
+    async fn opens_a_pr_after_a_rebased_one_merged() {
+        let s = Setup::new().await;
+        let six = s.tip("six");
+        s.squash_five();
+        let up = &s.fx.upstream;
+        run(up, &["checkout", "-q", "six"]);
+        run(up, &["rebase", "-q", "--onto", "main", "five"]);
+        run(up, &["checkout", "-q", "main"]);
+        run(up, &["merge", "-q", "--squash", "six"]);
+        run(up, &["commit", "-qm", "Squashed six"]);
+        s.nodes.lock().unwrap().get_mut(&6).unwrap()["state"] = "MERGED".into();
+        let main = s.tip("main");
+        s.fx.clone.fetch_commits(&[main.clone(), s.tip("six")]);
+        let work = s.commit_on(A, &six, "work");
+        let top = s.merge(A, &main);
+        let (opened, notes) = s.open(A, &[(0, &top)]).await.unwrap();
+        let subject = run(&s.worktree(A), &["log", "-1", "--format=%s", &work]);
+        assert_eq!(opened, [format!("opened {subject} on main")]);
+        assert!(!notes.contains(&format!("- {}", short(&six))), "{notes}");
+    }
+
+    /// Merges among the commits aren't dropped by a rebase onto a checkout
+    /// that moved on: the agent rebases, and that result lands.
+    #[tokio::test]
+    async fn asks_to_rebase_merges_onto_the_checkout() {
+        let s = Setup::new().await;
+        let checkout = &s.fx.clone.path;
+        let base = s.state.db.agent(A).unwrap().unwrap().base_sha;
+        let left = s.commit_on(A, &base, "left");
+        s.commit_on(A, &base, "right");
+        let top = s.merge(A, &left);
+        let onto = commit(checkout, "moved", "1\n");
+        let landing = agent::begin_landing(&s.state, A).unwrap();
+        let land = || agent::land_now(&s.state, A, WrapUpTarget::Checkout, None, &landing);
+        let text = format!("{:#}", land().await.unwrap_err());
+        assert!(text.contains("include merges"), "{text}");
+        assert!(text.contains(&top), "{text}");
+        assert_eq!((head(checkout), head(&s.worktree(A))), (onto.clone(), top));
+        run(&s.worktree(A), &["rebase", "-q", "--onto", &onto, &base]);
+        land().await.unwrap();
+        assert_eq!(head(checkout), head(&s.worktree(A)));
     }
 
     /// A PR's branch that is rewound while the card is open would get back
