@@ -605,6 +605,20 @@ def codex_scenario(tmp: Path) -> dict:
             "aggregatedOutput": None,
         }
 
+    def move(diff: str) -> list[dict]:
+        kind = {"type": "update", "move_path": "/tmp/moved.txt"}
+        change = {"path": "old.txt", "kind": kind, "diff": diff}
+        item = {"type": "fileChange", "id": "move:{turn}", "changes": [change]}
+        return [
+            {"started": {**item, "status": "inProgress"}},
+            {
+                "request": "item/fileChange/requestApproval",
+                "params": {"itemId": "move:{turn}", "reason": None},
+            },
+            {"completed": {**item, "status": "completed"}},
+            end,
+        ]
+
     def plan(t: str) -> dict:
         return {"item": {"type": "plan", "id": "plan:{turn}", "text": t}}
 
@@ -634,6 +648,8 @@ def codex_scenario(tmp: Path) -> dict:
                 "match": "Decide whether the agent now waits for the user",
                 "steps": reply({"needs_input": False}),
             },
+            {"match": "move and edit", "steps": move("@@ -1 +1 @@\n-one\n+two\n")},
+            {"match": "only move", "steps": move("")},
             {
                 "match": "more detail",
                 "steps": [
@@ -6633,6 +6649,20 @@ class AgentTest(ServerTestCase):
         sessions = self.section("General").locator(".agent-entry")
         expect(sessions.filter(has_text="A Codex task")).to_have_count(1)
         self.delete_session()
+
+    def test_codex_file_move(self) -> None:
+        # The card says where the file goes, next to the changes if any.
+        for prompt, diffs in [("move and edit", 1), ("only move", 0)]:
+            transcript = self.start_codex_session("Sandboxed", prompt)
+            approval = transcript.locator(".approval")
+            expect(approval).to_contain_text("old.txt")
+            expect(approval.locator(".approval-note")).to_have_text(
+                "Move the file to /tmp/moved.txt"
+            )
+            expect(approval.locator(".edit-diff")).to_have_count(diffs)
+            approval.get_by_role("button", name="Allow").click()
+            expect(approval).to_have_count(0)
+            self.delete_session()
 
     def test_codex_plan(self) -> None:
         transcript = self.start_codex_session("Plan first", "make a plan")

@@ -290,9 +290,21 @@ const NO_NETWORK_NOTE: &str = "Your commands run in a sandbox without network ac
      first. A network error from a sandboxed command isn't an outage: run it again with \
      escalated permissions.";
 
-/// The app-server config for the session's Grenadine MCP server at `url`.
-/// The tools Claude may use without asking don't ask here either.
-fn mcp_config(url: &str) -> Value {
+/// The app-server config of a session in `worktree`, whose Grenadine MCP
+/// server is at `url`. The tools Claude may use without asking don't ask
+/// here either.
+///
+/// The worktree is marked as untrusted, which keeps Codex from loading the
+/// config, hooks and rules in its `.codex`. Those can be a pull request
+/// author's, and would run commands without asking and outside the sandbox.
+/// Without the mark, Codex goes by whether the user trusts the clone, and
+/// trusts it by itself if their config sets a writable sandbox. The entry
+/// is for the worktree, not the clone, since the most specific one counts.
+/// It has to be the path without symlinks, which Codex looks up first.
+fn session_config(url: &str, worktree: &Path) -> Value {
+    let worktree = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_owned());
     let tools: serde_json::Map<String, Value> = ALLOWED_TOOLS
         .iter()
         .map(|t| {
@@ -302,11 +314,14 @@ fn mcp_config(url: &str) -> Value {
             )
         })
         .collect();
-    json!({"mcp_servers": {"grenadine": {
-        "url": url,
-        "tool_timeout_sec": TOOL_TIMEOUT,
-        "tools": tools,
-    }}})
+    json!({
+        "mcp_servers": {"grenadine": {
+            "url": url,
+            "tool_timeout_sec": TOOL_TIMEOUT,
+            "tools": tools,
+        }},
+        "projects": {worktree.to_string_lossy(): {"trust_level": "untrusted"}},
+    })
 }
 
 /// The prefix of grenadine's MCP tools in the transcript.
@@ -993,8 +1008,14 @@ impl Asker {
         // A change nobody can see isn't allowed.
         let mut decision = None;
         for mut u in uses {
-            if let Some(reason) = r.params["reason"].as_str() {
-                u.input["description"] = reason.into();
+            // After what else the change does, like moving the file, which
+            // the user has to see too.
+            if let Some(reason) = r.params["reason"].as_str().filter(|r| !r.is_empty()) {
+                u.input["description"] = match u.input["description"].as_str() {
+                    Some(note) => format!("{note}. {reason}"),
+                    None => reason.to_owned(),
+                }
+                .into();
             }
             decision = self.ask(&u.id, &u.name, &u.input).await;
             if !decision.as_ref().is_some_and(|d| d.allow) {
@@ -1223,7 +1244,10 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
         }
     };
     let resumed = state.db.backend_session(id)?;
-    let mut params = json!({"cwd": session.worktree, "config": mcp_config(t.mcp_url)});
+    let mut params = json!({
+        "cwd": session.worktree,
+        "config": session_config(t.mcp_url, worktree),
+    });
     if let Some(model) = model {
         params["model"] = model.into();
     }
@@ -2174,6 +2198,10 @@ mod tests {
         let server = &started["config"]["mcp_servers"]["grenadine"];
         assert_eq!(server["tools"]["show_image"]["approval_mode"], "approve");
         assert!(server["tools"]["approve"].is_null());
+        // Nothing in the worktree's `.codex` is loaded.
+        let worktree = Path::new(&f.session.worktree).canonicalize().unwrap();
+        let untrusted = json!({worktree.to_str().unwrap(): {"trust_level": "untrusted"}});
+        assert_eq!(started["config"]["projects"], untrusted);
         let turn = &f.sent("turn/start")[0];
         assert_eq!(turn["threadId"], "thr-1");
         assert_eq!(turn["collaborationMode"]["mode"], "default");
@@ -2217,6 +2245,7 @@ mod tests {
         let resumed = &f.sent("thread/resume")[0];
         assert_eq!(resumed["threadId"], "thr-1");
         assert_eq!(resumed["excludeTurns"], true);
+        assert_eq!(resumed["config"]["projects"], untrusted);
         assert_eq!(f.stored().cost, 49.0);
     }
 
@@ -2305,6 +2334,37 @@ mod tests {
                 json!({"decision": "accept"}),
             ]
         );
+    }
+
+    /// A file change's card keeps saying that the file moves or goes when
+    /// Codex gives a reason.
+    #[tokio::test]
+    async fn file_cards_keep_their_notes() {
+        let change = json!({
+            "type": "fileChange",
+            "id": "e1",
+            "status": "inProgress",
+            "changes": [
+                {"path": "/w/a", "kind": {"type": "update", "move_path": "/m"}, "diff": ""},
+                {"path": "/w/b", "kind": {"type": "delete"}, "diff": "b\n"},
+                {"path": "/w/c", "kind": {"type": "add"}, "diff": "c\n"},
+            ],
+        });
+        let params = json!({"itemId": "e1", "reason": "Tidying up"});
+        let scenario = json!({"turns": [{"steps": [
+            {"started": change},
+            {"request": "item/fileChange/requestApproval", "params": params},
+            {"end": "completed"},
+        ]}]});
+        let f = Fixture::start(scenario, "sandboxed", "hi").await;
+        for (n, expected) in [
+            (1, "Move the file to /m. Tidying up"),
+            (2, "Delete the file. Tidying up"),
+            (3, "Tidying up"),
+        ] {
+            assert_eq!(f.answer(n, allow()).await.2["description"], expected);
+        }
+        f.turns(1).await;
     }
 
     /// A command's card says where it runs, unless that's the worktree, and
