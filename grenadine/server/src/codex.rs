@@ -19,12 +19,14 @@ use grenadine_core::api::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::acp::plan_answer;
 use crate::agent::{
-    Backend, Decision, JobKind, JobSpec, JobTools, ModelList, Stopper, Turn, TurnSink, approval_id,
-    await_approval, backend_command, queue_next, set_turn_mode,
+    Backend, Decision, Hint, JobKind, JobSpec, JobTools, ModelList, Stopper, Turn, TurnSink,
+    approval_id, await_approval, backend_command, close_hints, queue_next, requeue_hint,
+    set_turn_mode, uuid,
 };
 use crate::mcp::ALLOWED_TOOLS;
 use crate::rpc::{Incoming, Notification, Peer, Request, RequestId, Rpc};
@@ -117,6 +119,10 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The seconds Codex gives a call of one of Grenadine's MCP tools: a day,
 /// since some wait for the user's answer. Its default is a minute.
 const TOOL_TIMEOUT: u64 = 24 * 60 * 60;
+
+/// How long Codex gets to say whether it took the last messages sent into a
+/// turn that's over.
+const STEER_WAIT: Duration = Duration::from_secs(2);
 
 /// The reasoning efforts the picker offers, of the ones a model supports.
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
@@ -821,7 +827,15 @@ struct Active {
     stopped: bool,
     /// The messages sent into the running turn that Codex hasn't taken
     /// yet, by their requests' ids.
-    steers: HashMap<u64, String>,
+    steers: HashMap<u64, Steer>,
+}
+
+/// A message for the agent while its turn runs.
+enum Steer {
+    /// What the user wrote when they denied a request.
+    Feedback(String),
+    /// What they sent to steer the turn, under the id it's shown with.
+    Hint(String, Hint),
 }
 
 impl Link {
@@ -852,33 +866,39 @@ impl Link {
         }
     }
 
-    /// Tells the agent `text` while its turn runs. False without a running
-    /// turn.
-    fn steer(&self, text: &str) -> bool {
+    /// Sends the agent `input`, which says what `steer` does, while its
+    /// turn runs. Without a running turn, `steer` comes back.
+    fn steer(&self, input: Vec<Value>, steer: Steer) -> Result<(), Box<Steer>> {
         let mut active = self.active.lock().unwrap();
         let Some(turn) = &active.turn else {
-            return false;
+            return Err(Box::new(steer));
         };
-        let id = self.peer.request(
-            "turn/steer",
-            json!({
-                "threadId": self.thread,
-                "expectedTurnId": turn,
-                "input": [text_input(text)],
-            }),
-        );
-        active.steers.insert(id, text.to_owned());
-        true
+        let mut params = json!({
+            "threadId": self.thread,
+            "expectedTurnId": turn,
+            "input": input,
+        });
+        if let Steer::Hint(id, _) = &steer {
+            // The message's item in the thread has it too.
+            params["clientUserMessageId"] = id.as_str().into();
+        }
+        let id = self.peer.request("turn/steer", params);
+        active.steers.insert(id, steer);
+        Ok(())
     }
 
-    /// Takes the answer to a request nothing waits on; the message it was
-    /// for if the turn didn't take it.
-    fn answered(&self, id: &RequestId, failed: bool) -> Option<String> {
+    /// The message that the answer to the request `id` is about, if it's
+    /// about one.
+    fn answered(&self, id: &RequestId) -> Option<Steer> {
         let RequestId::Number(id) = id else {
             return None;
         };
-        let text = self.active.lock().unwrap().steers.remove(id)?;
-        failed.then_some(text)
+        self.active.lock().unwrap().steers.remove(id)
+    }
+
+    /// Whether Codex still has to say if it takes a message.
+    fn steering(&self) -> bool {
+        !self.active.lock().unwrap().steers.is_empty()
     }
 }
 
@@ -900,6 +920,10 @@ struct TurnCtx<'a, 'b> {
     tasks: JoinSet<()>,
     /// Set once the thread is known.
     link: Option<Arc<Link>>,
+    /// The hints the transcript shows as on their way to the agent.
+    shown: Vec<String>,
+    /// The hints the agent got before Codex said it takes them.
+    early: Vec<String>,
 }
 
 impl TurnCtx<'_, '_> {
@@ -909,6 +933,13 @@ impl TurnCtx<'_, '_> {
                 for e in self.updates.update(&n) {
                     self.sink.event(e)?;
                 }
+                let item = &n.params["item"];
+                if n.method == "item/started"
+                    && item["type"] == "userMessage"
+                    && let Some(id) = item["clientId"].as_str()
+                {
+                    self.delivered(id)?;
+                }
                 // Costs are billed as they're reported, so a turn that
                 // never ends pays for what it used too.
                 if let Some(cost) = self.updates.cost() {
@@ -917,10 +948,11 @@ impl TurnCtx<'_, '_> {
             }
             Incoming::Request(r) => self.request(peer, r),
             Incoming::Response(r) => {
-                if let Some(link) = &self.link
-                    && let Some(text) = link.answered(&r.id, r.error.is_some())
-                {
-                    self.queue(text);
+                let steer = self.link.as_ref().and_then(|l| l.answered(&r.id));
+                match steer {
+                    Some(steer) if r.error.is_some() => self.queue(steer),
+                    Some(Steer::Hint(id, hint)) => self.show(id, hint)?,
+                    _ => {}
                 }
             }
         }
@@ -928,11 +960,101 @@ impl TurnCtx<'_, '_> {
     }
 
     /// Sends what the running turn didn't take as the next prompt.
-    fn queue(&self, text: String) {
-        // Nobody reads the turns it would start in an unattended review.
-        if self.session.kind != SessionKind::AutoReview {
-            queue_next(self.state, &self.session.id, text, None);
+    fn queue(&self, steer: Steer) {
+        let id = &self.session.id;
+        match steer {
+            Steer::Hint(_, hint) => requeue_hint(self.state, id, hint),
+            // Nobody reads the turns it would start in an unattended
+            // review.
+            Steer::Feedback(_) if self.session.kind == SessionKind::AutoReview => {}
+            Steer::Feedback(text) => queue_next(self.state, id, text, None),
         }
+    }
+
+    /// Sends the running turn a hint from the user.
+    async fn hint(&mut self, hint: Hint) {
+        let id = &self.session.id;
+        let attachments = self.state.agents.attachments();
+        let attached = crate::attachments::note(attachments, id, &hint.attachments);
+        let input = user_input(
+            self.state,
+            id,
+            &hint.prompt,
+            &hint.images,
+            attached.as_deref(),
+            None,
+        )
+        .await;
+        let steer = Steer::Hint(uuid(), hint);
+        let left = match (&self.link, input) {
+            (Some(link), Ok(input)) => link.steer(input, steer).err(),
+            (_, input) => {
+                if let Err(e) = input {
+                    tracing::warn!("agent {id}: hint: {e:#}");
+                }
+                Some(Box::new(steer))
+            }
+        };
+        if let Some(steer) = left {
+            self.queue(*steer);
+        }
+    }
+
+    /// Shows a hint that Codex takes.
+    fn show(&mut self, id: String, hint: Hint) -> Result<()> {
+        self.sink.event(AgentEventKind::Hint {
+            id: id.clone(),
+            prompt: hint.prompt,
+            images: hint.images,
+            attachments: hint.attachments,
+        })?;
+        self.shown.push(id.clone());
+        if self.early.contains(&id) {
+            self.delivered(&id)?;
+        }
+        Ok(())
+    }
+
+    /// The agent got the hint `id`.
+    fn delivered(&mut self, id: &str) -> Result<()> {
+        let Some(i) = self.shown.iter().position(|s| s == id) else {
+            self.early.push(id.to_owned());
+            return Ok(());
+        };
+        self.shown.remove(i);
+        self.sink
+            .event(AgentEventKind::HintDelivered { id: id.to_owned() })
+    }
+
+    /// Settles the messages sent into the app-server's turn, which is
+    /// over: Codex still says of each whether it took it, and what it
+    /// doesn't is the next prompt.
+    async fn settle(&mut self, rpc: &mut Rpc, link: &Link) -> Result<()> {
+        let peer = rpc.peer.clone();
+        let answered = tokio::time::timeout(STEER_WAIT, async {
+            while link.steering() {
+                match rpc.next().await {
+                    Some(m) => self.handle(&peer, m)?,
+                    None => break,
+                }
+            }
+            anyhow::Ok(())
+        })
+        .await;
+        if let Ok(answered) = answered {
+            answered?;
+        }
+        let left: Vec<_> = {
+            let mut active = link.active.lock().unwrap();
+            active.steers.drain().map(|(_, steer)| steer).collect()
+        };
+        for steer in left {
+            self.queue(steer);
+        }
+        for id in std::mem::take(&mut self.shown) {
+            self.sink.event(AgentEventKind::HintDropped { id })?;
+        }
+        Ok(())
     }
 
     /// Answers the request `r` the app-server made, on a task of its own.
@@ -1011,7 +1133,9 @@ impl Asker {
             self.state.db.agent(&self.id),
             Ok(Some(s)) if s.kind == SessionKind::AutoReview
         );
-        if !self.link.steer(&message) && !review {
+        let input = vec![text_input(&message)];
+        let sent = self.link.steer(input, Steer::Feedback(message.clone()));
+        if sent.is_err() && !review {
             queue_next(&self.state, &self.id, message, None);
         }
     }
@@ -1241,6 +1365,8 @@ async fn turn(
             mode: t.mode.clone(),
             tasks: JoinSet::new(),
             link: None,
+            shown: Vec::new(),
+            early: Vec::new(),
         };
         let result = run_turn(&mut rpc, &t, &mut ctx).await;
         (result, ctx.updates.cost())
@@ -1392,22 +1518,16 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
             ctx.sink.started(&thread, model)?;
             started = true;
         }
-        while ctx.updates.ended.is_none() {
-            let peer = rpc.peer.clone();
-            match rpc.next().await {
-                Some(m) => ctx.handle(&peer, m)?,
-                None => bail!("codex closed its stdout"),
-            }
-        }
+        // The user's prompts steer the turn while the app-server runs it.
+        // While a plan waits for them they're queued.
+        let mut hints = state.agents.open_hints(id);
+        let mut result = follow_turn(rpc, ctx, &mut hints).await;
+        close_hints(&state, id, &mut hints);
         link.running(None);
-        // Messages the turn ended too early for.
-        let left: Vec<_> = {
-            let mut active = link.active.lock().unwrap();
-            active.steers.drain().map(|(_, text)| text).collect()
-        };
-        for text in left {
-            ctx.queue(text);
-        }
+        // Also after an error, or the page would show hints as on their
+        // way.
+        result = result.and(ctx.settle(rpc, &link).await);
+        result?;
         let ended = ctx.updates.ended.take().unwrap_or(Ended::Interrupted);
         // A plan ends the app-server's turn. It's the user's to answer, and
         // their answer is the next one's prompt.
@@ -1431,6 +1551,31 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
     }
 }
 
+/// Takes what the app-server sends until its turn has ended, and passes
+/// the user's `hints` on to it.
+async fn follow_turn(
+    rpc: &mut Rpc,
+    ctx: &mut TurnCtx<'_, '_>,
+    hints: &mut mpsc::UnboundedReceiver<Hint>,
+) -> Result<()> {
+    let peer = rpc.peer.clone();
+    let mut taking = true;
+    while ctx.updates.ended.is_none() {
+        tokio::select! {
+            m = rpc.next() => match m {
+                Some(m) => ctx.handle(&peer, m)?,
+                None => bail!("codex closed its stdout"),
+            },
+            hint = hints.recv(), if taking => match hint {
+                Some(hint) => ctx.hint(hint).await,
+                // The user stopped the turn.
+                None => taking = false,
+            },
+        }
+    }
+    Ok(())
+}
+
 /// The enabled skills in the answer to `skills/list`, as each one's path
 /// by its name.
 fn parse_skills(result: &Value) -> BTreeMap<String, String> {
@@ -1447,10 +1592,9 @@ fn parse_skills(result: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The first input of a turn: the notes, the images, what it's told about
-/// the attached files, then the prompt. The notes go here since a resumed
-/// thread keeps the developer instructions it started with. A prompt that
-/// starts with a skill, `/name`, runs it the way Codex has it, `$name`.
+/// The first input of a turn: the notes, then the prompt. The notes go
+/// here since a resumed thread keeps the developer instructions it started
+/// with.
 async fn prompt_input(
     state: &State,
     id: &str,
@@ -1465,7 +1609,23 @@ async fn prompt_input(
     if !notes.is_empty() {
         input.push(text_input(&notes.join("\n\n")));
     }
-    for name in t.images {
+    input.extend(user_input(state, id, t.prompt, t.images, t.attached, skills).await?);
+    Ok(input)
+}
+
+/// What the user sends as input: the images, what the agent is told about
+/// the attached files, then the prompt. One that starts with a skill,
+/// `/name`, runs it the way Codex has it, `$name`.
+async fn user_input(
+    state: &State,
+    id: &str,
+    prompt: &str,
+    images: &[String],
+    attached: Option<&str>,
+    skills: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<Value>> {
+    let mut input = Vec::new();
+    for name in images {
         let path = std::path::absolute(state.agents.images().join(id).join(name))?;
         // Codex leaves an image it can't read out without a word.
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
@@ -1473,17 +1633,17 @@ async fn prompt_input(
         }
         input.push(json!({"type": "localImage", "path": path}));
     }
-    if let Some(attached) = t.attached {
+    if let Some(attached) = attached {
         input.push(text_input(attached));
     }
-    if !t.prompt.trim().is_empty() {
-        let skill = leading_command(t.prompt).and_then(|name| Some((name, skills?.get(name)?)));
+    if !prompt.trim().is_empty() {
+        let skill = leading_command(prompt).and_then(|name| Some((name, skills?.get(name)?)));
         match skill {
             Some((name, path)) => {
-                input.push(text_input(&format!("${}", &t.prompt[1..])));
+                input.push(text_input(&format!("${}", &prompt[1..])));
                 input.push(json!({"type": "skill", "name": name, "path": path}));
             }
-            None => input.push(text_input(t.prompt)),
+            None => input.push(text_input(prompt)),
         }
     }
     Ok(input)
@@ -1911,6 +2071,20 @@ mod tests {
             let asked = self.asked()[n - 1].clone();
             assert!(approve(&self.state, &self.session.id, &asked.0, decision).unwrap());
             asked
+        }
+
+        /// Sends `prompt` the way the page does.
+        fn steer(&self, prompt: &str) {
+            crate::agent::send_with_files(
+                &self.state,
+                &self.session.id,
+                prompt.into(),
+                Vec::new(),
+                Vec::new(),
+                "auto".into(),
+                None,
+                false,
+            );
         }
 
         async fn turns(&self, n: usize) {
@@ -2660,6 +2834,105 @@ mod tests {
             assert!(f.sent("turn/steer").is_empty());
             assert_eq!(f.sent("turn/interrupt").len(), usize::from(mode == "ask"));
         }
+    }
+
+    /// Whether the session's running turn takes hints now.
+    async fn wait_for_hints(f: &Fixture) {
+        for _ in 0..1500 {
+            let (_, follow_ups) = f.state.agents.subscribe(&f.session.id);
+            if follow_ups.takes_hints {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the turn never took hints");
+    }
+
+    /// A prompt sent while the turn runs steers it, and one that Codex
+    /// doesn't take runs as the next turn.
+    #[tokio::test]
+    async fn hints_steer_the_running_turn() {
+        for refuse in [false, true] {
+            let wait = if refuse {
+                json!({"request": "item/tool/requestUserInput", "params": {
+                    "itemId": "q", "questions": [],
+                }})
+            } else {
+                json!({"wait_steer": true})
+            };
+            let scenario = json!({
+                "refuse_steer": refuse,
+                "turns": [{"match": "start it", "steps": [
+                    wait, message("done"), {"end": "completed"},
+                ]}],
+            });
+            let f = Fixture::start(scenario, "auto", "start it").await;
+            wait_for_hints(&f).await;
+            f.steer("also bananas");
+            if refuse {
+                for _ in 0..1500 {
+                    if !f.sent("turn/steer").is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                f.answer(1, allow()).await;
+            }
+            f.turns(if refuse { 2 } else { 1 }).await;
+            let steer = &f.sent("turn/steer")[0];
+            assert_eq!(steer["input"], json!([text_input("also bananas")]));
+            let hint = steer["clientUserMessageId"].as_str().unwrap().to_owned();
+            let shown: Vec<_> = f
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AgentEventKind::Hint { .. }
+                            | AgentEventKind::HintDelivered { .. }
+                            | AgentEventKind::HintDropped { .. }
+                    ) || matches!(e, AgentEventKind::Prompt(p) if p == "also bananas")
+                })
+                .collect();
+            if refuse {
+                assert_eq!(shown, [AgentEventKind::Prompt("also bananas".into())]);
+            } else {
+                assert_eq!(
+                    shown,
+                    [
+                        AgentEventKind::Hint {
+                            id: hint.clone(),
+                            prompt: "also bananas".into(),
+                            images: Vec::new(),
+                            attachments: Vec::new(),
+                        },
+                        AgentEventKind::HintDelivered { id: hint },
+                    ]
+                );
+            }
+        }
+    }
+
+    /// While a plan waits for the user, the app-server runs no turn, so a
+    /// prompt waits for the next one.
+    #[tokio::test]
+    async fn prompts_wait_behind_a_plan() {
+        let scenario = json!({"turns": [
+            {"match": "make a plan", "steps": [
+                {"item": {"type": "plan", "id": "p", "text": "P"}}, {"end": "completed"},
+            ]},
+        ]});
+        let f = Fixture::start(scenario, "plan", "make a plan").await;
+        wait_for_approval(&f.state, &f.session.id).await;
+        f.steer("later");
+        let approval = Decision {
+            mode: Some("auto".into()),
+            ..allow()
+        };
+        f.answer(1, approval).await;
+        f.turns(2).await;
+        assert!(f.sent("turn/steer").is_empty());
+        assert!(f.events().contains(&AgentEventKind::Prompt("later".into())));
     }
 
     /// A failed turn says why, and a crash shows what Codex wrote.
