@@ -116,9 +116,9 @@ pub struct ClonedRepo {
 pub struct State {
     pub db: Db,
     pub github: GitHub,
-    /// The configured clones by `owner/name`. Readers clone the `Repo`
-    /// without locking; sync serializes its writes through `git_lock`.
-    pub repos: BTreeMap<String, Arc<ClonedRepo>>,
+    /// The configured clones. Readers clone the `Repo` without holding
+    /// its lock; sync serializes its writes through `git_lock`.
+    pub repos: crate::repos::Repos,
     /// Matches the branches that stacks end at.
     pub trunk: fancy_regex::Regex,
     pub events: broadcast::Sender<ServerEvent>,
@@ -387,6 +387,11 @@ impl State {
                 if !state.claim(&key) {
                     continue;
                 }
+                // Removed since.
+                if !state.repos.contains(&key.repo) {
+                    state.on_demand.lock().unwrap().remove(&key);
+                    break;
+                }
                 // A spawned task doesn't inherit the task-local priority.
                 // While this runs, `synced` doesn't start more follow-ups.
                 let again = ratelimit::with_priority(
@@ -523,7 +528,7 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
         )
     };
     let started = std::time::Instant::now();
-    let slugs: Vec<String> = state.repos.keys().cloned().collect();
+    let slugs = state.repos.slugs();
     // A filter that doesn't parse costs its inbox its search but not
     // the poll's.
     let mut prepared = Vec::new();
@@ -551,12 +556,25 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
             }
         }
     }
-    let repos: BTreeSet<String> = state.repos.keys().cloned().collect();
-    let results = tokio::select! {
-        r = ratelimit::with_priority(
+    let repos: BTreeSet<String> = slugs.into_iter().collect();
+    let search = async {
+        // A search that names no repository would cover all of GitHub.
+        if repos.is_empty() {
+            let nothing = || InboxResult {
+                hits: Vec::new(),
+                truncated: None,
+            };
+            let results = prepared.iter().map(|_| Ok(nothing())).collect();
+            return Ok((String::new(), results));
+        }
+        ratelimit::with_priority(
             RequestPriority::Search,
             inbox_search::run(&state.github, &prepared, &repos),
-        ) => match r {
+        )
+        .await
+    };
+    let results = tokio::select! {
+        r = search => match r {
             Ok((viewer, results)) => {
                 state.set_viewer(&viewer);
                 results
@@ -579,9 +597,11 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
     for (inbox, result) in searched.iter().zip(results) {
         match result {
             Ok(InboxResult {
-                hits: found,
+                hits: mut found,
                 truncated,
             }) => {
+                // The search's repositories may have been removed since.
+                found.retain(|h| state.repos.contains(&h.key.repo));
                 state
                     .db
                     .set_inbox_results(inbox.id, Ok(&found), truncated)?;
@@ -657,11 +677,13 @@ async fn poll(state: &Arc<State>, sync_all: bool) -> Result<()> {
             state.status_started(&key);
             // While background syncs pause to keep the rate limit the PR
             // is skipped, not failed: its mark is unchanged, so the next
-            // poll picks it up again.
-            if state
-                .github
-                .paused_until(RequestPriority::Background)
-                .is_none()
+            // poll picks it up again. One whose repository was removed
+            // since the search is skipped too.
+            if state.repos.contains(&key.repo)
+                && state
+                    .github
+                    .paused_until(RequestPriority::Background)
+                    .is_none()
             {
                 ratelimit::with_priority(
                     RequestPriority::Background,
@@ -830,8 +852,7 @@ async fn sync_pr(state: &State, key: &PrKey) -> Result<bool> {
     let repo = state
         .repos
         .get(&key.repo)
-        .ok_or_else(|| anyhow!("{} is not a configured repository", key.repo))?
-        .clone();
+        .ok_or_else(|| anyhow!("{} is not a configured repository", key.repo))?;
     let data = state.github.pr(key).await?;
     let activities = match &data.head_repo {
         Some(head_repo) => state.github.activity(head_repo, &data.head_ref).await?,
@@ -1229,7 +1250,7 @@ pub fn test_state_with_backends(
         .unwrap(),
         db,
         github: GitHub::new("dummy", "http://127.0.0.1:9").unwrap(),
-        repos,
+        repos: repos.into(),
         trunk: fancy_regex::Regex::new(stack::DEFAULT_TRUNK).unwrap(),
         events: broadcast::channel(1).0,
         sync_status: std::sync::Mutex::new(SyncStatus::default()),
@@ -1397,7 +1418,12 @@ mod tests {
         // The test state's GitHub points at a dead address, so every
         // search fails per-inbox. Attempts, not successes, move the
         // interval, and the poll consumes the requested searches.
-        let state = test_state();
+        let fx = crate::git::tests::fixture();
+        let cloned = Arc::new(ClonedRepo {
+            repo: fx.clone.clone(),
+            git_lock: Mutex::new(()),
+        });
+        let state = test_state_with([(fx.clone.slug.clone(), cloned)].into());
         state.inbox_searches.lock().unwrap().request_all();
         state.inbox_searches.lock().unwrap().request(1);
         poll(&state, false).await.unwrap();
@@ -1405,6 +1431,19 @@ mod tests {
         assert_eq!(searches.last.len(), state.db.inboxes().unwrap().len());
         assert!(!searches.all);
         assert!(!searches.now.contains(&1));
+        let id = state.db.inboxes().unwrap()[0].id;
+        assert!(state.db.inbox_error(id).unwrap().is_some());
+    }
+
+    /// Without repositories nothing is searched, as that would find PRs
+    /// anywhere on GitHub: the dead address gives no errors.
+    #[tokio::test]
+    async fn no_repositories_no_searches() {
+        let state = test_state();
+        poll(&state, false).await.unwrap();
+        for inbox in state.db.inboxes().unwrap() {
+            assert_eq!(state.db.inbox_error(inbox.id).unwrap(), None);
+        }
     }
 
     fn poll_syncs(state: &State, key: &PrKey) {

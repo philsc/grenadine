@@ -47,6 +47,7 @@ pub fn Inboxes(
             agents.set(list.into_iter().map(|p| (p.key, p.agents)).collect());
         }
     });
+    let repos = api::repos_resource();
     let adding = RwSignal::new(false);
     // Kept here rather than in InboxSection so a refetch that rebuilds the
     // sections doesn't reset them; a page reload still does.
@@ -64,6 +65,11 @@ pub fn Inboxes(
                     }
                 >"Refresh"</button>
             </div>
+            {move || matches!(repos.get(), Some(Ok(list)) if list.is_empty()).then(|| view! {
+                <p class="no-repos pad">
+                    "There are no repositories yet. Add one in the Settings, the gear at the top."
+                </p>
+            })}
             {move || match inboxes.get() {
                 None => view! { <p class="muted pad">"Loading…"</p> }.into_any(),
                 Some(Err(e)) => view! { <p class="error pad">{e}</p> }.into_any(),

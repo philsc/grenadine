@@ -3626,6 +3626,47 @@ dialog.settings-dialog::backdrop {
   justify-content: flex-end;
   border-top: 1px solid var(--border);
 }
+.settings-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.settings-repos h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.settings-repos ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-repos li,
+.settings-repos form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-repo {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-repos .hint,
+.settings-repo .error {
+  font-size: 12px;
+}
+.settings-repos form input {
+  flex: 1;
+  min-width: 0;
+}
 .repo-settings-button,
 .global-settings-button {
   display: inline-flex;

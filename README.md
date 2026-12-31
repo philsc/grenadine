@@ -8,13 +8,26 @@ Run it with:
 bazel run //grenadine/server -- --repo=PATH[:REMOTE]
 ```
 
+`PATH` is a local clone of a GitHub repository. See [Repositories](#repositories) for adding more.
+
 See [AGENTS.md](AGENTS.md) for building, testing and linting.
 
+- [Repositories](#repositories)
 - [Updating](#updating)
 - [Inbox filters](#inbox-filters)
 - [Default inboxes](#default-inboxes)
 - [Auto-reviews](#auto-reviews)
 - [Dictation](#dictation)
+
+## Repositories
+
+The server keeps its list of repositories in its database. Add and remove them in the Settings dialog, behind the gear at the top, without a restart. Each one is a local clone on the server's machine, given as `PATH[:REMOTE]`. The remote, `origin` by default, must point at GitHub.
+
+`--repo=PATH[:REMOTE]` adds a clone to the list when the server starts, so it's only needed once. If the repository is in the list already, the flag replaces its clone. "Update and restart" leaves the flags out, so it doesn't bring back repositories that you removed.
+
+A repository can't be removed while one of its agent sessions is busy or one of its PRs is being merged. Removing it takes its PRs out of the inboxes but deletes neither the clone nor the sessions. Until you add it again, the sessions can't land work or be deleted.
+
+If a clone in the list is missing or broken when the server starts, the server runs without it and the Settings dialog shows the error. Remove the repository there, or add its clone again.
 
 ## Updating
 
@@ -44,7 +57,7 @@ author:@me ((gr:review:unapproved-human -review:approved) OR gr:changes-requeste
 
 `@me` stands for the user whose token the server uses.
 
-Grenadine adds `is:pr` and the server's `--repo` repositories itself, so a filter shouldn't contain `is:pr` or `repo:`.
+Grenadine adds `is:pr` and the configured repositories itself, so a filter shouldn't contain `is:pr` or `repo:`.
 
 ### GitHub qualifiers
 
@@ -122,7 +135,7 @@ Filters without `gr:` qualifiers have no restrictions beyond GitHub's own.
 
 Grenadine fetches up to 100 PRs for a filter without `gr:` qualifiers. For a filter with `gr:` qualifiers, it fetches up to 1000, the most GitHub returns for one search, since the wider query usually finds more PRs than end up in the inbox. When GitHub found more PRs than grenadine fetched, the inbox says so: "GitHub found N PRs; grenadine fetched M. Tighten the filter to see the rest."
 
-Only PRs in the server's `--repo` repositories are listed.
+Only PRs in the configured repositories are listed.
 
 ### Sorting
 

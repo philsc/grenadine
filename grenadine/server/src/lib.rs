@@ -28,6 +28,7 @@ mod pr_plan;
 mod push_prs;
 mod ratelimit;
 mod reflow;
+mod repos;
 mod rpc;
 mod slash_commands;
 mod stack;
@@ -68,10 +69,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Notify, broadcast};
 
 /// How long shutdown may take before the process exits anyway.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,8 +83,9 @@ struct Args {
     /// A local clone of a GitHub repository whose PRs to show, as PATH or
     /// PATH:REMOTE. REMOTE, `origin` by default, must point at the GitHub
     /// repository; it only identifies the repository, fetches go over
-    /// HTTPS. Repeat for several repositories.
-    #[arg(long = "repo", required = true, value_name = "PATH[:REMOTE]")]
+    /// HTTPS. Repeat for several repositories. They're added to the list
+    /// that the Settings dialog edits and that later starts use too.
+    #[arg(long = "repo", value_name = "PATH[:REMOTE]")]
     repos: Vec<String>,
 
     /// The IP address to serve the UI on, e.g. 0.0.0.0 or :: for all
@@ -257,31 +259,6 @@ fn local_url(addr: SocketAddr) -> String {
     format!("http://{}", SocketAddr::new(ip, addr.port()))
 }
 
-fn open_repos(specs: &[String], token: &str) -> Result<BTreeMap<String, Arc<sync::ClonedRepo>>> {
-    let mut repos = BTreeMap::new();
-    for spec in specs {
-        // Only split off a remote when what follows the last colon looks
-        // like one, so paths with colons still work.
-        let (path, remote) = match spec.rsplit_once(':') {
-            Some((p, r)) if !r.is_empty() && !r.contains('/') => (p, r),
-            _ => (spec.as_str(), "origin"),
-        };
-        let repo = git::Repo::open(path.as_ref(), remote)?.with_token(token);
-        tracing::info!("{} is {}", repo.path.display(), repo.slug);
-        if repos.contains_key(&repo.slug) {
-            bail!("{} is configured twice", repo.slug);
-        }
-        repos.insert(
-            repo.slug.clone(),
-            Arc::new(sync::ClonedRepo {
-                repo,
-                git_lock: Mutex::new(()),
-            }),
-        );
-    }
-    Ok(repos)
-}
-
 /// Listens for SIGINT and SIGTERM; both listeners are created up front so
 /// that repeated signals are still caught by `wait`.
 struct Signals {
@@ -305,6 +282,7 @@ impl Signals {
     }
 }
 
+pub use repos::restart_args;
 pub use update::{FAILED_ENV as UPDATE_FAILED_ENV, Failed as UpdateFailed, Restart};
 
 /// Takes what a failed restart left in the environment, see
@@ -321,7 +299,8 @@ pub unsafe fn take_update_failure() -> Option<UpdateFailed> {
 /// What to do once the server has shut down.
 pub enum Exit {
     Stop,
-    /// Exec the new version with this process's arguments.
+    /// Exec the new version with this process's arguments, as
+    /// [`restart_args`] has them.
     Restart(Restart),
 }
 
@@ -345,7 +324,6 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let token = github::gh_token()?;
-    let repos = open_repos(&args.repos, &token)?;
     let db_path = match args.db {
         Some(p) => p,
         None => default_db()?,
@@ -360,6 +338,10 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
     );
     let db = db::Db::open(&db_path)?;
     tracing::info!("database: {}", db_path.display());
+    let repos = repos::Repos::load(&db, &args.repos, &token)?;
+    if repos.slugs().is_empty() {
+        tracing::warn!("no repositories yet; add some in the Settings dialog or with --repo");
+    }
     let github = github::GitHub::new(&token, &args.github_api)?;
     let addr = SocketAddr::new(args.bind, args.port);
     let worktrees = match args.worktrees {
@@ -378,7 +360,7 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
     }
     // Before serving, since a session being created has a worktree but no
     // row yet. The output bases of what it removes go next.
-    if let Err(e) = agent::remove_orphaned_worktrees(&db, &repos, &worktrees) {
+    if let Err(e) = agent::remove_orphaned_worktrees(&db, &repos.all(), &worktrees) {
         tracing::warn!("can't remove orphaned worktrees: {e:#}");
     }
     // A thread rather than spawn_blocking, which shutting down would wait for.
@@ -423,7 +405,7 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
         }
     }
 
-    if let Err(e) = auto_review::start_watching(&db, repos.keys(), agent::now()) {
+    if let Err(e) = auto_review::start_watching(&db, &repos.slugs(), agent::now()) {
         tracing::warn!("can't set up reviewing PRs: {e:#}");
     }
 

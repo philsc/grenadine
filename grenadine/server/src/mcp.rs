@@ -778,7 +778,7 @@ async fn edit_pr(
     if session.kind == SessionKind::AutoReview {
         bail!("{}", agent::UNATTENDED_DENIAL);
     }
-    if !state.repos.contains_key(&session.repo) {
+    if !state.repos.contains(&session.repo) {
         bail!("This session isn't in a configured repository.");
     }
     let number = args["pr"]

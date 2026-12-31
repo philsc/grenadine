@@ -9,13 +9,17 @@ use gloo_net::http::{Request, Response};
 use grenadine_core::api::{
     AgentBackend, AgentBackendInfo, AgentMessage, AgentPr, AgentSession, AnswerHandoff, Approval,
     AutoMerge, AutoReviewDetail, AutoReviewEntry, Blob, BlobsRequest, BlobsResponse, Changes,
-    CleanupState, DictationInfo, EditPr, Enqueue, GitHubUsage, GlobalSettings, InboxEdit,
-    InboxWithPrs, MergeProgress, MergeRequest, Merged, NewAgent, NewCleanupSession, NewComment,
-    NewReply, NewThread, PermissionMode, PrAgentDots, PrDetail, PrKey, PrMissing, PromptImage,
-    RepoSettings, ReviewerCandidates, ReviewerChange, SessionProcesses, SlashCommand, SubmitReview,
-    SyncStatus, SystemStats, TerminalInfo, UpdateCheck, UpdateStatus, WorktreeChanges, WrapUp,
-    WriteHandoff,
+    CleanupState, CloneInfo, DictationInfo, EditPr, Enqueue, GitHubUsage, GlobalSettings,
+    InboxEdit, InboxWithPrs, MergeProgress, MergeRequest, Merged, NewAgent, NewCleanupSession,
+    NewClone, NewComment, NewReply, NewThread, PermissionMode, PrAgentDots, PrDetail, PrKey,
+    PrMissing, PromptImage, RepoSettings, ReviewerCandidates, ReviewerChange, SessionProcesses,
+    SlashCommand, SubmitReview, SyncStatus, SystemStats, TerminalInfo, UpdateCheck, UpdateStatus,
+    WorktreeChanges, WrapUp, WriteHandoff,
 };
+
+use leptos::prelude::*;
+
+use crate::Updates;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -337,12 +341,45 @@ pub fn changes_cache_stats() -> (usize, usize) {
 }
 
 /// The configured repositories.
-pub async fn repos() -> Result<Vec<String>> {
+async fn repos() -> Result<Vec<String>> {
     check(Request::get("/api/repos").send().await)
         .await?
         .json()
         .await
         .map_err(|e| e.to_string())
+}
+
+/// The configured repositories, refetched when one is added or removed.
+pub fn repos_resource() -> LocalResource<Result<Vec<String>>> {
+    let updates = expect_context::<Updates>();
+    LocalResource::new(move || {
+        updates.repos.track();
+        repos()
+    })
+}
+
+/// The saved list of repositories, also those whose clone can't be used.
+pub async fn clones() -> Result<Vec<CloneInfo>> {
+    check(Request::get("/api/clones").send().await)
+        .await?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Adds the clone at `spec`, a `PATH[:REMOTE]` on the server.
+pub async fn add_clone(spec: String) -> Result<()> {
+    let req = Request::post("/api/clones")
+        .json(&NewClone { spec })
+        .map_err(|e| e.to_string())?;
+    check(req.send().await).await.map(|_| ())
+}
+
+/// Takes `owner/name` off the list.
+pub async fn remove_clone(repo: &str) -> Result<()> {
+    check(Request::delete(&format!("/api/clones/{repo}")).send().await)
+        .await
+        .map(|_| ())
 }
 
 /// Whether the server transcribes dictation.

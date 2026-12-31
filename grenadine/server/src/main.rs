@@ -103,11 +103,12 @@ fn reap_children() {
 }
 
 /// Replaces this process with the new version, run with the same
-/// arguments. If that fails, it runs this version again instead, which
-/// shows the failure and puts the clone back.
+/// arguments except the repositories, which are saved. If that fails, it
+/// runs this version again instead, which shows the failure and puts the
+/// clone back.
 fn exec(restart: &Restart) -> Result<()> {
     let binary = &restart.binary;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args = grenadine_server::restart_args(std::env::args_os().skip(1));
     let error = std::process::Command::new(binary).args(&args).exec();
     let error = format!("can't run {}: {error}", binary.display());
     eprintln!("{error}; going on with the version that ran");

@@ -3,9 +3,10 @@
 //! which commands prompts don't suggest live in the browser's local
 //! storage, so they carry over between sessions on the same machine.
 //! Whether pushes onto a session's PR ask first is kept on the server,
-//! which asks, so it holds with no page open and on every machine.
+//! which asks, so it holds with no page open and on every machine. So is
+//! the list of repositories.
 
-use grenadine_core::api::{ApprovePrPushes, GlobalSettings as ServerSettings};
+use grenadine_core::api::{ApprovePrPushes, CloneInfo, GlobalSettings as ServerSettings};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -146,9 +147,131 @@ fn Dialog(open: RwSignal<bool>) -> impl IntoView {
                         </p>
                         <PrPushesField />
                     </fieldset>
+                    <Repositories />
                 </div>
             </div>
         </dialog>
+    }
+}
+
+/// What to confirm before `clone` is taken off the list.
+fn remove_text(clone: &CloneInfo) -> String {
+    let mut text = format!(
+        "Remove {}? Its clone on disk stays, and adding it again brings everything back.",
+        clone.repo
+    );
+    if clone.sessions > 0 {
+        let (sessions, they) = match clone.sessions {
+            1 => ("1 session".to_owned(), "it"),
+            n => (format!("{n} sessions"), "they"),
+        };
+        text.push_str(&format!(
+            "\n\nIt has {sessions}. Until you add the repository again, {they} can't land work \
+             or be deleted."
+        ));
+    }
+    text
+}
+
+/// The server's list of repositories. Adding and removing apply at once.
+#[component]
+fn Repositories() -> impl IntoView {
+    let updates = expect_context::<Updates>();
+    let clones = LocalResource::new(move || {
+        updates.repos.track();
+        // For the number of sessions.
+        updates.agents.track();
+        api::clones()
+    });
+    let spec = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    // Whether a change is on its way.
+    let busy = RwSignal::new(false);
+    let add = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match api::add_clone(spec.get_untracked()).await {
+                Ok(()) => spec.set(String::new()),
+                Err(e) => error.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+    let remove = move |clone: &CloneInfo| {
+        if !window()
+            .confirm_with_message(&remove_text(clone))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let repo = clone.repo.clone();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            if let Err(e) = api::remove_clone(&repo).await {
+                error.set(Some(e));
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <section class="settings-repos" aria-label="Repositories">
+            <h3>"Repositories"</h3>
+            {move || match clones.get() {
+                None => view! { <p class="muted">"Loading…"</p> }.into_any(),
+                Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
+                Some(Ok(list)) => view! {
+                    <ul>
+                        {list.into_iter().map(|clone| {
+                            let label = format!("Remove {}", clone.repo);
+                            let mut path = clone.path.clone();
+                            if clone.remote != "origin" {
+                                path = format!("{path}:{}", clone.remote);
+                            }
+                            view! {
+                                <li>
+                                    <div class="settings-repo">
+                                        <span>{clone.repo.clone()}</span>
+                                        <span class="hint muted">{path}</span>
+                                        {clone.error.clone().map(|e| view! { <span class="error">{e}</span> })}
+                                    </div>
+                                    <button
+                                        aria-label=label
+                                        disabled=move || busy.get()
+                                        on:click=move |_| remove(&clone)
+                                    >"Remove"</button>
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }.into_any(),
+            }}
+            {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
+            <form on:submit=add>
+                <input
+                    type="text"
+                    aria-label="Path of a clone"
+                    placeholder="Path of a clone, e.g. ~/repos/project"
+                    spellcheck="false"
+                    autocapitalize="off"
+                    prop:value=move || spec.get()
+                    on:input=move |ev| spec.set(event_target_value(&ev))
+                />
+                <button
+                    type="submit"
+                    disabled=move || busy.get() || spec.with(|s| s.trim().is_empty())
+                >"Add"</button>
+            </form>
+            <p class="hint muted">
+                "A local clone on the server's machine. Its remote origin says which GitHub \
+                 repository it is; add :NAME to the path to use another remote."
+            </p>
+        </section>
     }
 }
 
@@ -218,5 +341,24 @@ fn PrPushesField() -> impl IntoView {
             (Some(e), _) | (None, Some(Err(e))) => Some(view! { <p class="error">{e}</p> }),
             _ => None,
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_mentions_the_sessions() {
+        let clone = |sessions| CloneInfo {
+            repo: "o/n".into(),
+            path: "/n".into(),
+            remote: "origin".into(),
+            error: None,
+            sessions,
+        };
+        assert!(!remove_text(&clone(0)).contains("session"));
+        assert!(remove_text(&clone(1)).contains("It has 1 session. "));
+        assert!(remove_text(&clone(3)).contains("It has 3 sessions. "));
     }
 }

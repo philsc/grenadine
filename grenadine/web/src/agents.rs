@@ -568,7 +568,7 @@ pub fn Sidebar(
     /// The page shown, to highlight its session.
     route: Signal<Route>,
 ) -> impl IntoView {
-    let repos = LocalResource::new(api::repos);
+    let repos = api::repos_resource();
     let all = sessions();
     // Reviews have a tab of their own.
     let sessions = Memo::new(move |_| {
@@ -756,7 +756,7 @@ pub fn CleanupView() -> impl IntoView {
     let updates = expect_context::<Updates>();
     let listed = sessions();
     let cleanup = cleanup_resource();
-    let repos = LocalResource::new(api::repos);
+    let repos = api::repos_resource();
     let picked = RwSignal::new(Vec::<i64>::new());
     // What items describe is outside any worktree, so the session needs
     // none unless a repository is picked.
@@ -2088,7 +2088,7 @@ pub fn NewSession(
 ) -> impl IntoView {
     let drafts = expect_context::<Drafts>();
     let updates = expect_context::<Updates>();
-    let repos = LocalResource::new(api::repos);
+    let repos = api::repos_resource();
     let listed = sessions();
     let saved = drafts.open(&draft);
     // Drafts saved before they defaulted to `GENERAL` have no repository.

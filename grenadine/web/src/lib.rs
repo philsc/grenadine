@@ -62,6 +62,8 @@ pub struct Updates {
     /// Bumped when the settings kept on the server for every repository
     /// changed.
     pub global_settings: RwSignal<u64>,
+    /// Bumped when a repository was added or removed.
+    pub repos: RwSignal<u64>,
     /// Bumped when the server's update to a newer version went on.
     pub update: RwSignal<u64>,
 }
@@ -225,6 +227,14 @@ fn listen(updates: Updates, url: Signal<String>) {
         Ok(ServerEvent::RepoSettingsChanged(_)) => updates.repo_settings.update(|n| *n += 1),
         Ok(ServerEvent::AutoReviewsChanged) => updates.auto_reviews.update(|n| *n += 1),
         Ok(ServerEvent::GlobalSettingsChanged) => updates.global_settings.update(|n| *n += 1),
+        Ok(ServerEvent::ReposChanged) => {
+            updates.repos.update(|n| *n += 1);
+            // A PR's page may say that its repository isn't configured.
+            updates.pr.update(|(k, n)| {
+                *k = None;
+                *n += 1;
+            });
+        }
         Ok(ServerEvent::UpdateChanged) => updates.update.update(|n| *n += 1),
         Err(_) => {}
     };
@@ -242,6 +252,7 @@ fn listen(updates: Updates, url: Signal<String>) {
         updates.repo_settings.update(|n| *n += 1);
         updates.auto_reviews.update(|n| *n += 1);
         updates.global_settings.update(|n| *n += 1);
+        updates.repos.update(|n| *n += 1);
         updates.update.update(|n| *n += 1);
         refetch_sync(updates, sync_events);
     };
@@ -279,6 +290,7 @@ fn App() -> impl IntoView {
         repo_settings: RwSignal::new(0),
         auto_reviews: RwSignal::new(0),
         global_settings: RwSignal::new(0),
+        repos: RwSignal::new(0),
         update: RwSignal::new(0),
     };
     provide_context(updates);
