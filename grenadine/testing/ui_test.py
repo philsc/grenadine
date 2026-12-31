@@ -901,6 +901,10 @@ if prompt == "swap":
     top = git("log", "-2", "--format=%H").splitlines()
     git("reset", "--hard", "HEAD~2")
     git("cherry-pick", top[0], top[1])
+# `merge main` merges the pushed main's tip in, as the commit "Add main".
+if prompt == "merge main":
+    git("fetch", "--quiet", "origin", "main")
+    git("merge", "--quiet", "-m", "Add main", "FETCH_HEAD")
 # `rebase N` rebases the top N commits onto the pushed main's tip.
 if prompt.startswith("rebase "):
     git("fetch", "--quiet", "origin", "main")
@@ -10171,7 +10175,7 @@ class AgentTest(ServerTestCase):
         a, b = pr("Add stack-a"), pr("Add stack-b")
 
         # A merges while something else lands on main; the agent is asked
-        # to rebase the remaining work onto the trunk's tip.
+        # to merge the trunk's tip in.
         repo.merge(a)
         repo.checkout("main")
         repo.commit("Other work", {"other.txt": "other"})
@@ -10180,14 +10184,14 @@ class AgentTest(ServerTestCase):
         follow_up.press("Enter")
         expect(done).to_have_count(4)
         expect(transcript).to_contain_text(f"#{a.number} merged into main")
-        expect(transcript).to_contain_text("git rebase --onto")
+        expect(transcript).to_contain_text(f"into #{b.number}, the lowest")
         self.assertEqual(b.state, "OPEN")
         self.assertEqual(b.base, a.head)
 
-        follow_up.fill("rebase 1")
+        follow_up.fill("merge main")
         follow_up.press("Enter")
         expect(done).to_have_count(5)
-        follow_up.fill(f"update prs stack-b:{b.number}")
+        follow_up.fill(f"update prs main:{b.number}")
         follow_up.press("Enter")
         expect(done).to_have_count(6)
         # B is retargeted at the trunk; the merged A isn't touched.
@@ -10200,7 +10204,8 @@ class AgentTest(ServerTestCase):
             "--no-commit-header",
             f"refs/heads/{b.base}..refs/heads/{b.head}",
         )
-        self.assertEqual(out.splitlines(), ["Add stack-b"])
+        # main didn't get A's commit here, so it still shows.
+        self.assertEqual(out.splitlines(), ["Add main", "Add stack-b", "Add stack-a"])
         self.assertEqual(a.state, "MERGED")
         self.assertEqual(a.issue_comments, [])
 

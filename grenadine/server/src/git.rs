@@ -404,6 +404,33 @@ impl Repo {
         Ok(commits)
     }
 
+    /// The commits that `head` has and none of `without` has, each after its
+    /// parents.
+    pub fn own_commits(&self, head: &str, without: &[String]) -> Result<Vec<Commit>> {
+        // Plumbing, so the user's log settings don't apply.
+        let mut args = vec![
+            "rev-list",
+            "--no-commit-header",
+            "--topo-order",
+            "--reverse",
+        ];
+        args.extend(["--format=%H%x00%P%x00%B%x00", head, "--not"]);
+        args.extend(without.iter().map(String::as_str));
+        let out = self.git(&args)?;
+        let mut fields = out.split('\0').map(str::trim);
+        let mut commits = Vec::new();
+        while let (Some(sha), Some(parents), Some(message)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            commits.push(Commit {
+                sha: sha.to_owned(),
+                parents: parents.split(' ').map(str::to_owned).collect(),
+                message: message.to_owned(),
+            });
+        }
+        Ok(commits)
+    }
+
     /// The commits in `limit..head` whose patch `upstream` already has an
     /// equivalent of, oldest first.
     pub fn applied_upstream(&self, upstream: &str, head: &str, limit: &str) -> Result<Vec<String>> {
@@ -898,6 +925,26 @@ impl Repo {
         writer.join().unwrap()?;
         child.wait()?;
         Ok(blobs)
+    }
+}
+
+/// A commit and what planning pull requests needs to know of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub message: String,
+}
+
+impl Commit {
+    pub fn is_merge(&self) -> bool {
+        self.parents.len() > 1
+    }
+
+    /// The abbreviated SHA and the subject.
+    pub fn summary(&self) -> String {
+        let subject = self.message.lines().next().unwrap_or_default();
+        format!("{} {subject}", crate::agent::short(&self.sha))
     }
 }
 
