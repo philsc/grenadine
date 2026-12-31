@@ -884,6 +884,15 @@ mod tests {
             assert!(text.contains("#5 merged into main"), "{text}");
             assert!(text.contains(&format!("git merge {main}")), "{text}");
             assert!(!text.contains("git rebase"), "{text}");
+            // The trunk has to be in #6 itself, not only in what's above.
+            s.commit_on(A, &six, "above");
+            let above = s.merge(A, &main);
+            let text = s.open(A, &[(6, &six), (0, &above)]).await.unwrap_err();
+            assert!(
+                format!("{text:#}").contains("into #6, the lowest"),
+                "{text:#}"
+            );
+            run(&s.worktree(A), &["checkout", "-q", "--detach", &six]);
             let top = s.merge(A, &main);
             let work = s.commit_on(A, &top, "work");
             let (opened, _) = s.open(A, &[(6, &top), (0, &work)]).await.unwrap();
@@ -913,6 +922,30 @@ mod tests {
         assert_eq!(opened, [format!("opened {subject} on main")]);
         assert!(!notes.contains(short(&five)), "{notes}");
         assert_eq!(s.tip("new"), top);
+    }
+
+    /// The same after GitHub rebased #6 and that merged too, while the
+    /// worktree still has #6's old commits.
+    #[tokio::test]
+    async fn opens_a_pr_after_a_rebased_one_merged() {
+        let s = Setup::new().await;
+        let six = s.tip("six");
+        s.squash_five();
+        let up = &s.fx.upstream;
+        run(up, &["checkout", "-q", "six"]);
+        run(up, &["rebase", "-q", "--onto", "main", "five"]);
+        run(up, &["checkout", "-q", "main"]);
+        run(up, &["merge", "-q", "--squash", "six"]);
+        run(up, &["commit", "-qm", "Squashed six"]);
+        s.nodes.lock().unwrap().get_mut(&6).unwrap()["state"] = "MERGED".into();
+        let main = s.tip("main");
+        s.fx.clone.fetch_commits(&[main.clone(), s.tip("six")]);
+        let work = s.commit_on(A, &six, "work");
+        let top = s.merge(A, &main);
+        let (opened, notes) = s.open(A, &[(0, &top)]).await.unwrap();
+        let subject = run(&s.worktree(A), &["log", "-1", "--format=%s", &work]);
+        assert_eq!(opened, [format!("opened {subject} on main")]);
+        assert!(!notes.contains(&format!("- {}", short(&six))), "{notes}");
     }
 
     /// Merges among the commits aren't dropped by a rebase onto a checkout

@@ -4040,34 +4040,39 @@ fn push_stack(
         lower = fork;
     }
     let mut rebased = None;
+    let merge_trunk = || {
+        let numbers = merged
+            .iter()
+            .map(|pr| format!("#{}", pr.number))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let place = match open.first() {
+            Some(pr) => format!(
+                " into #{}, the lowest pull request that is still open, with `git merge \
+                 {target}` on top of its commits. Then merge each pull request into the one \
+                 above it, and the top one into any commits above that, so that HEAD has it all",
+                pr.number
+            ),
+            None => format!(
+                " into your commits with `git merge {target}`, so that the lowest new pull \
+                 request has it"
+            ),
+        };
+        Step::Ask {
+            reason: format!("{numbers} merged into {trunk}"),
+            prompt: format!(
+                "Wrap up: merge {target}, {trunk}'s tip,{place}. Don't rebase. {target} has the \
+                 changes of {numbers} already, maybe squashed into one commit, so where a \
+                 conflict is only about those, keep your side with what came later. Check that \
+                 the result still builds and passes the relevant tests, and leave nothing \
+                 uncommitted."
+            ),
+        }
+    };
     if !merged.is_empty() {
         let tip = &target;
         if !repo.is_ancestor(tip, &head) {
-            let numbers = merged
-                .iter()
-                .map(|pr| format!("#{}", pr.number))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let place = match open.first() {
-                Some(pr) => format!(
-                    " into #{}, the lowest pull request that is still open, with `git merge \
-                     {tip}` on top of its commits. Then merge each pull request into the one \
-                     above it, and the top one into any commits above that, so that HEAD has it \
-                     all",
-                    pr.number
-                ),
-                None => format!(" into your commits with `git merge {tip}`"),
-            };
-            return Ok(Step::Ask {
-                reason: format!("{numbers} merged into {trunk}"),
-                prompt: format!(
-                    "Wrap up: merge {tip}, {trunk}'s tip,{place}. Don't rebase. {tip} has the \
-                     changes of {numbers} already, maybe squashed into one commit, so where a \
-                     conflict is only about those, keep your side with what came later. Check \
-                     that the result still builds and passes the relevant tests, and leave \
-                     nothing uncommitted."
-                ),
-            });
+            return Ok(merge_trunk());
         }
         lower = tip.clone();
         rebased = Some(tip.clone());
@@ -4123,10 +4128,13 @@ fn push_stack(
     };
     // Nor are a merged PR's commits the session's to push anymore. HEAD
     // still has them once the trunk was merged in after a squash merge.
-    let landed = merged.iter().filter_map(|pr| {
-        let heads = [heads.get(&pr.number), adopt.known.seen.get(&pr.number)];
-        heads.into_iter().flatten().find(|sha| repo.has_commit(sha))
-    });
+    // GitHub may have rebased the PR before it merged, so HEAD may have
+    // either of its heads.
+    let landed = merged
+        .iter()
+        .flat_map(|pr| [heads.get(&pr.number), adopt.known.seen.get(&pr.number)])
+        .flatten()
+        .filter(|sha| repo.has_commit(sha));
     let without: Vec<String> = [&from, &target]
         .into_iter()
         .chain(landed)
@@ -4201,6 +4209,11 @@ fn push_stack(
         closed,
         specs.as_deref(),
     )?;
+    // The bottom PR goes into the trunk now, so without the trunk's tip it
+    // would show the merged PRs' changes again.
+    if !merged.is_empty() && !repo.is_ancestor(&target, &planned[0].sha) {
+        return Ok(merge_trunk());
+    }
     let leased: Vec<u64> = open
         .iter()
         .filter(|pr| pr.lease.is_some())
