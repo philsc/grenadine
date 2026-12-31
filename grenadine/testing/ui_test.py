@@ -11046,7 +11046,18 @@ class AgentTest(ServerTestCase):
         expect(show).to_have_count(0)
         main = self.page.locator(".agent-page .main")
         main.evaluate("e => e.scrollTo(0, e.scrollHeight)")
-        expect(show).to_be_visible()
+        expect(show).to_have_text("↑ Show question")
+
+        # The arrow points down while the question is further down, as after
+        # scrolling up through a long transcript.
+        self.page.locator(".transcript").evaluate(
+            "e => { e.style.paddingTop = '2000px'; }"
+        )
+        main.evaluate("e => e.scrollTo(0, 0)")
+        expect(show).to_have_text("↓ Show question")
+        show.click()
+        expect(marks.last).to_be_in_viewport()
+        expect(show).to_have_count(0)
 
         # A reply settles the question.
         follow_up.fill("sleep 1")

@@ -3857,7 +3857,8 @@ fn ShowQuestion(
 ) -> impl IntoView {
     let open = open_question(session, events);
     let place = NodeRef::<leptos::html::Div>::new();
-    let away = RwSignal::new(false);
+    // The arrow towards the question, while none of it is in view.
+    let away = RwSignal::new(None::<&'static str>);
     let main = StoredValue::new_local(None::<web_sys::Element>);
     // The marked words of the open question. None if its quotes weren't
     // found in the message.
@@ -3885,13 +3886,20 @@ fn ShowQuestion(
             .flatten()
             .and_then(|p| p.closest(".agent-footer").ok().flatten())
             .map_or(f64::INFINITY, |f| f.get_bounding_client_rect().top());
-        let hidden = !marks.is_empty()
-            && !marks.iter().any(|m| {
-                let r = m.get_bounding_client_rect();
-                r.bottom() > top && r.top() < bottom
-            });
-        if away.try_get_untracked().is_some_and(|a| a != hidden) {
-            away.set(hidden);
+        let in_view = marks.iter().any(|m| {
+            let r = m.get_bounding_client_rect();
+            r.bottom() > top && r.top() < bottom
+        });
+        // The button scrolls to the first mark.
+        let arrow = marks.first().filter(|_| !in_view).map(|m| {
+            if m.get_bounding_client_rect().bottom() <= top {
+                "↑"
+            } else {
+                "↓"
+            }
+        });
+        if away.try_get_untracked().is_some_and(|a| a != arrow) {
+            away.set(arrow);
         }
     };
     let on_scroll = StoredValue::new_local(Closure::<dyn FnMut()>::new(check));
@@ -3943,8 +3951,11 @@ fn ShowQuestion(
     };
     view! {
         <div class="show-question" node_ref=place>
-            <Show when=move || open.get().is_some() && away.get()>
-                <button on:click=show title="Scroll to what the agent asks you">"↑ Show question"</button>
+            <Show when=move || open.get().is_some() && away.get().is_some()>
+                <button on:click=show title="Scroll to what the agent asks you">
+                    {move || away.get()}
+                    " Show question"
+                </button>
             </Show>
         </div>
     }
