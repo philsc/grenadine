@@ -671,6 +671,15 @@ def codex_scenario(tmp: Path) -> dict:
                 ],
             },
             {
+                "match": "wait for a hint",
+                "steps": [
+                    text("Waiting."),
+                    {"wait_steer": True},
+                    text("Got it."),
+                    end,
+                ],
+            },
+            {
                 "steps": [
                     text("On it."),
                     {"started": command("inProgress")},
@@ -6691,6 +6700,22 @@ class AgentTest(ServerTestCase):
         expect(
             self.page.locator(".composer").get_by_label("Permissions")
         ).to_have_value("sandboxed")
+        self.delete_session()
+
+    def test_codex_takes_a_hint(self) -> None:
+        transcript = self.start_codex_session("Auto", "wait for a hint")
+        expect(transcript.locator(".turn-text")).to_have_text(["Waiting."])
+        follow_up = self.page.get_by_label("Follow-up")
+        expect(follow_up).to_have_attribute("placeholder", re.compile("^Steer Codex"))
+        follow_up.fill("use bananas")
+        follow_up.press("Enter")
+        # It went into the running turn, and Codex went on with it.
+        self.codex_saw('"method":"turn/steer"')
+        expect(transcript.locator(".turn-text")).to_have_text(["Waiting.", "Got it."])
+        hint = transcript.locator(".turn-hint")
+        expect(hint).to_have_count(1)
+        expect(hint).to_contain_text("use bananas")
+        expect(transcript.locator(".turn-end")).to_have_count(1)
         self.delete_session()
 
     def test_antigravity_switches_modes_on_its_own(self) -> None:

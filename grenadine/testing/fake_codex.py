@@ -13,6 +13,7 @@ scenario `--scenario` names, a JSON file:
   right after thread/resume is answered.
 - `refuse_steer`: when true, turn/steer fails, as it does once a turn is
   over.
+- `ignore_steer`: when true, turn/steer is never answered.
 - `turns`: what a turn/start does: the first entry whose `mode` (if any) is
   the turn's collaboration mode and whose `match` (if any) is in its input's
   JSON. Its `steps` run in order:
@@ -200,6 +201,8 @@ for line in sys.stdin:
         answer(id, {"turn": {"id": turn, "status": "inProgress"}})
         run_steps()
     elif method == "turn/steer":
+        if scenario.get("ignore_steer"):
+            continue
         if turn is None or scenario.get("refuse_steer"):
             fail(id, "no active turn to steer")
             continue
