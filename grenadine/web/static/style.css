@@ -2050,6 +2050,27 @@ textarea {
 .turn-text p:last-child {
   margin-bottom: 0;
 }
+/* The words that ask the user something: underlined, and filled while the
+   question is open. */
+.turn-text mark.asked {
+  color: inherit;
+  background: none;
+  border-bottom: 1px solid var(--attention-border);
+}
+.turn-text.asks mark.asked {
+  padding: 1px 0;
+  background: var(--attention-bg);
+  border-bottom-width: 2px;
+}
+.show-question {
+  display: flex;
+  justify-content: flex-end;
+}
+.show-question button {
+  margin: 6px 0;
+  color: var(--attention-fg);
+  border-color: var(--attention-border);
+}
 .turn-text.streaming {
   white-space: pre-wrap;
 }

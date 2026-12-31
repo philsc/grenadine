@@ -612,8 +612,11 @@ if "--json-schema" in args:
     elif "stale" in schema["properties"]:
         output = {"stale": []}
     elif "needs_input" in schema["properties"]:
-        # Only `ask me`'s answer asks the user for something.
-        output = {"needs_input": request.rstrip().endswith("Which one should I take?")}
+        # Only the answers to `ask me` and `ask me at length` ask the user
+        # for something.
+        question = "Which **one** should I take?"
+        asks = question in request
+        output = {"needs_input": asks, "questions": [question] if asks else []}
     elif "prompt" in schema["properties"]:
         # A handoff written for the user from a session's transcript.
         asked = request.split("# What the new session should do\n\n", 1)[1]
@@ -912,8 +915,12 @@ if review and "Quiet" not in review[1] and "Retried" not in review[1]:
     )
     urllib.request.urlopen(request).close()
 # `ask me` ends the turn with a question for the user.
-if prompt == "ask me":
-    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "There are two ways.\n\nWhich one should I take?"}]}})
+# `ask me at length` goes on for a few screens after it.
+if prompt in ("ask me", "ask me at length"):
+    text = "There are two ways.\n\nWhich **one** should I take?"
+    if prompt == "ask me at length":
+        text += "".join(f"\n\nBackground {i}." for i in range(80))
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
 # `sleep N` stalls the turn for N seconds, holding the session running.
 if prompt.startswith("sleep "):
     time.sleep(float(prompt.removeprefix("sleep ")))
@@ -9570,6 +9577,44 @@ class AgentTest(ServerTestCase):
             )
             time.sleep(0.1)
 
+    def test_pr_agents_panel_shows_the_question_below_its_header(self) -> None:
+        self.start_pr_session("ask me at length")
+
+        panel = self.pr_page()
+        panel.locator(".pr-agents-toggle").click()
+        mark = panel.locator(".transcript mark.asked").first
+        show = panel.get_by_role("button", name="Show question")
+        expect(show).to_be_visible(timeout=30_000)
+        # As tall as a title that wraps over a few lines makes it.
+        header = panel.locator(".agent-header.compact")
+        header.evaluate("e => { e.style.height = '120px'; }")
+
+        def below_header() -> float:
+            """How far the question's top is below the header's bottom."""
+            question, covering = mark.bounding_box(), header.bounding_box()
+            assert question is not None and covering is not None
+            return question["y"] - covering["y"] - covering["height"]
+
+        # The sticky header doesn't cover the question that the button
+        # scrolls to.
+        show.click()
+        expect(show).to_have_count(0)
+        self.assertGreaterEqual(below_header(), 0)
+
+        # A question that's partly in view needs no button, but one that's
+        # wholly under the header does.
+        main = panel.locator(".agent-page .main")
+        box = mark.bounding_box()
+        assert box is not None
+        main.evaluate(
+            "(e, by) => e.scrollBy(0, by)", below_header() + box["height"] / 2
+        )
+        self.page.wait_for_timeout(500)
+        self.assertLess(below_header(), 0)
+        expect(show).to_have_count(0)
+        main.evaluate("(e, by) => e.scrollBy(0, by)", box["height"])
+        expect(show).to_be_visible()
+
     def test_wrap_up(self) -> None:
         # The server's clone has main checked out, which the work lands on.
         clone = self.clones[self.OTHER_REPO]
@@ -10960,6 +11005,68 @@ class AgentTest(ServerTestCase):
         expect(count).to_have_text(str(base + 1), timeout=30_000)
         self.delete_session()
         expect_tab_count(count, base)
+
+    def test_question_is_highlighted(self) -> None:
+        self.page.goto(self.url + "#/agents")
+        self.page.get_by_label("Permissions").select_option(label="Auto")
+        self.page.get_by_label("Prompt").fill("ask me")
+        self.page.get_by_role("button", name="Start").click()
+
+        # The question is marked where the agent asked it, whatever its
+        # markup, and nothing else is.
+        messages = self.page.locator(".transcript .turn-text")
+        asking = self.page.locator(".transcript .turn-text.asks")
+        marks = self.page.locator(".transcript mark.asked")
+        question = ["Which ", "one", " should I take?"]
+        expect(asking.locator("mark.asked")).to_have_text(question, timeout=30_000)
+        show = self.page.get_by_role("button", name="Show question")
+        expect(show).to_have_count(0)
+
+        # Once the user is done with it, it's no longer open but still
+        # marked, also after a reload.
+        header = self.page.locator(".agent-header")
+        header.get_by_role("button", name="Mark as done").click()
+        expect(asking).to_have_count(0)
+        expect(marks).to_have_text(question)
+        self.page.reload()
+        expect(marks).to_have_text(question)
+        expect(asking).to_have_count(0)
+
+        # A question that the rest of its message pushes out of view is a
+        # click away.
+        follow_up = self.page.get_by_label("Follow-up")
+        follow_up.fill("ask me at length")
+        follow_up.press("Enter")
+        expect(show).to_be_visible(timeout=30_000)
+        expect(asking).to_have_count(1)
+        expect(marks).to_have_text(question * 2)
+        expect(marks.last).not_to_be_in_viewport()
+        show.click()
+        expect(marks.last).to_be_in_viewport()
+        expect(show).to_have_count(0)
+        main = self.page.locator(".agent-page .main")
+        main.evaluate("e => e.scrollTo(0, e.scrollHeight)")
+        expect(show).to_have_text("↑ Show question")
+
+        # The arrow points down while the question is further down, as after
+        # scrolling up through a long transcript.
+        self.page.locator(".transcript").evaluate(
+            "e => { e.style.paddingTop = '2000px'; }"
+        )
+        main.evaluate("e => e.scrollTo(0, 0)")
+        expect(show).to_have_text("↓ Show question")
+        show.click()
+        expect(marks.last).to_be_in_viewport()
+        expect(show).to_have_count(0)
+
+        # A reply settles the question.
+        follow_up.fill("sleep 1")
+        follow_up.press("Enter")
+        expect(asking).to_have_count(0)
+        expect(show).to_have_count(0)
+        expect(messages.last).to_be_attached()
+        expect(marks).to_have_text(question * 2)
+        self.delete_session()
 
 
 class AgentMergeTest(ServerTestCase):

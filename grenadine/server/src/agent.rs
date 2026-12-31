@@ -569,7 +569,7 @@ struct PendingRequest {
 
 /// What only exists while the server runs: the event channel open pages
 /// listen to, queued prompts and the pending permission requests.
-struct Live {
+pub struct Live {
     events: broadcast::Sender<AgentEvent>,
     /// Authenticates the session's MCP endpoint.
     secret: String,
@@ -1268,10 +1268,11 @@ impl Agents {
 
     /// Runs `f` if nothing has settled what the session's agent last
     /// asked since `asks` was read and no turn is running or queued,
-    /// before any turn can start.
-    pub fn if_unsettled<T>(&self, id: &str, asks: u64, f: impl FnOnce() -> T) -> Option<T> {
+    /// before any turn can start. `f` holds the live lock, so it can only
+    /// emit events with `emit_live`.
+    pub fn if_unsettled<T>(&self, id: &str, asks: u64, f: impl FnOnce(&Live) -> T) -> Option<T> {
         self.with_existing_live(id, |l| {
-            (l.asks == asks && !l.running && l.queue.is_empty()).then(f)
+            (l.asks == asks && !l.running && l.queue.is_empty()).then(|| f(l))
         })
         .flatten()
     }
@@ -1387,6 +1388,12 @@ impl Agents {
 pub fn emit(state: &State, id: &str, kind: AgentEventKind) -> Result<()> {
     let mut live = state.agents.live.lock().unwrap();
     let live = live.entry(id.to_owned()).or_insert_with(Live::new);
+    emit_live(state, id, live, kind)
+}
+
+/// `emit` for a caller that holds the live lock, `live` being the
+/// session's.
+pub fn emit_live(state: &State, id: &str, live: &Live, kind: AgentEventKind) -> Result<()> {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);

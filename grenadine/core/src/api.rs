@@ -2546,6 +2546,14 @@ pub enum AgentEventKind {
     /// with this mode, unless the user picks another one after it or it's
     /// one that `AgentBackend::only_user_picks`.
     ModeChanged(PermissionMode),
+    /// The agent's message asks the user something, as the check for it
+    /// found once the turn was done.
+    Asks {
+        /// The `seq` of the `Text` that asks.
+        text: u64,
+        /// The words that ask, as the message has them.
+        quotes: Vec<String>,
+    },
     /// What becomes of a prompt sent now changed. Never stored; a page
     /// gets the current state when it connects.
     FollowUps(FollowUps),
