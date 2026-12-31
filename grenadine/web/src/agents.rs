@@ -2858,6 +2858,7 @@ fn summary_title(input: &serde_json::Value, summary: &str) -> Option<String> {
 fn tool_summary(name: &str, input: &serde_json::Value, worktree: Option<&str>) -> String {
     let field = match name {
         "Bash" => "command",
+        "Write to command" => "stdin",
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "file_path",
         "Grep" | "Glob" | "find_file_by_name" => {
             let pattern = input["query"]
@@ -6863,6 +6864,8 @@ mod tests {
         assert_eq!(tool_summary("Bash", &input, None), "cd /w/t && ls");
         let input = serde_json::json!({"command": "cd /w/t/sub && ls\nmore"});
         assert_eq!(tool_summary("Bash", &input, Some("/w/t")), "cd sub && ls");
+        let input = serde_json::json!({"command": "python3 -i", "stdin": "print(1)\n"});
+        assert_eq!(tool_summary("Write to command", &input, None), "print(1)");
         let input = serde_json::json!({"file_path": "/w/a.rs"});
         assert_eq!(tool_summary("Edit", &input, None), "/w/a.rs");
         assert_eq!(tool_summary("mcp__x__y", &input, None), "");

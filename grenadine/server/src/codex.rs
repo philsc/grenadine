@@ -102,6 +102,9 @@ const NAME: &str = "codex";
 /// The transcript's name for the tool that runs a command.
 const EXEC: &str = "Bash";
 
+/// The transcript's name for the tool that types into a running command.
+const STDIN: &str = "Write to command";
+
 /// The transcript's name for the tool that presents a plan.
 const PLAN: &str = "ExitPlanMode";
 
@@ -271,7 +274,8 @@ fn mode_params(mode: &PermissionMode, git_dirs: &[PathBuf]) -> Value {
         // The user sees every command before it runs, except the ones
         // their Codex rules allow. Codex doesn't offer to leave the sandbox
         // for the network here, so a command that needs it, like `gh`,
-        // would fail even though it was allowed.
+        // would fail even though it was allowed. `session_config` keeps
+        // the agent from typing more into a command that runs.
         _ => ("untrusted", "user", workspace(true)),
     };
     json!({
@@ -301,7 +305,13 @@ const NO_NETWORK_NOTE: &str = "Your commands run in a sandbox without network ac
 /// trusts it by itself if their config sets a writable sandbox. The entry
 /// is for the worktree, not the clone, since the most specific one counts.
 /// It has to be the path without symlinks, which Codex looks up first.
-fn session_config(url: &str, worktree: &Path) -> Value {
+///
+/// Where the user is to see every command, no command gets a terminal.
+/// Codex doesn't ask before it types into one that runs in the sandbox, so
+/// allowing a shell or a REPL would allow anything. Without a terminal, a
+/// command's stdin is closed. That goes for plan mode too, since the thread
+/// keeps this config when a plan's approval picks another mode.
+fn session_config(url: &str, worktree: &Path, mode: &PermissionMode) -> Value {
     let worktree = worktree
         .canonicalize()
         .unwrap_or_else(|_| worktree.to_owned());
@@ -314,14 +324,18 @@ fn session_config(url: &str, worktree: &Path) -> Value {
             )
         })
         .collect();
-    json!({
+    let mut config = json!({
         "mcp_servers": {"grenadine": {
             "url": url,
             "tool_timeout_sec": TOOL_TIMEOUT,
             "tools": tools,
         }},
         "projects": {worktree.to_string_lossy(): {"trust_level": "untrusted"}},
-    })
+    });
+    if !matches!(mode.as_str(), "auto" | "sandboxed") {
+        config["features"] = json!({"unified_exec_tty": false});
+    }
+    config
 }
 
 /// The prefix of grenadine's MCP tools in the transcript.
@@ -536,6 +550,9 @@ struct Item {
     running: bool,
     /// Whether the user has been asked about it.
     asked: bool,
+    /// Whether Codex asks before it types into this command, as it does for
+    /// one outside the sandbox. The cards show the text then.
+    asks_stdin: bool,
 }
 
 /// How many tokens a thread has used.
@@ -594,6 +611,7 @@ impl Updates {
             "thread/tokenUsage/updated" => return self.usage(thread, own, p),
             "item/started" => return self.started(thread, own, &p["item"]),
             "item/completed" if own => return self.completed(&p["item"]),
+            "item/commandExecution/terminalInteraction" => return self.typed(thread, own, p),
             "item/agentMessage/delta" if own => {
                 let delta = text(&p["delta"]);
                 self.text += &delta;
@@ -661,6 +679,37 @@ impl Updates {
         events_for(&tool_uses(item), (!own).then_some(thread))
     }
 
+    /// What the agent typed into a running command, which no item has.
+    fn typed(&self, thread: &str, own: bool, p: &Value) -> Vec<AgentEventKind> {
+        let stdin = p["stdin"].as_str().unwrap_or_default();
+        // Without a text, the agent only waits for more output.
+        if stdin.is_empty() {
+            return Vec::new();
+        }
+        let command = {
+            let tools = self.tools.lock().unwrap();
+            let item = p["itemId"].as_str().and_then(|id| tools.get(id));
+            if item.is_some_and(|i| i.asks_stdin) {
+                return Vec::new();
+            }
+            item.map(|i| i.uses[0].input["command"].clone())
+        };
+        let input = json!({"command": command, "stdin": stdin});
+        let tool = ToolUse::new(&approval_id("stdin"), STDIN, input);
+        let mut events = events_for(std::slice::from_ref(&tool), (!own).then_some(thread));
+        if own {
+            // What the command prints is in its own result.
+            events.push(AgentEventKind::ToolResult {
+                id: tool.id,
+                content: String::new(),
+                is_error: false,
+                patch: Vec::new(),
+                images: Vec::new(),
+            });
+        }
+        events
+    }
+
     /// Remembers a tool's item as running.
     fn remember(&mut self, item: &Value) {
         let uses = tool_uses(item);
@@ -671,6 +720,7 @@ impl Updates {
                     uses,
                     running: true,
                     asked: false,
+                    asks_stdin: false,
                 },
             );
         }
@@ -989,6 +1039,12 @@ impl Asker {
             let tools = self.tools.lock().unwrap();
             Some(tools.get(item)?.uses.first()?.input.clone())
         });
+        if name == STDIN
+            && let Some(item) = text("itemId")
+            && let Some(item) = self.tools.lock().unwrap().get_mut(item)
+        {
+            item.asks_stdin = true;
+        }
         let leaves = self.may_leave_sandbox && name == EXEC;
         if let Some(d) = command_description(p, &self.worktree, leaves) {
             input["description"] = d.into();
@@ -1104,7 +1160,7 @@ fn command_input(p: &Value, known: impl Fn(&str) -> Option<Value>) -> (&'static 
     };
     match p["kind"].as_str() {
         // It types into a command that already runs.
-        Some("writeStdin") => ("Write to command", input),
+        Some("writeStdin") => (STDIN, input),
         _ => (EXEC, input),
     }
 }
@@ -1246,7 +1302,7 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
     let resumed = state.db.backend_session(id)?;
     let mut params = json!({
         "cwd": session.worktree,
-        "config": session_config(t.mcp_url, worktree),
+        "config": session_config(t.mcp_url, worktree, t.mode),
     });
     if let Some(model) = model {
         params["model"] = model.into();
@@ -2395,6 +2451,73 @@ mod tests {
             command_description(&p, worktree, true).as_deref(),
             Some("May run outside the sandbox.")
         );
+    }
+
+    /// What the agent types into a running command is in the transcript,
+    /// once: on the card if Codex asks, or else as a tool use of its own.
+    #[tokio::test]
+    async fn typed_input_is_shown() {
+        let typed = |item: &str, stdin: &str| {
+            json!({
+                "notify": "item/commandExecution/terminalInteraction",
+                "params": {"itemId": item, "processId": "1", "stdin": stdin},
+            })
+        };
+        let scenario = json!({"turns": [{"steps": [
+            {"started": command("in", "python3 -i", "inProgress", Value::Null)},
+            typed("in", "print(1)\n"),
+            typed("in", ""),
+            {"started": command("out", "bash", "inProgress", Value::Null)},
+            {"request": "item/commandExecution/requestApproval", "params": {
+                "kind": "writeStdin",
+                "itemId": "out",
+                "approvalId": "call",
+                "command": "write_stdin --session-id 1 \"ls\n\"",
+            }},
+            typed("out", "ls\n"),
+            {"end": "completed"},
+        ]}]});
+        let f = Fixture::start(scenario, "sandboxed", "hi").await;
+        let asked = f.answer(1, allow()).await;
+        assert_eq!((asked.0.as_str(), asked.1.as_str()), ("call", STDIN));
+        f.turns(1).await;
+        let events = f.events();
+        let shown: Vec<(&String, Value)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEventKind::ToolUse {
+                    id, name, input, ..
+                } if name == STDIN => Some((id, serde_json::from_str(input).unwrap())),
+                _ => None,
+            })
+            .collect();
+        let [(id, input)] = &shown[..] else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(
+            *input,
+            json!({"command": "python3 -i", "stdin": "print(1)\n"})
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEventKind::ToolResult { id: result, .. } if result == *id
+        )));
+    }
+
+    /// Where the user is to see every command, no command gets a terminal
+    /// that the agent could type more into. A plan can go on in that mode.
+    #[test]
+    fn terminals_need_a_sandboxed_mode() {
+        for (mode, tty) in [
+            ("ask", Value::Bool(false)),
+            ("plan", Value::Bool(false)),
+            ("sandboxed", Value::Null),
+            ("auto", Value::Null),
+        ] {
+            let mode = PermissionMode::new(mode);
+            let config = session_config("http://mcp", Path::new("/w"), &mode);
+            assert_eq!(config["features"]["unified_exec_tty"], tty, "{mode:?}");
+        }
     }
 
     /// An MCP tool's approval comes as a form that doesn't name the call;
