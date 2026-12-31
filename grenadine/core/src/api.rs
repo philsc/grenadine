@@ -1859,7 +1859,9 @@ impl AgentBackend {
                 ("plan", "Plan first"),
             ],
             // Codex runs commands in a sandbox that can write only the
-            // worktree, its shared `.git` and temporary files.
+            // worktree, its shared `.git` and temporary files. In every mode,
+            // commands that the user's own Codex rules allow run without
+            // asking and outside the sandbox.
             AgentBackend::Codex => &[
                 // Ask before every edit and command.
                 ("ask", "Ask for everything"),

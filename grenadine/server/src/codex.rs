@@ -87,7 +87,12 @@ impl Backend for Codex {
         job: &'a JobSpec<'a>,
         cwd: &'a Path,
     ) -> BoxFuture<'a, Result<Value>> {
-        structured(&self.config.exe, self.job_model(job.kind), job, cwd).boxed()
+        async move {
+            let home = user_home();
+            let model = self.job_model(job.kind);
+            structured(&self.config.exe, home.as_deref(), model, job, cwd).await
+        }
+        .boxed()
     }
 }
 
@@ -149,6 +154,12 @@ async fn initialize(
     Ok(())
 }
 
+/// Whether Codex has the sign-in it needs.
+async fn signed_in(rpc: &mut Rpc) -> Result<bool> {
+    let account = rpc.call("account/read", json!({})).await?;
+    Ok(account["requiresOpenaiAuth"] != true || !account["account"].is_null())
+}
+
 /// The models Codex offers, each at every effort of `EFFORTS` it supports.
 /// Fails when the user isn't signed in, since no turn would work.
 async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
@@ -160,8 +171,7 @@ async fn list_models(exe: &Path) -> Result<Vec<AgentModelInfo>> {
     let mut rpc = Rpc::spawn(cmd, NAME).with_context(|| format!("running {}", exe.display()))?;
     let listed = tokio::time::timeout(LIST_TIMEOUT, async {
         initialize(&mut rpc, |_, _| Ok(())).await?;
-        let account = rpc.call("account/read", json!({})).await?;
-        if account["requiresOpenaiAuth"] == true && account["account"].is_null() {
+        if !signed_in(&mut rpc).await? {
             bail!("codex isn't signed in; run `codex login`");
         }
         let mut models = Vec::new();
@@ -235,6 +245,11 @@ fn parse_models(page: &Value) -> Vec<AgentModelInfo> {
 /// worktrees' `HEAD` and index. Codex keeps them read-only on its own, but
 /// then every commit would have to leave the sandbox, which runs it with no
 /// restrictions at all.
+///
+/// In every mode, a command that an `allow` rule of the user's own Codex
+/// rules matches runs without asking and outside the sandbox. That's
+/// intended: the user chose those commands, and `codex` itself does the
+/// same.
 fn mode_params(mode: &PermissionMode, git_dirs: &[PathBuf]) -> Value {
     let workspace = |network: bool| {
         json!({
@@ -253,9 +268,10 @@ fn mode_params(mode: &PermissionMode, git_dirs: &[PathBuf]) -> Value {
             "user",
             json!({"type": "readOnly", "networkAccess": false}),
         ),
-        // The user sees every command before it runs. Codex doesn't offer
-        // to leave the sandbox for the network here, so a command that
-        // needs it, like `gh`, would fail even though it was allowed.
+        // The user sees every command before it runs, except the ones
+        // their Codex rules allow. Codex doesn't offer to leave the sandbox
+        // for the network here, so a command that needs it, like `gh`,
+        // would fail even though it was allowed.
         _ => ("untrusted", "user", workspace(true)),
     };
     json!({
@@ -812,6 +828,8 @@ struct TurnCtx<'a, 'b> {
     session: &'b AgentSession,
     sink: &'b mut TurnSink<'a>,
     updates: Updates,
+    /// The mode the app-server's turn runs in.
+    mode: PermissionMode,
     /// The tasks that answer the app-server's requests, and the one that
     /// stops the turn when the server shuts down; they end with the turn.
     tasks: JoinSet<()>,
@@ -863,6 +881,8 @@ impl TurnCtx<'_, '_> {
             id: self.session.id.clone(),
             link,
             tools: self.updates.tools.clone(),
+            worktree: PathBuf::from(&self.session.worktree),
+            may_leave_sandbox: mode_params(&self.mode, &[])["approvalPolicy"] == "on-request",
         };
         match r.method.as_str() {
             "item/commandExecution/requestApproval" => {
@@ -895,6 +915,11 @@ struct Asker {
     id: String,
     link: Arc<Link>,
     tools: Tools,
+    worktree: PathBuf,
+    /// Whether a command that asks may be asking to leave the sandbox. In
+    /// the other modes every command asks, and Codex's reason says when
+    /// it's about the sandbox.
+    may_leave_sandbox: bool,
 }
 
 impl Asker {
@@ -949,8 +974,9 @@ impl Asker {
             let tools = self.tools.lock().unwrap();
             Some(tools.get(item)?.uses.first()?.input.clone())
         });
-        if let Some(reason) = text("reason") {
-            input["description"] = reason.into();
+        let leaves = self.may_leave_sandbox && name == EXEC;
+        if let Some(d) = command_description(p, &self.worktree, leaves) {
+            input["description"] = d.into();
         }
         let decision = self.ask(&id, name, &input).await;
         self.decide(&r.id, decision);
@@ -1062,6 +1088,28 @@ fn command_input(p: &Value, known: impl Fn(&str) -> Option<Value>) -> (&'static 
     }
 }
 
+/// What the card says about a command besides the command: where it runs,
+/// unless that's the worktree, whether it may leave the sandbox, and
+/// Codex's reason for asking. The reason is last, since the agent writes it
+/// and could bury the rest.
+fn command_description(p: &Value, worktree: &Path, may_leave_sandbox: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cwd) = p["cwd"].as_str()
+        && Path::new(cwd) != worktree
+    {
+        parts.push(format!("Runs in {cwd}."));
+    }
+    // Codex also asks about dangerous commands like `rm -rf`, which stay in
+    // the sandbox, and its request doesn't say which of the two it is.
+    if may_leave_sandbox {
+        parts.push("May run outside the sandbox.".to_owned());
+    }
+    if let Some(reason) = p["reason"].as_str().filter(|r| !r.is_empty()) {
+        parts.push(reason.to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// The input of the transcript's question card for Codex's `questions`.
 fn question_input(questions: &Value) -> Value {
     let questions: Vec<_> = questions
@@ -1113,6 +1161,7 @@ async fn turn(
             session,
             sink: &mut sink,
             updates: Updates::default(),
+            mode: t.mode.clone(),
             tasks: JoinSet::new(),
             link: None,
         };
@@ -1232,6 +1281,7 @@ async fn run_turn(rpc: &mut Rpc, t: &Turn<'_>, ctx: &mut TurnCtx<'_, '_>) -> Res
         if stopped() {
             return Ok(Ended::Interrupted);
         }
+        ctx.mode = mode.clone();
         let mut params = mode_params(&mode, &git_dirs);
         params["threadId"] = thread.as_str().into();
         params["input"] = input.into();
@@ -1399,12 +1449,46 @@ fn without_nulls(value: Value) -> Value {
     }
 }
 
+/// Where Codex keeps the user's sign-in, settings and threads.
+fn user_home() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    set("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(Path::new(&set("HOME")?).join(".codex")))
+}
+
+/// A `CODEX_HOME` for a background job, with nothing but the sign-in of the
+/// `user`'s own. The rules there can allow commands without asking and
+/// outside the sandbox, and the config's MCP servers have tools that run
+/// without asking, so `JobRun::request` would never see either. The
+/// app-server has no option to leave them out. A clone's own rules and
+/// config don't load either, since no project is trusted here.
+fn job_home(user: Option<&Path>) -> Result<tempfile::TempDir> {
+    let home = crate::agent::private_dir()?;
+    // Codex writes a refreshed sign-in through the link. A copy would keep
+    // it from the user's, whose old one is no longer valid then.
+    if let Some(auth) = user.map(|u| u.join("auth.json")).filter(|a| a.exists()) {
+        std::os::unix::fs::symlink(std::path::absolute(auth)?, home.path().join("auth.json"))?;
+    }
+    Ok(home)
+}
+
 /// Runs `job` on `model` in `cwd`, as a thread that isn't kept, and returns
-/// its answer. Codex doesn't say what a job costs, only its tokens, so just
-/// the timeout bounds it.
-async fn structured(exe: &Path, model: &str, job: &JobSpec<'_>, cwd: &Path) -> Result<Value> {
+/// its answer. It uses the sign-in in `user_home`, but none of the settings
+/// there. Codex doesn't say what a job costs, only its tokens, so just the
+/// timeout bounds it.
+async fn structured(
+    exe: &Path,
+    user_home: Option<&Path>,
+    model: &str,
+    job: &JobSpec<'_>,
+    cwd: &Path,
+) -> Result<Value> {
+    let home = job_home(user_home).context("can't create a CODEX_HOME for the job")?;
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("app-server").current_dir(cwd);
+    cmd.arg("app-server")
+        .current_dir(cwd)
+        .env("CODEX_HOME", home.path());
     let mut rpc = Rpc::spawn(cmd, NAME).with_context(|| format!("can't run {}", exe.display()))?;
     let result = tokio::time::timeout(job.timeout, run_job(&mut rpc, model, job, cwd))
         .await
@@ -1428,8 +1512,14 @@ async fn structured(exe: &Path, model: &str, job: &JobSpec<'_>, cwd: &Path) -> R
 async fn run_job(rpc: &mut Rpc, model: &str, job: &JobSpec<'_>, cwd: &Path) -> Result<Value> {
     let name = job.kind.name();
     initialize(rpc, |_, _| Ok(())).await?;
+    if !signed_in(rpc).await? {
+        bail!(
+            "the {name} needs a sign-in in auth.json; codex isn't signed in or keeps it elsewhere"
+        );
+    }
     let (model, effort) = split_model(model);
-    // Everything asks, and `answer_job` only allows what the job may do.
+    // Commands ask, unless Codex knows that they only read, and
+    // `JobRun::request` only allows what the job may do.
     let mut params = json!({
         "model": model,
         "cwd": cwd,
@@ -1437,8 +1527,13 @@ async fn run_job(rpc: &mut Rpc, model: &str, job: &JobSpec<'_>, cwd: &Path) -> R
         "approvalPolicy": "untrusted",
         "approvalsReviewer": "user",
         "sandbox": "read-only",
-        // A transcript could talk it into searching for what it says.
-        "config": {"web_search": "disabled"},
+        "config": {
+            // A transcript could talk it into searching for what it says.
+            "web_search": "disabled",
+            // The sign-in alone brings the ChatGPT account's apps, whose
+            // tools don't all ask.
+            "features": {"apps": false, "plugins": false},
+        },
     });
     if job.tools == JobTools::None {
         // Nowhere to run commands.
@@ -1780,7 +1875,7 @@ mod tests {
                 "kind": "command",
                 "itemId": id,
                 "command": format!("/bin/bash -lc '{command}'"),
-                "cwd": "/w",
+                "cwd": null,
                 "availableDecisions": ["accept", "cancel"],
             },
         })
@@ -2212,6 +2307,36 @@ mod tests {
         );
     }
 
+    /// A command's card says where it runs, unless that's the worktree, and
+    /// that it may leave the sandbox, before the agent's reason.
+    #[tokio::test]
+    async fn command_cards_say_where_they_run() {
+        for (mode, expected) in [
+            ("ask", "Runs in /etc. Cleaning up"),
+            (
+                "sandboxed",
+                "Runs in /etc. May run outside the sandbox. Cleaning up",
+            ),
+        ] {
+            let mut ask = ask_command("c1", "rm -rf build");
+            ask["params"]["cwd"] = "/etc".into();
+            ask["params"]["reason"] = "Cleaning up".into();
+            let scenario = json!({"turns": [{"steps": [ask, {"end": "completed"}]}]});
+            let f = Fixture::start(scenario, mode, "hi").await;
+            let asked = f.answer(1, allow()).await;
+            assert_eq!(asked.2["command"], "rm -rf build");
+            assert_eq!(asked.2["description"], expected);
+            f.turns(1).await;
+        }
+        let worktree = Path::new("/w");
+        let p = json!({"cwd": "/w", "reason": null});
+        assert_eq!(command_description(&p, worktree, false), None);
+        assert_eq!(
+            command_description(&p, worktree, true).as_deref(),
+            Some("May run outside the sandbox.")
+        );
+    }
+
     /// An MCP tool's approval comes as a form that doesn't name the call;
     /// the card is the call's. A form without a tool is declined.
     #[tokio::test]
@@ -2476,7 +2601,7 @@ mod tests {
                     {"end": "completed"},
                 ]}]}),
             );
-            let answer = structured(&exe, "luna/low", &job(tools, &schema), dir.path())
+            let answer = structured(&exe, None, "luna/low", &job(tools, &schema), dir.path())
                 .await
                 .unwrap();
             assert_eq!(answer, json!({"ok": true}));
@@ -2488,6 +2613,7 @@ mod tests {
             let thread = sent("thread/start");
             assert_eq!(thread["ephemeral"], true);
             assert_eq!(thread["model"], "luna");
+            assert_eq!(thread["config"]["features"]["apps"], false);
             assert_eq!(
                 thread["environments"].is_null(),
                 tools == JobTools::ReadOnly
@@ -2502,5 +2628,56 @@ mod tests {
                 .collect();
             assert_eq!(decisions, [first, "decline", "decline", "decline"]);
         }
+    }
+
+    /// A job gets the user's sign-in, but not their rules and settings.
+    #[tokio::test]
+    async fn a_job_runs_without_the_users_settings() {
+        let schema = json!({"type": "object", "properties": {}});
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(user.join("rules")).unwrap();
+        for file in ["auth.json", "config.toml", "rules/default.rules"] {
+            std::fs::write(user.join(file), "{}").unwrap();
+        }
+        let fake = fake(
+            dir.path(),
+            json!({"turns": [{"steps": [message("{}"), {"end": "completed"}]}]}),
+        );
+        let seen = dir.path().join("seen");
+        let exe = dir.path().join("codex_in_home");
+        crate::test_util::write_executable(
+            &exe,
+            &format!(
+                "#!/bin/sh\n(ls -A \"$CODEX_HOME\"; readlink \"$CODEX_HOME/auth.json\") > {}\n\
+                 exec {} \"$@\"\n",
+                seen.display(),
+                fake.display()
+            ),
+        );
+        let job = job(JobTools::None, &schema);
+        structured(&exe, Some(&user), "luna/low", &job, dir.path())
+            .await
+            .unwrap();
+        let auth = user.join("auth.json");
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap(),
+            format!("auth.json\n{}\n", auth.display())
+        );
+        // The job's directory goes, not the user's sign-in.
+        assert!(auth.exists());
+    }
+
+    /// A job without a sign-in says so.
+    #[tokio::test]
+    async fn a_job_needs_a_sign_in() {
+        let schema = json!({"type": "object", "properties": {}});
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake(dir.path(), json!({"signed_out": true}));
+        let job = job(JobTools::None, &schema);
+        let e = structured(&exe, None, "luna/low", &job, dir.path())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("auth.json"), "{e:#}");
     }
 }
