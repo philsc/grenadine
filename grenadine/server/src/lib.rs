@@ -13,6 +13,7 @@ mod auto_review;
 mod claude;
 mod claude_update;
 mod cleanup;
+mod codex;
 mod db;
 mod devin;
 mod dictation;
@@ -27,6 +28,7 @@ mod pr_plan;
 mod push_prs;
 mod ratelimit;
 mod reflow;
+mod rpc;
 mod slash_commands;
 mod stack;
 mod summary;
@@ -167,6 +169,22 @@ struct Args {
     /// and the handoffs written from Antigravity sessions' transcripts.
     #[arg(long, default_value = "gemini-4-carbon-medium")]
     antigravity_prune_model: String,
+
+    /// The Codex executable that agent sessions run, through its
+    /// `codex app-server`.
+    #[arg(long, default_value = "codex")]
+    codex: PathBuf,
+
+    /// The model a Codex session's summary and its cleanup scan run on, and
+    /// its reasoning effort.
+    #[arg(long, default_value = "gpt-6-luna/low")]
+    codex_job_model: String,
+
+    /// The model the checks of Codex sessions' cleanup items run on, and the
+    /// handoffs written from Codex sessions' transcripts, and its reasoning
+    /// effort.
+    #[arg(long, default_value = "gpt-6.2-sol/medium")]
+    codex_prune_model: String,
 
     /// The shell that terminals in agent sessions run, as a login shell.
     /// Defaults to the user's login shell.
@@ -381,6 +399,11 @@ pub async fn run(failed: Option<UpdateFailed>) -> Result<Exit> {
             exe: args.antigravity,
             job_model: args.antigravity_job_model,
             prune_model: args.antigravity_prune_model,
+        },
+        codex::CodexConfig {
+            exe: args.codex,
+            job_model: args.codex_job_model,
+            prune_model: args.codex_prune_model,
         },
         worktrees,
         local_url(addr),

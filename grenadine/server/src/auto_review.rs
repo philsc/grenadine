@@ -108,6 +108,7 @@ fn review_mode(backend: AgentBackend) -> PermissionMode {
         AgentBackend::Claude => PermissionMode::new("auto"),
         AgentBackend::Devin => PermissionMode::new("smart"),
         AgentBackend::Antigravity => PermissionMode::new("auto"),
+        AgentBackend::Codex => PermissionMode::new("auto"),
     }
 }
 
@@ -2151,6 +2152,7 @@ sleep 30
                     "claude".into(),
                     "devin".into(),
                     exe,
+                    "codex".into(),
                     dir.path().join("worktrees"),
                 )
             }

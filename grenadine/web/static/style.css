@@ -2285,6 +2285,11 @@ textarea {
 .approval p {
   margin: 0;
 }
+.approval .approval-note {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .approval .ask-times {
   font-size: 11px;
   color: var(--fg-muted);

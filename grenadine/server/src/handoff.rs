@@ -48,14 +48,15 @@ const INTERRUPTED: &str = "the server restarted while the handoff was being writ
 
 /// What the job is asked to do on `backend`.
 fn instructions(backend: AgentBackend) -> String {
-    // Devin and Antigravity keep their sessions where a job can't read
-    // them.
+    // The other backends keep their sessions where a job can't read them.
     let tools = match backend {
         AgentBackend::Claude => {
             "Use tools only to read the full transcript, when the digest is cut short \
              or leaves out what you need."
         }
-        AgentBackend::Devin | AgentBackend::Antigravity => "Work from the digest alone.",
+        AgentBackend::Devin | AgentBackend::Antigravity | AgentBackend::Codex => {
+            "Work from the digest alone."
+        }
     };
     format!(
         "\

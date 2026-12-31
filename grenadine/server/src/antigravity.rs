@@ -17,8 +17,9 @@ use grenadine_core::api::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::acp::{self, Dialect, Notification, Rpc, ToolCall};
+use crate::acp::{self, Dialect, ToolCall};
 use crate::agent::{Backend, Budget, JobKind, JobSpec, ModelList, Turn, TurnSink};
+use crate::rpc::{Notification, Rpc};
 use crate::sync::State;
 
 /// How Antigravity runs: its executable and the models of its background
@@ -480,6 +481,22 @@ impl Dialect for AntigravityDialect {
 /// `worktree`. Returns `None` for normal clones (where `.git` is a
 /// directory), non-git directories, or unreadable gitdir links.
 fn git_common_dir(worktree: &Path) -> Option<PathBuf> {
+    let gitdir = linked_git_dir(worktree)?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(rel) if !rel.trim().is_empty() => gitdir.join(rel.trim()),
+        _ => gitdir,
+    };
+    let common = common.canonicalize().ok()?;
+    let root = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    (!common.starts_with(&root)).then_some(common)
+}
+
+/// The git directory that `worktree`'s `.git` file links to. `None` for
+/// normal clones (where `.git` is a directory), non-git directories, or
+/// unreadable gitdir links.
+fn linked_git_dir(worktree: &Path) -> Option<PathBuf> {
     let dot_git = worktree.join(".git");
     if !std::fs::metadata(&dot_git).ok()?.is_file() {
         return None;
@@ -490,16 +507,17 @@ fn git_common_dir(worktree: &Path) -> Option<PathBuf> {
     if gitdir.is_empty() {
         return None;
     }
-    let gitdir = worktree.join(gitdir);
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(rel) if !rel.trim().is_empty() => gitdir.join(rel.trim()),
-        _ => gitdir,
-    };
-    let common = common.canonicalize().ok()?;
-    let root = worktree
-        .canonicalize()
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    (!common.starts_with(&root)).then_some(common)
+    Some(worktree.join(gitdir))
+}
+
+/// The git directories of a git worktree that sit outside `worktree`: its
+/// shared `.git` and its own one in there. Empty for anything else.
+pub fn linked_git_dirs(worktree: &Path) -> Vec<PathBuf> {
+    let own = linked_git_dir(worktree).and_then(|d| d.canonicalize().ok());
+    match (git_common_dir(worktree), own) {
+        (Some(common), Some(own)) if own != common => vec![common, own],
+        (common, _) => common.into_iter().collect(),
+    }
 }
 
 /// Whether a `write_file` call presents a plan: an artifact that asks

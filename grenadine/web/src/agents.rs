@@ -2858,6 +2858,7 @@ fn summary_title(input: &serde_json::Value, summary: &str) -> Option<String> {
 fn tool_summary(name: &str, input: &serde_json::Value, worktree: Option<&str>) -> String {
     let field = match name {
         "Bash" => "command",
+        "Write to command" => "stdin",
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "file_path",
         "Grep" | "Glob" | "find_file_by_name" => {
             let pattern = input["query"]
@@ -2942,6 +2943,13 @@ fn edit_fragments(
         _ => return None,
     };
     Some((input["file_path"].as_str()?.to_owned(), fragments))
+}
+
+/// What a file tool's `input` says about the change besides its text, e.g.
+/// where the file moves or why the agent asks.
+fn edit_note(input: &serde_json::Value) -> Option<String> {
+    let note = input["description"].as_str()?.trim();
+    (!note.is_empty()).then(|| note.to_owned())
 }
 
 fn pretty(json: &str) -> String {
@@ -5168,6 +5176,7 @@ fn Transcript(
                             let summary = tool_summary(tool_name, &value, Some(&worktree));
                             let title = summary_title(&value, &summary);
                             let diff = edit_fragments(tool_name, &value, &[]);
+                            let note = diff.as_ref().and_then(|_| edit_note(&value));
                             let on_row = {
                                 let tool = tool.clone();
                                 Signal::derive(move || tool_rows.with(|t| t.contains(&tool)))
@@ -5182,6 +5191,7 @@ fn Transcript(
                                     title=title
                                     input=input.clone()
                                     diff=diff
+                                    note=note
                                     options=options.clone()
                                     resolved=resolved
                                     on_row=on_row
@@ -5835,6 +5845,8 @@ fn ApprovalCard(
     input: String,
     /// What a file tool would change, shown instead of `input`.
     diff: Option<(String, Vec<Fragment>)>,
+    /// What the request says besides the `diff`, e.g. where the file moves.
+    note: Option<String>,
     /// The answers the backend offers beyond allow/deny.
     options: Vec<ApprovalOption>,
     resolved: Memo<HashMap<String, Answer>>,
@@ -5873,7 +5885,7 @@ fn ApprovalCard(
             }
             let (summary, title) = (summary.clone(), title.clone());
             let (answer, deny) = (answer.clone(), deny.clone());
-            let diff = diff.clone();
+            let (diff, note) = (diff.clone(), note.clone());
             let (tool_name, input) = (tool_name.clone(), input.clone());
             view! {
                 <div class="approval" class:pending=move || state.get().is_none() && waiting.get()>
@@ -5890,7 +5902,10 @@ fn ApprovalCard(
                     {move || (state.get().is_none() && waiting.get()).then(|| {
                         let (answer, deny) = (answer.clone(), deny.clone());
                         view! {
+                            {note.clone().map(|n| view! { <p class="approval-note">{n}</p> })}
                             {match diff.clone() {
+                                // A file that only moves has no changes to show.
+                                Some((_, fragments)) if fragments.is_empty() => ().into_any(),
                                 Some((path, fragments)) => view! { <EditDiff path=path fragments=fragments /> }.into_any(),
                                 None => view! { <ToolInput name=tool_name.clone() input=input.clone() /> }.into_any(),
                             }}
@@ -6849,6 +6864,8 @@ mod tests {
         assert_eq!(tool_summary("Bash", &input, None), "cd /w/t && ls");
         let input = serde_json::json!({"command": "cd /w/t/sub && ls\nmore"});
         assert_eq!(tool_summary("Bash", &input, Some("/w/t")), "cd sub && ls");
+        let input = serde_json::json!({"command": "python3 -i", "stdin": "print(1)\n"});
+        assert_eq!(tool_summary("Write to command", &input, None), "print(1)");
         let input = serde_json::json!({"file_path": "/w/a.rs"});
         assert_eq!(tool_summary("Edit", &input, None), "/w/a.rs");
         assert_eq!(tool_summary("mcp__x__y", &input, None), "");

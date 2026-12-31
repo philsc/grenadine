@@ -103,15 +103,14 @@ pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
 
 /// What a scan on `backend` is asked to do.
 fn instructions(backend: AgentBackend) -> String {
-    // Devin and Antigravity keep their sessions where a scan can't read
-    // them.
+    // The other backends keep their sessions where a scan can't read them.
     let tools = match backend {
         AgentBackend::Claude => {
             "Use tools only to read the full transcript, when the digest is cut short \
              or leaves out what subagents did, or to check whether something still \
              exists."
         }
-        AgentBackend::Devin | AgentBackend::Antigravity => {
+        AgentBackend::Devin | AgentBackend::Antigravity | AgentBackend::Codex => {
             "Use tools only to check whether something still exists."
         }
     };

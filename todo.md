@@ -55,3 +55,17 @@ update itself in print mode. Whether `agy acp` updates itself isn't known;
 An Antigravity session's cost is the tokens its prompts took. The account
 has a weekly and a five-hour limit per model group instead of a bill;
 `agy usage --json` reports what's left of each.
+
+## Codex isn't kept up to date, and its plan limits aren't shown
+
+Grenadine runs whatever `codex` is installed. Whether `codex app-server`
+updates itself isn't known; only the terminal UI is known to look for
+updates. A session's cost is the tokens it took, but a ChatGPT plan has a
+five-hour and a weekly limit instead of a bill. The app-server's
+`account/rateLimits/read` reports what's left of each.
+
+## Codex's non-blocking questions show as text
+
+Besides the questions that wait for an answer, Codex can ask some without
+waiting: the `questions` of an `agentMessage`. They show up as the message's
+text, and the user can only answer in a prompt.

@@ -1178,17 +1178,25 @@ pub fn test_state_with_agents(
     devin: std::path::PathBuf,
     worktrees: std::path::PathBuf,
 ) -> Arc<State> {
-    test_state_with_backends(repos, claude, devin, "agy".into(), worktrees)
+    test_state_with_backends(
+        repos,
+        claude,
+        devin,
+        "agy".into(),
+        "codex".into(),
+        worktrees,
+    )
 }
 
-/// A test state whose agents run `claude`, `devin` and `antigravity`,
-/// and put worktrees in `worktrees`.
+/// A test state whose agents run `claude`, `devin`, `antigravity` and
+/// `codex`, and put worktrees in `worktrees`.
 #[cfg(test)]
 pub fn test_state_with_backends(
     repos: BTreeMap<String, Arc<ClonedRepo>>,
     claude: std::path::PathBuf,
     devin: std::path::PathBuf,
     antigravity: std::path::PathBuf,
+    codex: std::path::PathBuf,
     worktrees: std::path::PathBuf,
 ) -> Arc<State> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1206,6 +1214,11 @@ pub fn test_state_with_backends(
                 exe: antigravity,
                 job_model: "hydrogen".into(),
                 prune_model: "carbon".into(),
+            },
+            crate::codex::CodexConfig {
+                exe: codex,
+                job_model: "luna/low".into(),
+                prune_model: "sol/medium".into(),
             },
             worktrees,
             "http://127.0.0.1:9".into(),

@@ -525,6 +525,7 @@ pub struct Agents {
     /// The Devin backend.
     devin: devin::Devin,
     antigravity: crate::antigravity::Antigravity,
+    codex: crate::codex::Codex,
     /// Worktrees go to `<dir>/<owner>/<name>/<id>`.
     worktrees: PathBuf,
     /// The images sent with prompts go to `<dir>/<id>/<name>`, where `dir`
@@ -1174,6 +1175,7 @@ impl Agents {
         claude: PathBuf,
         devin: devin::DevinConfig,
         antigravity: crate::antigravity::AntigravityConfig,
+        codex: crate::codex::CodexConfig,
         worktrees: PathBuf,
         base_url: String,
         slices: bool,
@@ -1190,6 +1192,7 @@ impl Agents {
             claude: claude::Claude::new(claude),
             devin: devin::Devin::new(devin),
             antigravity: crate::antigravity::Antigravity::new(antigravity),
+            codex: crate::codex::Codex::new(codex),
             images: worktrees.with_file_name("images"),
             uploads: worktrees.with_file_name("uploads"),
             attachments: worktrees.with_file_name("attachments"),
@@ -1229,6 +1232,7 @@ impl Agents {
             AgentBackend::Claude => &self.claude,
             AgentBackend::Devin => &self.devin,
             AgentBackend::Antigravity => &self.antigravity,
+            AgentBackend::Codex => &self.codex,
         }
     }
 
@@ -12353,6 +12357,7 @@ mod antigravity_tests {
             "claude".into(),
             "devin".into(),
             agy,
+            "codex".into(),
             dir.join("worktrees"),
         )
     }
