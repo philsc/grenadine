@@ -14,8 +14,9 @@ use grenadine_core::api::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::acp::{self, Dialect, Notification, Rpc, ToolCall};
+use crate::acp::{self, Dialect, ToolCall};
 use crate::agent::{Backend, Budget, JobKind, JobSpec, ModelList, Turn, TurnSink};
+use crate::rpc::{Notification, Rpc};
 use crate::sync::State;
 
 /// How Devin runs: its executable and the models of its background jobs.

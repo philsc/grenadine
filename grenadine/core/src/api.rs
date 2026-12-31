@@ -1755,14 +1755,17 @@ pub enum AgentBackend {
     Devin,
     /// Antigravity.
     Antigravity,
+    /// Codex.
+    Codex,
 }
 
 impl AgentBackend {
     /// Every backend, in picker order.
-    pub const ALL: [AgentBackend; 3] = [
+    pub const ALL: [AgentBackend; 4] = [
         AgentBackend::Claude,
         AgentBackend::Devin,
         AgentBackend::Antigravity,
+        AgentBackend::Codex,
     ];
 
     /// The value requests and the database name it with.
@@ -1771,6 +1774,7 @@ impl AgentBackend {
             AgentBackend::Claude => "claude",
             AgentBackend::Devin => "devin",
             AgentBackend::Antigravity => "antigravity",
+            AgentBackend::Codex => "codex",
         }
     }
 
@@ -1785,6 +1789,7 @@ impl AgentBackend {
             AgentBackend::Claude => "Claude Code",
             AgentBackend::Devin => "Devin",
             AgentBackend::Antigravity => "Antigravity",
+            AgentBackend::Codex => "Codex",
         }
     }
 
@@ -1794,6 +1799,7 @@ impl AgentBackend {
             AgentBackend::Claude => "Claude",
             AgentBackend::Devin => "Devin",
             AgentBackend::Antigravity => "Antigravity",
+            AgentBackend::Codex => "Codex",
         }
     }
 
@@ -1802,7 +1808,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => CostUnit::Usd,
             AgentBackend::Devin => CostUnit::Acu,
-            AgentBackend::Antigravity => CostUnit::Tokens,
+            AgentBackend::Antigravity | AgentBackend::Codex => CostUnit::Tokens,
         }
     }
 
@@ -1852,6 +1858,22 @@ impl AgentBackend {
                 // them write the worktree and its shared `.git`.
                 ("plan", "Plan first"),
             ],
+            // Codex runs commands in a sandbox that can write only the
+            // worktree, its shared `.git` and temporary files.
+            AgentBackend::Codex => &[
+                // Ask before every edit and command.
+                ("ask", "Ask for everything"),
+                // Allow edits, and commands in the sandbox, which has no
+                // network here; ask before anything runs outside it.
+                ("sandboxed", "Sandboxed"),
+                // The same sandbox, but Codex's own reviewer decides on
+                // what runs outside it.
+                ("auto", "Auto"),
+                // Explore in a sandbox that writes nothing, then ask the
+                // user to approve a plan; the turn goes on in the mode
+                // picked with the approval.
+                ("plan", "Plan first"),
+            ],
         }
     }
 
@@ -1860,7 +1882,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "auto",
             AgentBackend::Devin => "accept-edits",
-            AgentBackend::Antigravity => "auto",
+            AgentBackend::Antigravity | AgentBackend::Codex => "auto",
         }
     }
 
@@ -1871,6 +1893,7 @@ impl AgentBackend {
             AgentBackend::Claude => &["manual", "acceptEdits", "auto"],
             AgentBackend::Devin => &["accept-edits", "smart", "bypass"],
             AgentBackend::Antigravity => &["default", "accept-edits", "auto"],
+            AgentBackend::Codex => &["ask", "sandboxed", "auto"],
         }
     }
 
@@ -1879,7 +1902,7 @@ impl AgentBackend {
         match self {
             AgentBackend::Claude => "auto",
             AgentBackend::Devin => "smart",
-            AgentBackend::Antigravity => "auto",
+            AgentBackend::Antigravity | AgentBackend::Codex => "auto",
         }
     }
 
@@ -1900,7 +1923,7 @@ impl AgentBackend {
     /// that, and the session's next prompt doesn't go with it.
     pub fn only_user_picks(self, mode: &str) -> bool {
         match self {
-            AgentBackend::Claude => false,
+            AgentBackend::Claude | AgentBackend::Codex => false,
             AgentBackend::Devin => mode == "bypass",
             AgentBackend::Antigravity => mode == "plan",
         }
@@ -1934,7 +1957,7 @@ pub enum CostUnit {
     Usd,
     /// ACUs, Devin's usage unit.
     Acu,
-    /// Tokens, which Antigravity reports in place of a cost.
+    /// Tokens, which Antigravity and Codex report in place of a cost.
     Tokens,
 }
 

@@ -582,6 +582,100 @@ def antigravity_scenario(tmp: Path) -> dict:
     }
 
 
+def codex_scenario(tmp: Path) -> dict:
+    """What the fake `codex app-server` (//grenadine/testing:fake_codex)
+    plays, in the shapes Codex 0.180 sends: a turn that asks to run a
+    command, and in plan mode a plan, which ends the app-server's turn.
+    Feedback gets another plan, and an approval the work. The background
+    jobs of a Codex session get a summary, no cleanup items and no stale
+    ones. It logs what grenadine sends to `codex.log` in `tmp`."""
+
+    def text(t: str) -> dict:
+        return {"item": {"type": "agentMessage", "id": "msg:{turn}", "text": t}}
+
+    def reply(answer: dict) -> list[dict]:
+        return [text(json.dumps(answer)), end]
+
+    def command(status: str) -> dict:
+        return {
+            "type": "commandExecution",
+            "id": "exec:{turn}",
+            "command": "/bin/bash -lc 'touch note.txt'",
+            "status": status,
+            "aggregatedOutput": None,
+        }
+
+    def plan(t: str) -> dict:
+        return {"item": {"type": "plan", "id": "plan:{turn}", "text": t}}
+
+    end = {"end": "completed"}
+    return {
+        "log": str(tmp / "codex.log"),
+        "thread": "codex-test",
+        "model": "sol",
+        "effort": "low",
+        "models": [
+            {"model": "sol", "displayName": "Sol", "efforts": ["low", "high"]},
+        ],
+        "turns": [
+            {
+                "match": "Summarize it as a title",
+                "steps": reply({"summary": "A Codex task"}),
+            },
+            {
+                "match": "A coding agent session was just deleted",
+                "steps": reply({"items": []}),
+            },
+            {
+                "match": "Find the items that can be deleted",
+                "steps": reply({"stale": []}),
+            },
+            {
+                "match": "Decide whether the agent now waits for the user",
+                "steps": reply({"needs_input": False}),
+            },
+            {
+                "match": "more detail",
+                "steps": [
+                    plan("# The plan\n\nDo the thing in detail.\n"),
+                    {"tokens": 2000},
+                    end,
+                ],
+            },
+            {
+                "match": "I approve the plan",
+                "steps": [text("Did the thing."), {"tokens": 1000}, end],
+            },
+            {
+                "mode": "plan",
+                "steps": [
+                    plan("# The plan\n\nDo the thing.\n"),
+                    {"tokens": 3000},
+                    end,
+                ],
+            },
+            {
+                "steps": [
+                    text("On it."),
+                    {"started": command("inProgress")},
+                    {
+                        "request": "item/commandExecution/requestApproval",
+                        "params": {
+                            "kind": "command",
+                            "itemId": "exec:{turn}",
+                            "command": "/bin/bash -lc 'touch note.txt'",
+                        },
+                    },
+                    {"completed": command("completed")},
+                    text("Done."),
+                    {"tokens": 42300},
+                    end,
+                ]
+            },
+        ],
+    }
+
+
 FAKE_CLAUDE = r"""
 import base64
 import json
@@ -1054,6 +1148,13 @@ class ServerTestCase(unittest.TestCase):
         agy.write_text(f'#!/bin/sh\nexec {fake_acp} --scenario={scenario} "$@"\n')
         agy.chmod(0o755)
 
+        scenario = tmp / "codex_scenario.json"
+        scenario.write_text(json.dumps(codex_scenario(tmp)))
+        codex = bin_dir / "codex"
+        fake_codex = Path(os.environ["FAKE_CODEX"]).absolute()
+        codex.write_text(f'#!/bin/sh\nexec {fake_codex} --scenario={scenario} "$@"\n')
+        codex.chmod(0o755)
+
         # The skills a prompt is offered before any session listed its
         # own: the same as the fake claude lists.
         claude_config = tmp / "claude_config"
@@ -1096,6 +1197,7 @@ class ServerTestCase(unittest.TestCase):
         cls.url = f"http://127.0.0.1:{port}/"
         cls.devin_log = tmp / "devin_acp.log"
         cls.agy_log = tmp / "agy_acp.log"
+        cls.codex_log = tmp / "codex.log"
         # The database goes on tmpfs where there is one. Each of its
         # commits waits for an fsync, which on a remote executor whose disk
         # is busy with other actions' inputs held the server's startup for
@@ -1117,6 +1219,7 @@ class ServerTestCase(unittest.TestCase):
                 f"--github-api={api}",
                 f"--devin={devin}",
                 f"--antigravity={agy}",
+                f"--codex={codex}",
                 f"--poll-interval={cls.POLL_INTERVAL}",
                 # The fake GitHub shows posted reviews at once, so a review
                 # that posts nothing needn't be looked for over 25s.
@@ -1278,6 +1381,14 @@ class ServerTestCase(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f"agy never saw {needle}: {self.agy_log.read_text()}")
+
+    def codex_saw(self, needle: str) -> None:
+        # Waits until the fake codex's client log holds `needle`.
+        for _ in range(200):
+            if self.codex_log.exists() and needle in self.codex_log.read_text():
+                return
+            time.sleep(0.05)
+        self.fail(f"codex never saw {needle}: {self.codex_log.read_text()}")
 
 
 class ChromeTest(ServerTestCase):
@@ -5820,6 +5931,16 @@ class AgentTest(ServerTestCase):
         expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
         return self.page.locator(".transcript")
 
+    def start_codex_session(self, permissions: str, prompt: str) -> Locator:
+        self.page.goto(self.url + "#/agents")
+        self.page.get_by_label("Repository").select_option(label="General")
+        self.page.get_by_label("Backend").select_option(label="Codex")
+        self.page.get_by_label("Permissions").select_option(label=permissions)
+        self.page.get_by_label("Prompt").fill(prompt)
+        self.page.get_by_role("button", name="Start").click()
+        expect(self.page).to_have_url(re.compile(r"#/agents/[0-9a-f-]{36}$"))
+        return self.page.locator(".transcript")
+
     def delete_session(self) -> None:
         # The summary can relabel the session before the delete lands, so
         # the wait is for its link to be gone, not for its title.
@@ -6475,6 +6596,71 @@ class AgentTest(ServerTestCase):
         expect(
             self.page.locator(".composer").get_by_label("Permissions")
         ).to_have_value("accept-edits")
+        self.delete_session()
+
+    def test_codex_session(self) -> None:
+        self.page.goto(self.url + "#/agents")
+        self.page.get_by_label("Backend").select_option(label="Codex")
+        permissions = self.page.get_by_label("Permissions")
+        expect(permissions.locator("option")).to_have_text(
+            ["Ask for everything", "Sandboxed", "Auto", "Plan first"]
+        )
+        # Its models come at each reasoning effort.
+        model = self.page.get_by_label("Model")
+        expect(model.locator("option")).to_contain_text(["Sol (low)", "Sol (high)"])
+        model.select_option("sol/high")
+
+        transcript = self.start_codex_session("Ask for everything", "write a note")
+        expect(transcript.locator(".turn-text")).to_contain_text("On it.")
+        approval = transcript.locator(".approval")
+        # The command comes without the shell Codex runs it in.
+        expect(approval).to_contain_text("Codex wants to use Bash")
+        expect(approval.locator(".tool-input")).to_have_text("touch note.txt")
+        approval.get_by_role("button", name="Allow").click()
+        expect(approval).to_have_count(0)
+        tool = transcript.locator("details.tool")
+        expect(tool.locator(".approval-mark")).to_have_attribute(
+            "aria-label", "Allowed"
+        )
+        expect(tool.locator(".tool-status")).to_have_attribute(
+            "aria-label", "Succeeded"
+        )
+        expect(transcript.locator(".turn-end")).to_have_text(["Done · 42.3k tokens"])
+        self.codex_saw('"decision":"accept"')
+        self.codex_saw('"reasoning_effort":"high"')
+        expect(self.page.locator(".composer .agent-model")).to_have_text("sol/high")
+        # Codex wrote the summary that labels the session.
+        sessions = self.section("General").locator(".agent-entry")
+        expect(sessions.filter(has_text="A Codex task")).to_have_count(1)
+        self.delete_session()
+
+    def test_codex_plan(self) -> None:
+        transcript = self.start_codex_session("Plan first", "make a plan")
+        plan = transcript.locator(".approval.plan")
+        # A plan ends the app-server's turn, but the session's stays open.
+        expect(plan).to_contain_text("Codex's plan is waiting for your approval")
+        expect(plan.locator(".plan-text")).to_contain_text("Do the thing.")
+        expect(transcript.locator(".turn-end")).to_have_count(0)
+        after = plan.get_by_label("After the plan")
+        expect(after).to_have_value("auto")
+        expect(after.locator("option")).to_have_text(
+            ["Ask for everything", "Sandboxed", "Auto"]
+        )
+        plan.get_by_label("Feedback").fill("more detail")
+        plan.get_by_role("button", name="Keep planning").click()
+
+        revised = transcript.locator(".approval.plan").last
+        expect(revised.locator(".plan-text")).to_contain_text("Do the thing in detail.")
+        revised.get_by_label("After the plan").select_option(label="Sandboxed")
+        revised.get_by_role("button", name="Approve plan").click()
+        self.codex_saw("I approve the plan. Carry it out.")
+        expect(revised).to_contain_text("Plan approved")
+        expect(transcript.locator(".turn-text").last).to_contain_text("Did the thing.")
+        # It was all one turn, which cost what its three parts took.
+        expect(transcript.locator(".turn-end")).to_have_text(["Done · 6.0k tokens"])
+        expect(
+            self.page.locator(".composer").get_by_label("Permissions")
+        ).to_have_value("sandboxed")
         self.delete_session()
 
     def test_antigravity_switches_modes_on_its_own(self) -> None:

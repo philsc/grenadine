@@ -53,6 +53,14 @@ py_binary(
     visibility = ["//grenadine/server:__pkg__"],
 )
 
+# Stands in for `codex app-server` in the server's and the UI's tests,
+# playing a scenario file.
+py_binary(
+    name = "fake_codex",
+    srcs = ["fake_codex.py"],
+    visibility = ["//grenadine/server:__pkg__"],
+)
+
 # Loads the UI in a headless browser against a server backed by the fake
 # GitHub.
 py_test(
@@ -61,6 +69,7 @@ py_test(
     srcs = ["ui_test.py"],
     data = [
         ":fake_acp",
+        ":fake_codex",
         "//grenadine/server",
         "@chrome_deps//:lib_dir",
         "@chrome_deps//:libs",
@@ -71,6 +80,7 @@ py_test(
         "CHROME": "$(rootpath @chrome_headless_shell//:chrome-headless-shell)",
         "CHROME_LIB_DIR": "$(rootpath @chrome_deps//:lib_dir)",
         "FAKE_ACP": "$(rootpath :fake_acp)",
+        "FAKE_CODEX": "$(rootpath :fake_codex)",
         "GRENADINE_SERVER": "$(rootpath //grenadine/server)",
     },
     # The shards run on remote executors at once, so the slowest one sets

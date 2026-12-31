@@ -87,8 +87,14 @@ rust_test(
     name = "server_test",
     size = "small",
     crate = ":server_lib",
-    data = ["//grenadine/testing:fake_acp"],
-    env = {"FAKE_ACP": "$(rootpath //grenadine/testing:fake_acp)"},
+    data = [
+        "//grenadine/testing:fake_acp",
+        "//grenadine/testing:fake_codex",
+    ],
+    env = {
+        "FAKE_ACP": "$(rootpath //grenadine/testing:fake_acp)",
+        "FAKE_CODEX": "$(rootpath //grenadine/testing:fake_codex)",
+    },
     experimental_enable_sharding = True,
     # The longest test takes about 7 s, so more shards wouldn't help much.
     shard_count = 8,

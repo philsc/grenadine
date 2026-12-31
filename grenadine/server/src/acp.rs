@@ -13,8 +13,6 @@ use std::ffi::OsString;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,18 +23,16 @@ use grenadine_core::api::{
     AgentBackend, AgentEventKind, AgentModelInfo, AgentSession, AgentStatus, ApprovalKind,
     ApprovalOption, PermissionMode, SessionKind,
 };
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::agent::{
     Budget, Decision, JobSpec, JobTools, Stopper, Turn, TurnSink, await_approval,
-    await_approval_of, backend_command, queue_next, set_turn_mode, stderr_tail,
+    await_approval_of, backend_command, queue_next, set_turn_mode,
 };
 use crate::mcp::ALLOWED_TOOLS;
+use crate::rpc::{Incoming, Notification, Peer, Request, RequestId, Rpc, parse};
 use crate::sync::State;
 
 /// The `initialize` params: the ACP version and that the client can't
@@ -174,69 +170,6 @@ pub trait Dialect: Send + Sync {
     fn job_budget(&self, budget: &Budget) -> (f64, &'static str);
 }
 
-/// A JSON-RPC request id. The client's are numbers and the agents' are
-/// strings, so they can't collide.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum RequestId {
-    Number(u64),
-    String(String),
-}
-
-impl std::fmt::Display for RequestId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RequestId::Number(n) => write!(f, "{n}"),
-            RequestId::String(s) => f.write_str(s),
-        }
-    }
-}
-
-/// A message the agent writes, one per line.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Incoming {
-    /// A request the agent makes of the client.
-    Request(Request),
-    /// The answer to one of the client's requests.
-    Response(Response),
-    /// A notification, such as `session/update` or one of the agent's
-    /// own.
-    Notification(Notification),
-}
-
-#[derive(Debug, Deserialize)]
-struct Request {
-    id: RequestId,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-/// A response; its id is matched against the client's requests, whatever
-/// its shape.
-#[derive(Debug, Deserialize)]
-struct Response {
-    id: RequestId,
-    #[serde(default)]
-    result: Value,
-    #[serde(default)]
-    error: Option<RpcError>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Notification {
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct RpcError {
-    #[serde(default)]
-    message: String,
-}
-
 /// `T`, or its default for `null`.
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
@@ -249,11 +182,6 @@ where
 /// A count that may come as any JSON number.
 fn count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     Ok(Option::<f64>::deserialize(d)?.map(|n| n as u64))
-}
-
-/// `T` from a result or params.
-fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
-    Ok(serde_json::from_value(v)?)
 }
 
 /// A `session/update` notification's params.
@@ -513,187 +441,6 @@ struct Elicitation {
     requested_schema: Value,
     #[serde(rename = "_meta", default)]
     meta: Value,
-}
-
-/// An agent process's stdin, shared by the turn and the tasks that
-/// answer its requests.
-struct Acp {
-    writer: mpsc::UnboundedSender<Value>,
-    /// The next request id.
-    next: AtomicU64,
-}
-
-impl Acp {
-    /// Sends one JSON message.
-    fn send(&self, message: Value) {
-        let _ = self.writer.send(message);
-    }
-
-    /// Sends a request and returns its id.
-    fn request(&self, method: &str, params: Value) -> u64 {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.send(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-        id
-    }
-
-    /// Sends a notification.
-    fn notify(&self, method: &str, params: Value) {
-        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
-    }
-
-    /// Answers a request the agent made.
-    fn respond(&self, id: &RequestId, result: Value) {
-        self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    }
-
-    /// Answers a request the agent made with an error.
-    fn respond_error(&self, id: &RequestId, code: i64, message: &str) {
-        self.send(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": code, "message": message},
-        }));
-    }
-}
-
-/// A running agent: its stdin behind a writer task, its stdout as
-/// parsed messages and its stderr's tail.
-pub struct Rpc {
-    /// What errors call the agent.
-    name: &'static str,
-    child: tokio::process::Child,
-    acp: Arc<Acp>,
-    incoming: mpsc::UnboundedReceiver<Incoming>,
-    stderr: tokio::task::JoinHandle<String>,
-    /// Closes stdin.
-    close: oneshot::Sender<()>,
-}
-
-impl Rpc {
-    /// Starts `cmd`, the agent `name` as an ACP server, with its stdio
-    /// piped.
-    fn spawn(mut cmd: tokio::process::Command, name: &'static str) -> std::io::Result<Rpc> {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stderr = stderr_tail(child.stderr.take().unwrap());
-        let mut stdin = child.stdin.take().unwrap();
-        let (writer, mut write_rx) = mpsc::unbounded_channel::<Value>();
-        let (close, closed) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let mut closed = std::pin::pin!(closed);
-            loop {
-                tokio::select! {
-                    m = write_rx.recv() => {
-                        let Some(m) = m else { return };
-                        if stdin.write_all(format!("{m}\n").as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                    _ = &mut closed => return,
-                }
-            }
-        });
-        let stdout = child.stdout.take().unwrap();
-        let (tx, incoming) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<Incoming>(&line) {
-                    Ok(m) => {
-                        if tx.send(m).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("{name} wrote a line that isn't JSON-RPC ({e}): {line}")
-                    }
-                }
-            }
-        });
-        Ok(Rpc {
-            name,
-            child,
-            acp: Arc::new(Acp {
-                writer,
-                next: AtomicU64::new(0),
-            }),
-            incoming,
-            stderr,
-            close,
-        })
-    }
-
-    /// Sends `method` and returns its result. Requests the agent makes
-    /// meanwhile are declined, and anything else is dropped.
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.call_with(method, params, decline).await
-    }
-
-    /// Sends `method` and returns its result; whatever else arrives
-    /// meanwhile goes to `other`.
-    async fn call_with(
-        &mut self,
-        method: &str,
-        params: Value,
-        mut other: impl FnMut(&Arc<Acp>, Incoming) -> Result<()>,
-    ) -> Result<Value> {
-        let id = self.acp.request(method, params);
-        while let Some(m) = self.incoming.recv().await {
-            match m {
-                Incoming::Response(r) if r.id == RequestId::Number(id) => {
-                    return match r.error {
-                        Some(e) if e.message.is_empty() => Err(anyhow!("{method} failed")),
-                        Some(e) => Err(anyhow!("{method}: {}", e.message)),
-                        None => Ok(r.result),
-                    };
-                }
-                m => other(&self.acp, m)?,
-            }
-        }
-        bail!("{} closed its stdout", self.name)
-    }
-
-    /// The next message the agent sends; `None` once its stdout closed.
-    async fn next(&mut self) -> Option<Incoming> {
-        self.incoming.recv().await
-    }
-
-    /// Kills the agent; returns its stderr's tail.
-    async fn kill(mut self) -> String {
-        let _ = self.child.kill().await;
-        self.stderr.await.unwrap_or_default()
-    }
-
-    /// Closes stdin, which lets the agent exit on its own, and kills it
-    /// if it doesn't in time; returns how it exited and its stderr's tail.
-    async fn close(mut self) -> Result<(std::process::ExitStatus, String)> {
-        let _ = self.close.send(());
-        let exit = tokio::select! {
-            s = self.child.wait() => s?,
-            _ = tokio::time::sleep(crate::agent::STOP_TIMEOUT) => {
-                let _ = self.child.kill().await;
-                self.child.wait().await?
-            }
-        };
-        Ok((exit, self.stderr.await.unwrap_or_default()))
-    }
-}
-
-/// Declines whatever the agent asks while nothing else answers it.
-fn decline(acp: &Arc<Acp>, m: Incoming) -> Result<()> {
-    if let Incoming::Request(r) = m {
-        acp.respond_error(&r.id, -32601, "unknown method");
-    }
-    Ok(())
 }
 
 /// How long a turn with subagents waits for the turn's whole cost after
@@ -1058,7 +805,7 @@ struct TurnCtx<'a, 'b> {
 
 impl TurnCtx<'_, '_> {
     /// Takes what the agent sent while the turn waited for a response.
-    fn handle(&mut self, acp: &Arc<Acp>, m: Incoming) -> Result<()> {
+    fn handle(&mut self, acp: &Arc<Peer>, m: Incoming) -> Result<()> {
         match m {
             Incoming::Notification(n) if n.method == "session/update" => {
                 let n = match serde_json::from_value::<SessionNotification>(n.params) {
@@ -1160,7 +907,7 @@ impl TurnCtx<'_, '_> {
     }
 
     /// Answers the request `r` the agent made, on a task of its own.
-    fn request(&mut self, acp: &Arc<Acp>, r: Request) {
+    fn request(&mut self, acp: &Arc<Peer>, r: Request) {
         let (dialect, acp, state, id, session, mode, tools) = (
             self.dialect,
             acp.clone(),
@@ -1322,7 +1069,7 @@ async fn run_turn(
     // A wait for the user between two prompts ends with it too.
     let interrupt = Arc::new(tokio::sync::Notify::new());
     let stopper = {
-        let (acp, backend_session) = (rpc.acp.clone(), backend_session.clone());
+        let (acp, backend_session) = (rpc.peer.clone(), backend_session.clone());
         let interrupt = interrupt.clone();
         Stopper::new(move || {
             acp.notify("session/cancel", json!({"sessionId": backend_session}));
@@ -1402,7 +1149,7 @@ async fn run_turn(
         // With subagents, only the agent's total has the turn's whole
         // cost, and it may come after the prompt's answer.
         if result.is_ok() && ctx.updates.subagents && ctx.updates.turn_cost.is_none() {
-            let acp = rpc.acp.clone();
+            let acp = rpc.peer.clone();
             let drained = tokio::time::timeout(TURN_COST_WAIT, async {
                 while ctx.updates.turn_cost.is_none() {
                     match rpc.next().await {
@@ -1460,11 +1207,11 @@ async fn run_turn(
 
 /// What the user's answer to a plan means for a turn whose agent waits
 /// for it as a prompt.
-struct PlanAnswer {
+pub struct PlanAnswer {
     /// What the agent is told.
-    prompt: String,
+    pub prompt: String,
     /// The mode the turn goes on in, if it changes.
-    mode: Option<PermissionMode>,
+    pub mode: Option<PermissionMode>,
 }
 
 /// The next prompt of a turn whose agent ended the last one for the user
@@ -1472,7 +1219,7 @@ struct PlanAnswer {
 /// user's notes, or their feedback, which keeps the agent planning. `None`
 /// for an unattended review, whose denial as a prompt would only have the
 /// agent ask again.
-fn plan_answer(state: &State, id: &str, d: Decision) -> Option<PlanAnswer> {
+pub fn plan_answer(state: &State, id: &str, d: Decision) -> Option<PlanAnswer> {
     let message = d.message.filter(|m| !m.trim().is_empty());
     if d.allow {
         return Some(PlanAnswer {
@@ -1583,7 +1330,7 @@ fn permission_outcome(option: Option<String>) -> Value {
 #[allow(clippy::too_many_arguments)]
 async fn permission(
     dialect: &'static dyn Dialect,
-    acp: Arc<Acp>,
+    acp: Arc<Peer>,
     state: Arc<State>,
     id: String,
     session: Option<String>,
@@ -1719,7 +1466,7 @@ async fn permission(
 /// the turn owns.
 async fn elicitation(
     dialect: &'static dyn Dialect,
-    acp: Arc<Acp>,
+    acp: Arc<Peer>,
     state: Arc<State>,
     id: String,
     tools: Tools,
@@ -1842,7 +1589,7 @@ pub async fn structured(
         // agent might not delete a session that's busy. It ignores a
         // cancel with nothing running.
         if result.is_err() && !cancelled {
-            rpc.acp
+            rpc.peer
                 .notify("session/cancel", json!({"sessionId": session}));
         }
         // The session only existed for the job; it doesn't belong in the
@@ -1895,7 +1642,7 @@ const PLAN: &str = "ExitPlanMode";
 impl JobRun<'_, '_> {
     /// Takes what the agent sent while the prompt ran; an error once the
     /// job has gone over its budget.
-    fn handle(&mut self, acp: &Arc<Acp>, m: Incoming) -> Result<()> {
+    fn handle(&mut self, acp: &Arc<Peer>, m: Incoming) -> Result<()> {
         match m {
             Incoming::Notification(n) if n.method == "session/update" => {
                 if let Ok(n) = serde_json::from_value::<SessionNotification>(n.params) {
@@ -1961,7 +1708,7 @@ impl JobRun<'_, '_> {
 
     /// Allows an exec of a read-only command if the job may run those,
     /// rejects every other permission request, and declines questions.
-    fn request(&mut self, acp: &Arc<Acp>, r: Request) {
+    fn request(&mut self, acp: &Arc<Peer>, r: Request) {
         match r.method.as_str() {
             "session/request_permission" => match parse::<PermissionRequest>(r.params) {
                 Ok(p) => {
@@ -2101,6 +1848,7 @@ mod tests {
     use grenadine_core::api::PermissionMode;
 
     use super::*;
+    use crate::rpc::Response;
     // The tests speak Devin's dialect, which is what the fake agent plays.
     use crate::devin::DIALECT;
 

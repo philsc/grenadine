@@ -562,7 +562,8 @@ fn seconds(value: &Value) -> Option<Duration> {
 /// The longest a wait for a terminal lasts on the session's backend.
 fn max_wait(backend: AgentBackend) -> Duration {
     match backend {
-        AgentBackend::Claude => MAX_WAIT,
+        // `codex` raises the limit Codex has.
+        AgentBackend::Claude | AgentBackend::Codex => MAX_WAIT,
         AgentBackend::Devin => DEVIN_MAX_WAIT,
         AgentBackend::Antigravity => ANTIGRAVITY_MAX_WAIT,
     }
@@ -578,7 +579,7 @@ fn wait_timeout(value: &Value, backend: AgentBackend) -> Duration {
 /// default and the cap the session's backend allows.
 fn timeout_description(backend: AgentBackend) -> String {
     match backend {
-        AgentBackend::Claude => format!(
+        AgentBackend::Claude | AgentBackend::Codex => format!(
             "Defaults to {}, at most {}.",
             WAIT.as_secs(),
             MAX_WAIT.as_secs()
