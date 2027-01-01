@@ -1866,8 +1866,11 @@ textarea {
   margin-right: 5px;
   border-radius: 50%;
   background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
+  animation: pulse 1.6s steps(4) infinite;
 }
+/* The "running" animations go on for as long as an agent works, so they
+   move in 5 steps per second. Smooth ones make Firefox repaint at the
+   screen's full rate, which more than doubles the CPU time they take. */
 @keyframes pulse {
   50% {
     opacity: 0.25;
@@ -2443,7 +2446,7 @@ textarea {
   border-top-color: var(--accent);
   border-radius: 50%;
   vertical-align: -1px;
-  animation: spin 0.8s linear infinite;
+  animation: spin 1.6s steps(8) infinite;
 }
 @keyframes spin {
   to {
@@ -2631,7 +2634,7 @@ button.record.recording {
 .terminal-tab .spinner {
   opacity: 0;
   animation:
-    spin 0.8s linear infinite,
+    spin 1.6s steps(8) infinite,
     terminal-tab-show 0.1s linear 0.2s forwards;
 }
 @keyframes terminal-tab-show {
@@ -3106,7 +3109,7 @@ body.resizing-sidebar * {
 .pr-agents-tab .agent-status.running,
 .agent-dot .agent-status.running {
   background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
+  animation: pulse 1.6s steps(4) infinite;
 }
 .pr-agents-tab .agent-status.running::before,
 .agent-dot .agent-status.running::before {
